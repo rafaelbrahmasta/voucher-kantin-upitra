@@ -11,6 +11,8 @@ pub struct Staff {
     pub email: String,
     pub unit: String,
     pub is_active: bool,
+    #[serde(default)]
+    pub auto_issue: bool,
     pub created_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub today_voucher_id: Option<i64>,
@@ -36,6 +38,29 @@ pub struct StaffInput {
     pub unit: String,
     #[serde(default = "default_true")]
     pub is_active: bool,
+    #[serde(default)]
+    pub auto_issue: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct EmailOutboxMeta {
+    pub id: i64,
+    pub employee_id: Option<i64>,
+    pub staff_id: Option<i64>,
+    pub voucher_id: Option<i64>,
+    pub to_email: String,
+    pub subject: String,
+    pub status: String,
+    pub attempts: i32,
+    pub last_error: String,
+    pub provider: String,
+    pub graph_request_id: Option<String>,
+    pub idempotency_key: String,
+    pub created_at: DateTime<Utc>,
+    pub sent_at: Option<DateTime<Utc>>,
+    pub next_attempt_at: DateTime<Utc>,
+    pub sending_started_at: Option<DateTime<Utc>>,
+    pub body_purged_at: Option<DateTime<Utc>>,
 }
 
 fn default_true() -> bool {
@@ -185,4 +210,88 @@ pub struct Transaction {
     pub voided: bool,
     #[serde(rename = "Items")]
     pub items: String,
+}
+
+// ── Master Pegawai (Employees: Dosen & Tendik) ────────────────────
+
+#[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct Employee {
+    pub id: i64,
+    pub source_key: String,
+    pub nama_lengkap: String,
+    pub nama_ternormalisasi: String,
+    pub kategori: String,
+    pub unit_kerja: String,
+    pub fakultas: String,
+    pub prodi: String,
+    pub jabatan_fungsional: String,
+    pub jabatan_struktural: String,
+    pub nidn: Option<String>,
+    pub email: Option<String>,
+    pub is_active: bool,
+    pub nidn_pinjam: bool,
+    pub perlu_tinjauan: bool,
+    pub catatan_status: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct EmployeeCreateInput {
+    pub nama_lengkap: String,
+    pub kategori: String,
+    #[serde(default)]
+    pub unit_kerja: String,
+    #[serde(default)]
+    pub fakultas: String,
+    #[serde(default)]
+    pub prodi: String,
+    #[serde(default)]
+    pub jabatan_fungsional: String,
+    #[serde(default)]
+    pub jabatan_struktural: String,
+    #[serde(default)]
+    pub nidn: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default = "default_true")]
+    pub is_active: bool,
+    #[serde(default)]
+    pub nidn_pinjam: bool,
+    #[serde(default)]
+    pub perlu_tinjauan: bool,
+    #[serde(default)]
+    pub catatan_status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct EmployeePatchInput {
+    #[serde(default)]
+    pub is_active: Option<bool>,
+    #[serde(default)]
+    pub kategori: Option<String>,
+    #[serde(default)]
+    pub nidn_pinjam: Option<bool>,
+    #[serde(default)]
+    pub perlu_tinjauan: Option<bool>,
+    #[serde(default)]
+    pub catatan_status: Option<String>,
+    #[serde(default)]
+    pub nama_lengkap: Option<String>,
+    #[serde(default)]
+    pub unit_kerja: Option<String>,
+    #[serde(default)]
+    pub fakultas: Option<String>,
+    #[serde(default)]
+    pub prodi: Option<String>,
+    #[serde(default)]
+    pub jabatan_fungsional: Option<String>,
+    #[serde(default)]
+    pub jabatan_struktural: Option<String>,
+    #[serde(default)]
+    pub nidn: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }

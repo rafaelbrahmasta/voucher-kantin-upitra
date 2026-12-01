@@ -1,7 +1,8 @@
 import React, { useState } from 'react'
-import { Shield, ArrowRight, Lock, User } from 'lucide-react'
+import { ArrowRight, Lock, User, ArrowLeft } from 'lucide-react'
 import { useNavigate, Link } from 'react-router-dom'
 import { api } from '../../services/api'
+import { BrandLogo, Card, Badge } from '../../components/ui'
 
 export default function AdminLoginPage() {
   const navigate = useNavigate()
@@ -35,66 +36,74 @@ export default function AdminLoginPage() {
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-sky-50 via-white to-sky-100/70 flex flex-col justify-between text-slate-800 font-sans p-4">
-      {/* Top Brand */}
-      <div className="max-w-md w-full mx-auto pt-8 flex items-center justify-between">
-        <Link to="/" className="flex items-center gap-2 text-xs font-semibold text-sky-700 hover:text-sky-900 transition-colors">
-          ← Kembali ke Beranda
+    <div className="min-h-screen bg-canvas flex flex-col justify-between text-ink font-sans p-4">
+      {/* Top Bar */}
+      <div className="max-w-md w-full mx-auto pt-6 flex items-center justify-between">
+        <Link
+          to="/"
+          className="min-h-[40px] inline-flex items-center gap-1.5 text-xs font-semibold text-ink-secondary hover:text-brand-blue transition-colors"
+        >
+          <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
+          <span>Kembali ke Beranda</span>
         </Link>
-        <span className="text-[11px] bg-sky-100 text-sky-800 border border-sky-200 px-2.5 py-0.5 rounded-full font-bold">
-          Admin Super IT
-        </span>
+        <Badge tone="blue">Admin Super IT</Badge>
       </div>
 
       {/* Main Login Card */}
-      <div className="max-w-md w-full mx-auto my-8 bg-white border border-sky-100 rounded-3xl p-8 shadow-xl shadow-sky-900/5">
+      <Card padding="lg" className="max-w-md w-full mx-auto my-8">
         <div className="text-center mb-6">
-          <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-sky-500 to-sky-600 flex items-center justify-center mx-auto shadow-lg shadow-sky-500/25 mb-4">
-            <Shield className="w-8 h-8 text-white" />
+          <div className="flex justify-center mb-4">
+            <BrandLogo size="lg" />
           </div>
-          <h1 className="text-2xl font-black text-slate-900 tracking-tight">Portal Admin Super IT</h1>
-          <p className="text-xs text-slate-500 mt-1">
-            Universitas Pignatelli Triputra · Sistem Voucher Kantin
+          <h1 className="text-2xl font-extrabold text-ink tracking-tight">Portal Admin Super IT</h1>
+          <p className="text-xs text-ink-secondary mt-1">
+            Voucher Kantin UPITRA · Akses Pengelola Sistem
           </p>
         </div>
 
         {error && (
-          <div className="mb-6 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">
+          <div className="mb-5 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">
             {error}
           </div>
         )}
 
         <form onSubmit={handleLogin} className="space-y-4">
           <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1.5">
+            <label className="block text-xs font-semibold text-ink mb-1.5">
               Username / Akun Admin
             </label>
             <div className="relative">
-              <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <User
+                className="w-4 h-4 text-ink-muted absolute left-3.5 top-1/2 -translate-y-1/2"
+                strokeWidth={1.5}
+              />
               <input
                 type="text"
                 required
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="admin.it"
-                className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:bg-white focus:outline-none focus:border-sky-500 transition-all font-mono"
+                className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-subtle border border-line rounded-xl text-xs font-medium text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue transition-colors font-mono"
               />
             </div>
           </div>
 
           <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1.5">
+            <label className="block text-xs font-semibold text-ink mb-1.5">
               Kata Sandi (Password)
             </label>
             <div className="relative">
-              <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <Lock
+                className="w-4 h-4 text-ink-muted absolute left-3.5 top-1/2 -translate-y-1/2"
+                strokeWidth={1.5}
+              />
               <input
                 type="password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:bg-white focus:outline-none focus:border-sky-500 transition-all font-mono"
+                className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-subtle border border-line rounded-xl text-xs font-medium text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue transition-colors font-mono"
               />
             </div>
           </div>
@@ -102,27 +111,26 @@ export default function AdminLoginPage() {
           <button
             type="submit"
             disabled={loading}
-            className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shadow-md shadow-sky-600/25 transition-all disabled:opacity-50 mt-2"
+            className="w-full min-h-[44px] flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-brand-blue hover:bg-brand-blue-hover text-white text-xs font-semibold shadow-card transition-colors disabled:opacity-50 mt-2 cursor-pointer"
           >
             <span>{loading ? 'Memverifikasi Sandi...' : 'Masuk ke Portal Admin'}</span>
-            <ArrowRight className="w-4 h-4 ml-1" />
+            <ArrowRight className="w-4 h-4" strokeWidth={1.5} />
           </button>
         </form>
 
         <div className="relative flex items-center justify-center my-6">
-          <div className="border-t border-slate-200 w-full"></div>
-          <span className="bg-white px-3 text-[11px] text-slate-400 uppercase tracking-widest font-bold">
+          <div className="border-t border-line w-full"></div>
+          <span className="bg-surface px-3 text-[11px] text-ink-muted uppercase tracking-widest font-semibold">
             atau SSO
           </span>
         </div>
 
-        {/* Microsoft Entra ID Button */}
         <button
           type="button"
           onClick={handleMicrosoftLogin}
-          className="w-full flex items-center justify-center gap-3 py-2.5 px-4 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 text-xs font-bold transition-all shadow-xs group"
+          className="w-full min-h-[44px] flex items-center justify-center gap-3 py-2.5 px-4 rounded-xl bg-surface hover:bg-slate-50 border border-line text-ink text-xs font-semibold transition-colors cursor-pointer"
         >
-          <svg className="w-4 h-4 shrink-0" viewBox="0 0 21 21">
+          <svg className="w-4 h-4 shrink-0" viewBox="0 0 21 21" aria-hidden="true">
             <rect x="1" y="1" width="9" height="9" fill="#f25022" />
             <rect x="11" y="1" width="9" height="9" fill="#7fba00" />
             <rect x="1" y="11" width="9" height="9" fill="#00a4ef" />
@@ -131,12 +139,12 @@ export default function AdminLoginPage() {
           <span>Masuk dengan Akun Microsoft UPITRA</span>
         </button>
 
-        <div className="mt-8 pt-6 border-t border-slate-100 text-center text-[11px] text-slate-500">
-          Hak akses dibatasi untuk staf IT & pengelola sistem resmi UPITRA.
+        <div className="mt-7 pt-5 border-t border-slate-100 text-center text-[11px] text-ink-secondary">
+          Hak akses dibatasi untuk staf IT &amp; pengelola sistem resmi UPITRA.
         </div>
-      </div>
+      </Card>
 
-      <div className="text-center text-xs text-slate-500 pb-4 font-medium">
+      <div className="text-center text-xs text-ink-muted pb-4 font-medium">
         © 2026 Universitas Pignatelli Triputra
       </div>
     </div>

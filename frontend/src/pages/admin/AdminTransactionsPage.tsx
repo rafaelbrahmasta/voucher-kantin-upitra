@@ -1,21 +1,15 @@
 import React, { useEffect, useState } from 'react'
 import {
   ReceiptText,
-  Calendar,
-  Filter,
   RefreshCw,
-  Search,
-  Building2,
-  Store,
   ChevronLeft,
   ChevronRight,
-  CheckCircle2,
-  XCircle,
   FileDown,
 } from 'lucide-react'
 import { useLocation } from 'react-router-dom'
 import { api } from '../../services/api'
 import { Transaction } from '../../types'
+import { Card, Badge, PageHeader } from '../../components/ui'
 
 export default function AdminTransactionsPage() {
   const [transactions, setTransactions] = useState<Transaction[]>([])
@@ -46,7 +40,6 @@ export default function AdminTransactionsPage() {
   const loadTransactions = async (pageTarget = 1) => {
     try {
       setLoading(true)
-      // Finance pakai endpoint /api/finance/transactions, Admin pakai /api/admin/transactions
       const getter = isFinance ? api.finance.getTransactions : api.admin.getTransactions
       const res = await getter({
         dari,
@@ -91,71 +84,79 @@ export default function AdminTransactionsPage() {
   }
 
   const formatRupiah = (val: number) => {
-    return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(val)
+    return new Intl.NumberFormat('id-ID', {
+      style: 'currency',
+      currency: 'IDR',
+      maximumFractionDigits: 0,
+    }).format(val)
   }
 
   return (
     <div className="space-y-6">
       {/* Header Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h2 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight flex items-center gap-2.5">
-            <ReceiptText className="w-6 h-6 text-sky-600" />
-            Audit Transaksi Voucher
-          </h2>
-          <p className="text-xs text-slate-500 mt-1">
-            Riwayat lengkap penukaran voucher makan dosen & staf di seluruh stan kantin UPITRA.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2 self-start sm:self-auto">
-          {isFinance && (
+      <PageHeader
+        periodLabel={`${total} Transaksi`}
+        title="Audit Transaksi Voucher"
+        subtitle="Riwayat lengkap penukaran voucher makan dosen & staf di seluruh stan kantin UPITRA."
+        actions={
+          <>
+            {isFinance && (
+              <button
+                type="button"
+                onClick={handleExport}
+                disabled={exporting}
+                className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold rounded-xl shadow-card transition-colors cursor-pointer"
+              >
+                <FileDown className="w-4 h-4" strokeWidth={1.5} />
+                <span>{exporting ? 'Mengunduh...' : 'Export Excel'}</span>
+              </button>
+            )}
             <button
-              onClick={handleExport}
-              disabled={exporting}
-              className="flex items-center gap-2 px-3.5 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-bold rounded-xl shadow-sm shadow-emerald-600/20 transition-all"
+              type="button"
+              onClick={() => loadTransactions(page)}
+              aria-label="Muat ulang transaksi"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-slate-50 text-ink-secondary hover:text-brand-blue rounded-xl border border-line transition-colors cursor-pointer"
             >
-              <FileDown className="w-4 h-4" />
-              <span>{exporting ? 'Mengunduh...' : 'Export Excel'}</span>
+              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.5} />
             </button>
-          )}
-          <button
-            onClick={() => loadTransactions(page)}
-            className="p-2.5 bg-white hover:bg-slate-50 text-slate-600 rounded-xl border border-slate-200 shadow-xs transition-colors"
-          >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
-      </div>
+          </>
+        }
+      />
 
       {/* Filter Control Box */}
-      <div className="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-xs grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+      <Card padding="sm" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
         <div>
-          <label className="block text-slate-500 font-bold mb-1">Dari Tanggal</label>
+          <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-secondary mb-1.5">
+            Dari Tanggal
+          </label>
           <input
             type="date"
             value={dari}
             onChange={(e) => setDari(e.target.value)}
-            className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 focus:bg-white focus:outline-none focus:border-sky-500"
+            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
           />
         </div>
 
         <div>
-          <label className="block text-slate-500 font-bold mb-1">Sampai Tanggal</label>
+          <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-secondary mb-1.5">
+            Sampai Tanggal
+          </label>
           <input
             type="date"
             value={sampai}
             onChange={(e) => setSampai(e.target.value)}
-            className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 focus:bg-white focus:outline-none focus:border-sky-500"
+            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
           />
         </div>
 
         <div>
-          <label className="block text-slate-500 font-bold mb-1">Stan Kantin</label>
+          <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-secondary mb-1.5">
+            Stan Kantin
+          </label>
           <select
             value={selectedTenant}
             onChange={(e) => setSelectedTenant(Number(e.target.value))}
-            className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 focus:bg-white focus:outline-none focus:border-sky-500"
+            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
           >
             <option value={0}>Semua Stan Kantin</option>
             {tenants.map((t) => (
@@ -167,11 +168,13 @@ export default function AdminTransactionsPage() {
         </div>
 
         <div>
-          <label className="block text-slate-500 font-bold mb-1">Unit / Fakultas</label>
+          <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-secondary mb-1.5">
+            Unit / Fakultas
+          </label>
           <select
             value={selectedUnit}
             onChange={(e) => setSelectedUnit(e.target.value)}
-            className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 focus:bg-white focus:outline-none focus:border-sky-500"
+            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
           >
             <option value="">Semua Unit / Fakultas</option>
             {units.map((u) => (
@@ -181,14 +184,14 @@ export default function AdminTransactionsPage() {
             ))}
           </select>
         </div>
-      </div>
+      </Card>
 
       {/* Transactions Table */}
-      <div className="bg-white border border-slate-200/80 rounded-2xl overflow-hidden shadow-xs">
+      <Card padding="none" className="overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="bg-sky-50/70 border-b border-slate-200 text-slate-700 font-bold uppercase tracking-wider text-[11px]">
+              <tr className="bg-subtle border-b border-line text-ink-secondary font-semibold uppercase tracking-wider text-[11px]">
                 <th className="py-3.5 px-4">Waktu</th>
                 <th className="py-3.5 px-4">Penerima (Dosen / Staf)</th>
                 <th className="py-3.5 px-4">Stan Kantin</th>
@@ -199,57 +202,64 @@ export default function AdminTransactionsPage() {
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={5} className="py-12 text-center text-slate-400">
-                    <div className="inline-block w-6 h-6 border-2 border-sky-500 border-t-transparent rounded-full animate-spin mb-2"></div>
+                  <td colSpan={5} className="py-12 text-center text-ink-secondary">
+                    <div className="inline-block w-6 h-6 border-2 border-brand-blue border-t-transparent rounded-full animate-spin mb-2"></div>
                     <p>Memuat riwayat transaksi...</p>
                   </td>
                 </tr>
               ) : transactions.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-12 text-center text-slate-400">
-                    <ReceiptText className="w-8 h-8 mx-auto text-slate-300 mb-2" />
-                    <p className="font-semibold text-slate-700">Tidak ada transaksi ditemukan pada rentang ini.</p>
+                  <td colSpan={5} className="py-12 text-center text-ink-secondary">
+                    <ReceiptText className="w-8 h-8 mx-auto text-slate-300 mb-2" strokeWidth={1.5} />
+                    <p className="font-semibold text-ink">
+                      Tidak ada transaksi ditemukan pada rentang ini.
+                    </p>
                   </td>
                 </tr>
               ) : (
                 transactions.map((tx, idx) => (
-                  <tr key={idx} className="hover:bg-sky-50/30 transition-colors">
-                    {/* Time */}
-                    <td className="py-3.5 px-4 font-mono text-slate-600">
-                      <div>{new Date(tx.At).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' })}</div>
-                      <div className="text-[10px] text-slate-400">
-                        {new Date(tx.At).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} WIB
+                  <tr key={idx} className="hover:bg-subtle/80 transition-colors">
+                    <td className="py-3.5 px-4 font-mono text-ink-secondary whitespace-nowrap">
+                      <div className="text-ink font-medium">
+                        {new Date(tx.At).toLocaleDateString('id-ID', {
+                          day: 'numeric',
+                          month: 'short',
+                          year: 'numeric',
+                        })}
+                      </div>
+                      <div className="text-[11px] text-ink-muted">
+                        {new Date(tx.At).toLocaleTimeString('id-ID', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}{' '}
+                        WIB
                       </div>
                     </td>
 
-                    {/* Staff */}
                     <td className="py-3.5 px-4">
-                      <div className="font-bold text-slate-900">{tx.Staff}</div>
-                      <div className="text-[11px] text-slate-500">{tx.Unit}</div>
+                      <div className="font-bold text-ink">{tx.Staff}</div>
+                      <div className="text-[11px] text-ink-secondary">{tx.Unit}</div>
                     </td>
 
-                    {/* Tenant */}
-                    <td className="py-3.5 px-4 text-slate-700">
-                      <span className="font-bold text-sky-700">{tx.Tenant}</span>
+                    <td className="py-3.5 px-4">
+                      <Badge tone="blue">{tx.Tenant}</Badge>
                     </td>
 
-                    {/* Items */}
-                    <td className="py-3.5 px-4 text-slate-600">
+                    <td className="py-3.5 px-4 text-ink-secondary">
                       {tx.Items ? (
                         <span>{tx.Items}</span>
                       ) : (
-                        <span className="italic text-slate-400">Klaim voucher makan harian</span>
+                        <span className="italic text-ink-muted">Klaim voucher makan harian</span>
                       )}
                     </td>
 
-                    {/* Amount */}
-                    <td className="py-3.5 px-4 text-right">
+                    <td className="py-3.5 px-4 text-right whitespace-nowrap">
                       {tx.Voided ? (
-                        <span className="text-rose-500 line-through font-mono">
+                        <Badge tone="rose" className="line-through font-mono">
                           {formatRupiah(tx.Amount)} (Batal)
-                        </span>
+                        </Badge>
                       ) : (
-                        <span className="font-mono text-emerald-600 font-bold text-sm">
+                        <span className="font-mono text-emerald-700 font-bold text-sm tabular-nums">
                           {formatRupiah(tx.Amount)}
                         </span>
                       )}
@@ -263,32 +273,36 @@ export default function AdminTransactionsPage() {
 
         {/* Pagination Bar */}
         {pages > 1 && (
-          <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-500">
+          <div className="px-6 py-3.5 bg-subtle border-t border-line flex items-center justify-between text-xs text-ink-secondary">
             <span>
-              Menampilkan total <strong className="text-slate-800">{total}</strong> transaksi
+              Menampilkan total <strong className="text-ink">{total}</strong> transaksi
             </span>
             <div className="flex items-center gap-2">
               <button
+                type="button"
                 disabled={page <= 1}
                 onClick={() => loadTransactions(page - 1)}
-                className="p-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-30 text-slate-700"
+                aria-label="Halaman sebelumnya"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-surface border border-line hover:bg-slate-50 disabled:opacity-30 text-ink cursor-pointer disabled:cursor-not-allowed"
               >
-                <ChevronLeft className="w-4 h-4" />
+                <ChevronLeft className="w-4 h-4" strokeWidth={1.5} />
               </button>
-              <span className="font-semibold text-slate-700">
+              <span className="font-semibold text-ink px-2">
                 Halaman {page} dari {pages}
               </span>
               <button
+                type="button"
                 disabled={page >= pages}
                 onClick={() => loadTransactions(page + 1)}
-                className="p-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-30 text-slate-700"
+                aria-label="Halaman berikutnya"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-surface border border-line hover:bg-slate-50 disabled:opacity-30 text-ink cursor-pointer disabled:cursor-not-allowed"
               >
-                <ChevronRight className="w-4 h-4" />
+                <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
               </button>
             </div>
           </div>
         )}
-      </div>
+      </Card>
     </div>
   )
 }

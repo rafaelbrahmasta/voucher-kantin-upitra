@@ -10,6 +10,8 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use voucher_kantin_backend::config;
 use voucher_kantin_backend::db;
+use voucher_kantin_backend::mail;
+use voucher_kantin_backend::mail_worker;
 use voucher_kantin_backend::rate_limit::RateLimiter;
 use voucher_kantin_backend::routes;
 use voucher_kantin_backend::AppState;
@@ -47,6 +49,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("Koneksi database PostgreSQL & verifikasi skema migrasi berhasil.");
 
+    let mail_provider = mail::build_mail_provider(&cfg)
+        .map_err(|e| format!("Inisialisasi provider email gagal: {}", e))?;
+    tracing::info!(
+        "📧 MailProvider aktif: {} | VOUCHER_AUTO_ISSUE_ENABLED={} | rate={}/menit",
+        mail_provider.provider_name(),
+        cfg.voucher_auto_issue_enabled,
+        cfg.mail_rate_per_minute
+    );
+
+    // Worker pengirim antrean email_outbox (FOR UPDATE SKIP LOCKED + rate limit + retensi body)
+    mail_worker::spawn_mail_worker(pool.clone(), cfg.clone(), mail_provider);
+
     // Background job: periksa dan ubah status voucher yang lewat jam berlaku (16:00 WIB) menjadi expired setiap 60 detik
     let expire_pool = pool.clone();
     tokio::spawn(async move {
@@ -61,12 +75,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Background job: Otomatisasi penerbitan voucher harian tepat pukul 10:00 WIB setiap hari kerja (Senin-Jumat)
+    // Background job: Penjadwal penerbitan voucher otomatis harian (hari kerja 10:00 - 16:00 WIB)
+    // Aman: tidak berjalan jika VOUCHER_AUTO_ISSUE_ENABLED=false, hanya memilih staff auto_issue=true,
+    // dan otomatis mengejar voucher yang terlewat bila server baru menyala / auto_issue diaktifkan di tengah hari kerja.
     let auto_issue_pool = pool.clone();
     let auto_issue_cfg = cfg.clone();
     tokio::spawn(async move {
+        if !auto_issue_cfg.voucher_auto_issue_enabled {
+            tracing::info!("⏸️ [AUTO-SCHEDULER] Nonaktif (VOUCHER_AUTO_ISSUE_ENABLED=false). Gunakan tombol terbitkan manual atau aktifkan env bila sudah siap.");
+            return;
+        }
+
         let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
-        let mut last_issued_date: Option<chrono::NaiveDate> = None;
+        let mut last_holiday_logged: Option<chrono::NaiveDate> = None;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
 
         loop {
@@ -74,40 +95,69 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let now_wib = chrono::Utc::now().with_timezone(&wib);
             let today = now_wib.date_naive();
-            let is_weekday = now_wib.weekday() != chrono::Weekday::Sat && now_wib.weekday() != chrono::Weekday::Sun;
+            let is_weekday = now_wib.weekday() != chrono::Weekday::Sat
+                && now_wib.weekday() != chrono::Weekday::Sun;
 
-            // Jam operasional penerbitan voucher: mulai pukul 10:00 WIB hingga sebelum 16:00 WIB
             if is_weekday && now_wib.hour() >= 10 && now_wib.hour() < 16 {
-                if last_issued_date != Some(today) {
+                let holiday: Option<String> = sqlx::query_scalar(
+                    "SELECT description FROM holidays WHERE date = $1",
+                )
+                .bind(today)
+                .fetch_optional(&auto_issue_pool)
+                .await
+                .ok()
+                .flatten();
+
+                if let Some(desc) = holiday {
+                    if last_holiday_logged != Some(today) {
+                        tracing::info!("ℹ️ [AUTO-SCHEDULER] Hari libur ({}) — penerbitan otomatis dilewati.", desc);
+                        last_holiday_logged = Some(today);
+                    }
+                    continue;
+                }
+
+                let has_missed_auto_staff: bool = sqlx::query_scalar(
+                    r#"
+                    SELECT EXISTS (
+                        SELECT 1 FROM staff s
+                        WHERE s.is_active = true
+                          AND s.auto_issue = true
+                          AND NOT EXISTS (
+                              SELECT 1 FROM vouchers v
+                              WHERE v.staff_id = s.id AND v.voucher_date = $1
+                          )
+                    )
+                    "#,
+                )
+                .bind(today)
+                .fetch_one(&auto_issue_pool)
+                .await
+                .unwrap_or(false);
+
+                if has_missed_auto_staff {
                     tracing::info!(
-                        "⏰ [AUTO-SCHEDULER 10:00 WIB] Memulai penerbitan voucher otomatis harian untuk tanggal {}",
+                        "⏰ [AUTO-SCHEDULER] Memproses penerbitan/susulan voucher auto_issue=true untuk tanggal {}",
                         today
                     );
-
-                    match voucher_kantin_backend::issuer::run_issue_vouchers(
+                    match voucher_kantin_backend::issuer::run_auto_issue_vouchers(
                         &auto_issue_pool,
                         &auto_issue_cfg,
                         Some(today),
-                        false, // force=false (hormati hari libur nasional)
-                        false, // resend=false (hanya terbitkan yang belum terbit/retry yang pending)
                     )
                     .await
                     {
                         Ok(summary) => {
                             tracing::info!(
-                                "✅ [AUTO-SCHEDULER 10:00 WIB] Selesai: {} voucher diterbitkan & dikirim, {} dilewati, {} gagal dari total {} staf aktif",
+                                "✅ [AUTO-SCHEDULER] Selesai ({}): {} masuk outbox, {} dilewati, {} gagal (target: {} staf)",
+                                today,
                                 summary.issued_count,
                                 summary.skipped_count,
                                 summary.failed_count,
                                 summary.total_staff
                             );
-                            last_issued_date = Some(today);
                         }
                         Err(e) => {
-                            tracing::warn!("⚠️ [AUTO-SCHEDULER 10:00 WIB] Dilewati/gagal: {}", e);
-                            if e.contains("libur") || e.contains("akhir pekan") {
-                                last_issued_date = Some(today);
-                            }
+                            tracing::warn!("⚠️ [AUTO-SCHEDULER] Gagal/dilewati: {}", e);
                         }
                     }
                 }
@@ -149,6 +199,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             axum::http::Method::GET,
             axum::http::Method::POST,
             axum::http::Method::PUT,
+            axum::http::Method::PATCH,
             axum::http::Method::DELETE,
             axum::http::Method::OPTIONS,
         ])
@@ -202,6 +253,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/voucher-preview", get(routes::admin::handle_admin_voucher_preview))
         .route_layer(middleware::from_fn_with_state(state.clone(), routes::auth::admin_auth_middleware));
 
+    // ── Rute Terproteksi: Pegawai & Mail Outbox (Admin Super IT Only) ─
+    let employee_routes = routes::employees::employee_router(state.clone());
+    let mail_admin_routes = routes::mail_admin::mail_admin_router(state.clone());
+
     // ── Rute Terproteksi: Biro Keuangan ───────────────────────────────
     let finance_routes = Router::new()
         .route("/summary", get(routes::finance::handle_finance_summary))
@@ -234,8 +289,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Logout kasir — hapus cookie tenant_sess
         .route("/keluar", post(routes::scan::handle_scan_logout))
         .route("/api/scan/logout", post(routes::scan::handle_scan_logout))
-        // Pasang router admin dan finance yang terproteksi middleware
+        // Pasang router admin, employees, dan finance yang terproteksi middleware
         .nest("/api/admin", admin_routes)
+        .merge(employee_routes)
+        .merge(mail_admin_routes)
         .nest("/api/finance", finance_routes)
         // Static assets dari React SPA
         .nest_service("/assets", ServeDir::new(format!("{}/assets", dist_path)))

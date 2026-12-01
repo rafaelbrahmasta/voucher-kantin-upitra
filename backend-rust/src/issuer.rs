@@ -1,8 +1,13 @@
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Utc};
 use sqlx::{PgPool, Row};
+
 use crate::config::Config;
 use crate::crypto;
-use crate::mailer::{self, VoucherEmailData};
+use crate::db::{self, EnqueueOutboxInput};
+use crate::employee_normalization::is_valid_email;
+use crate::mail::template::{
+    build_voucher_email_html, build_voucher_email_text, generate_qr_png_base64, VoucherEmailData,
+};
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct IssueSummary {
@@ -14,6 +19,14 @@ pub struct IssueSummary {
     pub skipped_holiday_or_weekend: bool,
     pub message: String,
     pub details: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssueScope {
+    /// Hanya staf yang secara eksplisit diaktifkan `auto_issue = true` (dipakai scheduler latar belakang).
+    AutoSchedulerOnly,
+    /// Semua staf aktif (`is_active = true`) (dipakai tombol terbitkan manual & CLI).
+    ManualAllActive,
 }
 
 /// Menghitung jam berlaku voucher (10:00 s.d 16:00 WIB dikonversi ke UTC)
@@ -58,20 +71,27 @@ fn generate_voucher_crypto(cfg: &Config, date_str: &str) -> GeneratedVoucher {
     }
 }
 
-/// Helper privat terpusat: membuat token baru, simpan/update ke database, dan kirim email.
-/// Digunakan oleh run_issue_vouchers dan resend_single_voucher (A3).
-async fn issue_or_regenerate_voucher(
+/// Helper privat terpusat: membuat/memutar token voucher di DB dan memasukkan tugas pengiriman ke `email_outbox`
+/// dalam satu transaksi database (cepat, tidak memanggil Graph API di dalam transaksi).
+async fn issue_or_regenerate_voucher_to_outbox(
     pool: &PgPool,
     cfg: &Config,
     existing_voucher_id: Option<i64>,
+    explicit_resend: bool,
+    employee_id: Option<i64>,
     staff_id: i64,
     staff_name: &str,
     staff_email: &str,
     date: NaiveDate,
-) -> Result<(i64, bool), String> {
+) -> Result<(i64, bool, bool), String> {
     let date_str = date.format("%Y-%m-%d").to_string();
     let (valid_from, valid_until) = calculate_voucher_validity(date);
     let g = generate_voucher_crypto(cfg, &date_str);
+
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("Gagal memulai transaksi penerbitan voucher: {}", e))?;
 
     let voucher_id = if let Some(target_id) = existing_voucher_id {
         let upd_sql = r#"
@@ -88,7 +108,7 @@ async fn issue_or_regenerate_voucher(
             .bind(valid_from)
             .bind(valid_until)
             .bind(target_id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("Gagal update voucher retry #{}: {}", target_id, e))?;
 
@@ -99,14 +119,15 @@ async fn issue_or_regenerate_voucher(
     } else {
         let ins_sql = r#"
             INSERT INTO vouchers (
-                staff_id, voucher_date, amount, token_hash, short_code_hash,
+                staff_id, employee_id, voucher_date, amount, token_hash, short_code_hash,
                 short_code, qr_payload, valid_from, valid_until, status, email_sent_at
             )
-            VALUES ($1, $2, 5000, $3, $4, $5, $6, $7, $8, 'issued', NULL)
+            VALUES ($1, $2, $3, 5000, $4, $5, $6, $7, $8, $9, 'issued', NULL)
             RETURNING id
         "#;
         sqlx::query_scalar(ins_sql)
             .bind(staff_id)
+            .bind(employee_id)
             .bind(date)
             .bind(&g.token_hash)
             .bind(&g.short_code_hash)
@@ -114,35 +135,107 @@ async fn issue_or_regenerate_voucher(
             .bind(&g.qr_payload)
             .bind(valid_from)
             .bind(valid_until)
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| format!("Gagal insert voucher: {}", e))?
     };
 
-    // Kirim email via Mailer
-    let email_data = VoucherEmailData {
-        staff_name,
-        staff_email,
-        date_str: &date_str,
-        qr_payload: &g.qr_payload,
-        short_code: &g.short_code,
+    // Jika ini pengiriman ulang / retry token baru, batalkan antrean lama yang belum sent
+    // agar tidak mengirim token lama yang sudah tidak valid.
+    if existing_voucher_id.is_some() {
+        sqlx::query(
+            r#"
+            UPDATE email_outbox
+            SET status = 'skipped',
+                sending_started_at = NULL,
+                last_error = 'Digantikan oleh permintaan penerbitan/kirim ulang token baru'
+            WHERE voucher_id = $1
+              AND status IN ('pending', 'failed')
+            "#,
+        )
+        .bind(voucher_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("Gagal menandai outbox lama: {}", e))?;
+    }
+
+    let trimmed_email = staff_email.trim().to_lowercase();
+    let email_valid = is_valid_email(&trimmed_email);
+
+    let (status, to_email, subject, html_body, text_body, inline_b64, inline_cid, err_note, queued_ok) =
+        if email_valid {
+            let qr_b64 = generate_qr_png_base64(&g.qr_payload)?;
+            let data = VoucherEmailData {
+                staff_name,
+                staff_email: &trimmed_email,
+                date_str: &date_str,
+                qr_payload: &g.qr_payload,
+                short_code: &g.short_code,
+            };
+            let helpdesk = cfg.mail_helpdesk_contact.as_deref();
+            let html = build_voucher_email_html(&data, helpdesk);
+            let txt = build_voucher_email_text(&data, helpdesk);
+            let subj = format!("Voucher Makan Kantin UPITRA - {}", date_str);
+            (
+                "pending",
+                trimmed_email.clone(),
+                subj,
+                html,
+                txt,
+                Some(qr_b64),
+                Some("voucher-qr".to_string()),
+                String::new(),
+                true,
+            )
+        } else {
+            (
+                "skipped",
+                trimmed_email.clone(),
+                format!("Voucher Makan Kantin UPITRA - {} (Email Tidak Tersedia)", date_str),
+                String::new(),
+                String::new(),
+                None,
+                None,
+                "Pegawai belum memiliki alamat email yang valid di sistem".to_string(),
+                false,
+            )
+        };
+
+    let idempotency_key = if existing_voucher_id.is_none() {
+        format!("voucher:{}:init", voucher_id)
+    } else if explicit_resend {
+        let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        format!("voucher:{}:resend:{}", voucher_id, nanos)
+    } else {
+        let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        format!("voucher:{}:retry:{}", voucher_id, nanos)
     };
 
-    let email_sent = match mailer::send_voucher_email(cfg, &email_data).await {
-        Ok(_) => {
-            let _ = sqlx::query("UPDATE vouchers SET email_sent_at = now() WHERE id = $1")
-                .bind(voucher_id)
-                .execute(pool)
-                .await;
-            true
-        }
-        Err(e) => {
-            tracing::warn!("Gagal kirim email voucher ke {}: {}", staff_email, e);
-            false
-        }
+    let outbox_in = EnqueueOutboxInput {
+        employee_id,
+        staff_id: Some(staff_id),
+        voucher_id: Some(voucher_id),
+        to_email,
+        subject,
+        body: html_body,
+        body_text: text_body,
+        inline_png_b64: inline_b64,
+        inline_cid,
+        status: status.to_string(),
+        last_error: err_note,
+        provider: cfg.mail_provider.clone(),
+        idempotency_key,
     };
 
-    Ok((voucher_id, email_sent))
+    let inserted_id = db::enqueue_email_outbox_tx(&mut tx, &outbox_in)
+        .await
+        .map_err(|e| format!("Gagal memasukkan email ke antrean outbox: {}", e))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| format!("Gagal commit transaksi voucher & outbox: {}", e))?;
+
+    Ok((voucher_id, queued_ok, inserted_id.is_some()))
 }
 
 pub async fn run_issue_vouchers(
@@ -152,21 +245,58 @@ pub async fn run_issue_vouchers(
     force: bool,
     resend: bool,
 ) -> Result<IssueSummary, String> {
+    run_issue_vouchers_with_scope(
+        pool,
+        cfg,
+        target_date,
+        force,
+        resend,
+        IssueScope::ManualAllActive,
+    )
+    .await
+}
+
+/// Jalur khusus penjadwal otomatis: hanya memproses `staff WHERE is_active = true AND auto_issue = true`.
+pub async fn run_auto_issue_vouchers(
+    pool: &PgPool,
+    cfg: &Config,
+    target_date: Option<NaiveDate>,
+) -> Result<IssueSummary, String> {
+    run_issue_vouchers_with_scope(
+        pool,
+        cfg,
+        target_date,
+        false,
+        false,
+        IssueScope::AutoSchedulerOnly,
+    )
+    .await
+}
+
+pub async fn run_issue_vouchers_with_scope(
+    pool: &PgPool,
+    cfg: &Config,
+    target_date: Option<NaiveDate>,
+    force: bool,
+    resend: bool,
+    scope: IssueScope,
+) -> Result<IssueSummary, String> {
     let wib = FixedOffset::east_opt(7 * 3600).unwrap();
     let date = target_date.unwrap_or_else(|| Utc::now().with_timezone(&wib).date_naive());
     let date_str = date.format("%Y-%m-%d").to_string();
 
     // 1. Cek apakah akhir pekan (Sabtu / Minggu)
-    let is_weekend = date.weekday() == chrono::Weekday::Sat || date.weekday() == chrono::Weekday::Sun;
+    let is_weekend =
+        date.weekday() == chrono::Weekday::Sat || date.weekday() == chrono::Weekday::Sun;
 
     // 2. Cek apakah terdaftar di tabel hari libur (holidays)
-    let holiday_check: Option<String> = sqlx::query_scalar("SELECT description FROM holidays WHERE date = $1")
-        .bind(date)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| format!("Gagal memeriksa tabel holidays: {}", e))?;
+    let holiday_check: Option<String> =
+        sqlx::query_scalar("SELECT description FROM holidays WHERE date = $1")
+            .bind(date)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| format!("Gagal memeriksa tabel holidays: {}", e))?;
 
-    // A1: Flag --force HANYA melewati pengecekan akhir pekan dan hari libur
     if (is_weekend || holiday_check.is_some()) && !force {
         let reason = if is_weekend {
             "Akhir Pekan (Sabtu/Minggu)"
@@ -185,13 +315,20 @@ pub async fn run_issue_vouchers(
         });
     }
 
-    // 3. Ambil semua dosen/staf aktif
-    let staff_rows = sqlx::query(
-        "SELECT id, COALESCE(nip, '') AS nip, name, email, unit FROM staff WHERE is_active = true ORDER BY id"
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|e| format!("Gagal membaca data staff: {}", e))?;
+    // 3. Ambil penerima sesuai scope (AutoSchedulerOnly memfilter auto_issue = true)
+    let staff_sql = match scope {
+        IssueScope::AutoSchedulerOnly => {
+            "SELECT id, employee_id, COALESCE(nip, '') AS nip, name, email, unit FROM staff WHERE is_active = true AND auto_issue = true ORDER BY id"
+        }
+        IssueScope::ManualAllActive => {
+            "SELECT id, employee_id, COALESCE(nip, '') AS nip, name, email, unit FROM staff WHERE is_active = true ORDER BY id"
+        }
+    };
+
+    let staff_rows = sqlx::query(staff_sql)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("Gagal membaca data staff: {}", e))?;
 
     let total_staff = staff_rows.len();
     let mut issued_count = 0;
@@ -199,15 +336,14 @@ pub async fn run_issue_vouchers(
     let mut failed_count = 0;
     let mut details = Vec::new();
 
-    // A2: Loop setiap staf. TIDAK MENGGUNAKAN `?` di dalam loop agar error 1 staf tidak menghentikan staf lain.
     for s in &staff_rows {
         let staff_id: i64 = s.get("id");
+        let employee_id: Option<i64> = s.get("employee_id");
         let staff_name: String = s.get("name");
         let staff_email: String = s.get("email");
 
-        // Cek apakah staf ini sudah memiliki voucher hari ini
         let existing_res: Result<Option<(i64, Option<DateTime<Utc>>, String)>, _> = sqlx::query_as(
-            "SELECT id, email_sent_at, status::text FROM vouchers WHERE staff_id = $1 AND voucher_date = $2"
+            "SELECT id, email_sent_at, status::text FROM vouchers WHERE staff_id = $1 AND voucher_date = $2",
         )
         .bind(staff_id)
         .bind(date)
@@ -226,32 +362,77 @@ pub async fn run_issue_vouchers(
         let (target_voucher_id, is_retry) = if let Some((vid, email_sent_at, status_str)) = existing {
             if status_str != "issued" {
                 skipped_count += 1;
-                details.push(format!("Lewati: {} ({}) voucher hari ini berstatus '{}'", staff_name, staff_email, status_str));
+                details.push(format!(
+                    "Lewati: {} ({}) voucher hari ini berstatus '{}'",
+                    staff_name, staff_email, status_str
+                ));
                 continue;
             }
             if email_sent_at.is_some() {
-                // A1: Voucher yang emailnya sudah terkirim TIDAK BOLEH dibuat ulang tokennya jika resend false
                 if !resend {
                     skipped_count += 1;
-                    details.push(format!("Lewati: {} ({}) sudah menerima voucher aktif hari ini", staff_name, staff_email));
+                    details.push(format!(
+                        "Lewati: {} ({}) sudah menerima voucher aktif hari ini",
+                        staff_name, staff_email
+                    ));
                     continue;
                 }
-                // resend == true: sengaja membuat ulang token untuk voucher 'issued' yang emailnya sudah terkirim
                 (Some(vid), true)
             } else {
-                // email_sent_at is NULL: retry otomatis
+                // Jangan menggandakan email jika sudah ada baris outbox 'pending'/'sending'/'sent' untuk voucher ini,
+                // kecuali explicit resend=true atau sebelumnya gagal permanen ('failed').
+                let active_outbox: Option<String> = sqlx::query_scalar(
+                    r#"
+                    SELECT status::text
+                    FROM email_outbox
+                    WHERE voucher_id = $1
+                      AND status IN ('pending', 'sending', 'sent')
+                    ORDER BY id DESC
+                    LIMIT 1
+                    "#,
+                )
+                .bind(vid)
+                .fetch_optional(pool)
+                .await
+                .unwrap_or(None);
+
+                if let Some(st) = active_outbox {
+                    if !resend {
+                        skipped_count += 1;
+                        details.push(format!(
+                            "Lewati: {} ({}) email voucher sudah dalam status '{}'",
+                            staff_name, staff_email, st
+                        ));
+                        continue;
+                    }
+                }
                 (Some(vid), true)
             }
         } else {
-            // Belum punya voucher hari ini
             (None, false)
         };
 
-        match issue_or_regenerate_voucher(pool, cfg, target_voucher_id, staff_id, &staff_name, &staff_email, date).await {
-            Ok((voucher_id, email_sent)) => {
+        match issue_or_regenerate_voucher_to_outbox(
+            pool,
+            cfg,
+            target_voucher_id,
+            resend,
+            employee_id,
+            staff_id,
+            &staff_name,
+            &staff_email,
+            date,
+        )
+        .await
+        {
+            Ok((voucher_id, queued_ok, _)) => {
                 issued_count += 1;
                 let action_tag = if is_retry { "Kirim Ulang" } else { "Terbit" };
-                let mail_note = if email_sent { "Email Terkirim" } else { "Email Tertunda / Gagal" };
+                let mail_note = if queued_ok {
+                    "Masuk Antrean Outbox"
+                } else {
+                    "Email Dilewati (alamat kosong/tidak valid)"
+                };
                 details.push(format!(
                     "Voucher #{} [Rp5.000] ({}, {}) -> {} ({})",
                     voucher_id, action_tag, mail_note, staff_name, staff_email
@@ -265,7 +446,7 @@ pub async fn run_issue_vouchers(
     }
 
     let message = format!(
-        "Penerbitan voucher selesai untuk tanggal {}: {} diterbitkan, {} dilewati, {} gagal (total {} staf aktif).",
+        "Penerbitan voucher selesai untuk tanggal {}: {} diterbitkan, {} dilewati, {} gagal (total {} staf target).",
         date_str, issued_count, skipped_count, failed_count, total_staff
     );
 
@@ -281,7 +462,7 @@ pub async fn run_issue_vouchers(
     })
 }
 
-// ── Kirim Ulang / Buat Ulang Voucher Tunggal (A4: Perketat Validasi) ────
+// ── Kirim Ulang / Buat Ulang Voucher Tunggal ────────────────────────────
 
 pub async fn resend_single_voucher(
     pool: &PgPool,
@@ -301,16 +482,8 @@ pub async fn resend_single_voucher_at(
 ) -> Result<String, String> {
     let date = now_wib.date_naive();
 
-    // A4: Tolak jika sekarang sudah melewati valid_until (16:00 WIB)
-    let (_, valid_until) = calculate_voucher_validity(date);
-    let now_utc = now_wib.with_timezone(&Utc);
-    if now_utc >= valid_until {
-        return Err("Voucher hari ini sudah kedaluwarsa (melewati batas pukul 16:00 WIB), tidak dapat dikirim ulang.".to_string());
-    }
-
-    // 1. Ambil data staf dan voucher hari ini
     let q = r#"
-        SELECT s.id AS staff_id, s.name AS staff_name, s.email AS staff_email, s.is_active,
+        SELECT s.id AS staff_id, s.employee_id, s.name AS staff_name, s.email AS staff_email, s.is_active,
                v.id AS voucher_id, v.status::text AS voucher_status
         FROM staff s
         LEFT JOIN vouchers v ON v.staff_id = s.id AND v.voucher_date = $2
@@ -326,12 +499,26 @@ pub async fn resend_single_voucher_at(
         .ok_or_else(|| "Staf tidak ditemukan.".to_string())?;
 
     let is_active: bool = row.get("is_active");
+    let employee_id: Option<i64> = row.get("employee_id");
     let staff_name: String = row.get("staff_name");
     let staff_email: String = row.get("staff_email");
 
-    // A4: Tolak jika staf tidak aktif
+    // Tolak jika staf tidak aktif (diperiksa sebelum kedaluwarsa agar status nonaktif selalu terdeteksi)
     if !is_active {
-        return Err(format!("Staf {} berstatus nonaktif, tidak dapat mengirim ulang voucher.", staff_name));
+        return Err(format!(
+            "Staf {} berstatus nonaktif, tidak dapat mengirim ulang voucher.",
+            staff_name
+        ));
+    }
+
+    // Tolak jika sekarang sudah melewati valid_until (16:00 WIB)
+    let (_, valid_until) = calculate_voucher_validity(date);
+    let now_utc = now_wib.with_timezone(&Utc);
+    if now_utc >= valid_until {
+        return Err(
+            "Voucher hari ini sudah kedaluwarsa (melewati batas pukul 16:00 WIB), tidak dapat dikirim ulang."
+                .to_string(),
+        );
     }
 
     let voucher_id: Option<i64> = row.get("voucher_id");
@@ -339,7 +526,6 @@ pub async fn resend_single_voucher_at(
         "Staf ini belum memiliki voucher yang diterbitkan untuk hari ini.".to_string()
     })?;
 
-    // A4: Tetap tolak jika status bukan 'issued'
     let voucher_status: Option<String> = row.get("voucher_status");
     let status = voucher_status.unwrap_or_default();
     if status != "issued" {
@@ -349,11 +535,12 @@ pub async fn resend_single_voucher_at(
         ));
     }
 
-    // A3: Panggil fungsi helper privat terpusat
-    let (_, email_sent) = issue_or_regenerate_voucher(
+    let (_, queued_ok, _) = issue_or_regenerate_voucher_to_outbox(
         pool,
         cfg,
         Some(voucher_id),
+        true,
+        employee_id,
         staff_id,
         &staff_name,
         &staff_email,
@@ -361,9 +548,15 @@ pub async fn resend_single_voucher_at(
     )
     .await?;
 
-    if email_sent {
-        Ok(format!("Voucher baru berhasil dibuat dan dikirimkan ke email {}", staff_email))
+    if queued_ok {
+        Ok(format!(
+            "Voucher baru berhasil dibuat dan dimasukkan ke antrean pengiriman email ke {}",
+            staff_email
+        ))
     } else {
-        Err(format!("Token voucher baru telah dibuat di database, namun pengiriman email ke {} gagal", staff_email))
+        Err(format!(
+            "Token voucher baru dibuat, namun pengiriman ke '{}' dilewati karena alamat email tidak valid/kosong.",
+            staff_email
+        ))
     }
 }

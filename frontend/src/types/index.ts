@@ -5,6 +5,7 @@ export interface Staff {
   email: string
   unit: string
   is_active: boolean
+  auto_issue?: boolean
   today_voucher_id?: number
   today_voucher_code?: string
   today_qr_payload?: string

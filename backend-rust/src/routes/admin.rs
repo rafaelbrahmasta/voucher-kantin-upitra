@@ -2,7 +2,6 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use axum_extra::extract::CookieJar;
-use chrono::{Datelike, Timelike};
 use serde::Deserialize;
 use sqlx::Row;
 use std::sync::Arc;
@@ -37,32 +36,6 @@ pub async fn handle_admin_staff_list(
     State(state): State<Arc<AppState>>,
     Query(query): Query<StaffQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
-    let now_wib = chrono::Utc::now().with_timezone(&wib);
-    let is_weekday = matches!(
-        now_wib.weekday(),
-        chrono::Weekday::Mon | chrono::Weekday::Tue | chrono::Weekday::Wed | chrono::Weekday::Thu | chrono::Weekday::Fri
-    );
-
-    // Otomatis terbitkan voucher jika hari kerja & rentang jam operasional (10:00 - 16:00 WIB)
-    // dan ada staf aktif yang belum memiliki voucher hari ini
-    if is_weekday && now_wib.hour() >= 10 && now_wib.hour() < 16 {
-        let today = now_wib.date_naive();
-        let unissued: Result<(i64,), _> = sqlx::query_as(
-            "SELECT count(*) FROM staff s WHERE s.is_active = true AND NOT EXISTS (SELECT 1 FROM vouchers v WHERE v.staff_id = s.id AND v.voucher_date = $1)"
-        )
-        .bind(today)
-        .fetch_one(&state.pool)
-        .await;
-
-        if let Ok((count,)) = unissued {
-            if count > 0 {
-                tracing::info!("Auto-issuing vouchers for {} active staff on admin load", count);
-                let _ = crate::issuer::run_issue_vouchers(&state.pool, &state.config, Some(today), false, false).await;
-            }
-        }
-    }
-
     let staff = crate::db::list_staff(&state.pool, query.q.as_deref())
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
@@ -454,10 +427,14 @@ pub async fn handle_transactions(
     let txs: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
-            let at_utc: chrono::DateTime<chrono::Utc> = r.get("used_at");
-            let at_wib = at_utc.with_timezone(&wib);
+            let at_utc_opt: Option<chrono::DateTime<chrono::Utc>> = r.get("used_at");
+            let at_iso = if let Some(utc) = at_utc_opt {
+                utc.with_timezone(&wib).to_rfc3339()
+            } else {
+                chrono::Utc::now().with_timezone(&wib).to_rfc3339()
+            };
             serde_json::json!({
-                "At": at_wib.to_rfc3339(),
+                "At": at_iso,
                 "Staff": r.get::<String, _>("staff"),
                 "Unit": r.get::<String, _>("unit"),
                 "Tenant": r.get::<String, _>("tenant"),
@@ -610,19 +587,17 @@ pub async fn handle_admin_staff_get_voucher(
 
     let final_row = match voucher_id_opt {
         Some(_) => row,
-        None if is_active => {
-            // Jika staf aktif dan belum ada voucher hari ini, buat otomatis
-            let _ = crate::issuer::run_issue_vouchers(&state.pool, &state.config, Some(today), false, false).await;
-            sqlx::query(sql)
-                .bind(id)
-                .bind(today)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?
-                .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Staf tidak ditemukan" }))))?
+        None if !is_active => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Voucher hari ini belum diterbitkan (staf nonaktif)" })),
+            ));
         }
         None => {
-            return Err((StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Voucher hari ini belum diterbitkan (staf nonaktif)" }))));
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Voucher hari ini belum diterbitkan untuk staf ini" })),
+            ));
         }
     };
 

@@ -107,19 +107,19 @@ Server akan aktif di: **`http://localhost:8080`**
 
 ## 🎟️ Penerbitan Voucher Harian (Otomatis & Manual)
 
-### ⏰ 1. Otomatisasi Pukul 10:00 WIB (Default)
-Backend server secara otomatis menjalankan worker penerbitan voucher harian **setiap hari kerja (Senin–Jumat) tepat pukul 10:00 WIB** (waktu operasional voucher kantin kampus 10:00 – 16:00 WIB).
-- Voucher diterbitkan untuk seluruh dosen & staf yang berstatus aktif.
-- Menghormati kalender hari libur nasional (tabel `holidays`) dan akhir pekan.
-- Bersifat idempoten: voucher yang sudah berhasil dikirim tidak akan diproses ulang.
-- **Admin IT tidak perlu mengklik tombol manual setiap hari.**
+### ⏰ 1. Otomatisasi Terkontrol & Aman (`VOUCHER_AUTO_ISSUE_ENABLED` + `auto_issue`)
+Untuk mencegah pengiriman massal yang tidak disengaja ke data pegawai sebelum kesiapan produksi dikonfirmasi:
+- Penjadwal otomatis hari kerja (`10:00–16:00 WIB`) secara default **NONAKTIF** (`VOUCHER_AUTO_ISSUE_ENABLED=false`).
+- Saat `VOUCHER_AUTO_ISSUE_ENABLED=true`, penjadwal otomatis **hanya** menerbitkan voucher untuk baris `staff` yang memiliki `is_active = true` dan `auto_issue = true` (kolom migrasi `0006_email_outbox.sql`).
+- Seluruh permintaan penerbitan/pengiriman ulang memasukkan tugas email ke tabel **`email_outbox`** dalam transaksi database yang sama dan diproses di latar belakang oleh worker ber-rate-limit (`MAIL_RATE_PER_MINUTE=20`).
+- Mode pengiriman email default adalah **`MAIL_PROVIDER=dry_run`** (tidak mengirim email sungguhan ke mana pun). Lihat panduan serah terima IT Microsoft 365 pada [docs/MAIL_GRAPH_SETUP.md](docs/MAIL_GRAPH_SETUP.md) saat izin Microsoft Graph `Mail.Send` sudah siap.
 
-### 📱 2. Desain Kartu Voucher (QR Code & Nomor Kode Berdampingan)
+### 📱 2. Desain Kartu Voucher (QR Code Inline CID & Nomor Kode Cadangan)
 Setiap email voucher resmi yang diterima dosen/staf memuat:
-- **Gambar QR Code Resmi**: Di-render langsung menggunakan format gambar beresolusi tinggi (Base64 PNG embedded) sehingga langsung tampil di semua perangkat tanpa risiko terblokir sebagai lampiran terpisah.
-- **Nomor Kode Voucher Cadangan**: Kode alfanumerik unik (misal `UP-2026-X89K2P`) dengan tipografi monospace jelas, tepat di bawah QR Code.
+- **Gambar QR Code Resmi (`cid:voucher-qr`)**: Dikirim sebagai *inline file attachment* (`isInline: true`) agar tampil rapi di Outlook 365 / klien email modern tanpa memakai data URI.
+- **Nomor Kode Voucher Cadangan (8 Karakter)**: Kode alfanumerik unik (misal `X8K2-P9Q4`) tetap ditulis sebagai teks di badan HTML maupun versi plaintext email sebagai cadangan bila gambar diblokir.
 - Kasir stan kantin dapat memindai QR Code menggunakan kamera HP, atau menginput Nomor Kode secara manual jika kamera kasir mengalami kendala.
-- Format kartu voucher dapat dipratinjau langsung di portal Admin melalui tombol **"Preview Voucher (QR & Kode)"**.
+- Format kartu voucher dapat dipratinjau langsung di portal Admin melalui tombol **"Preview Voucher (QR & Kode)"** dan status antrean email dapat dipantau melalui menu **Status Email** (`/admin/email`).
 
 ### 🛠️ 3. Penerbitan Cadangan Manual (Bila Dibutuhkan)
 

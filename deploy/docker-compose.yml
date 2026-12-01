@@ -18,8 +18,11 @@ services:
       - ../migrations/0002_admin_master.sql:/docker-entrypoint-initdb.d/0002_admin_master.sql:ro
       - ../migrations/0003_admin_login.sql:/docker-entrypoint-initdb.d/0003_admin_login.sql:ro
       - ../migrations/0004_payout_status.sql:/docker-entrypoint-initdb.d/0004_payout_status.sql:ro
-      - ./dev_seed.sql:/docker-entrypoint-initdb.d/0005_dev_seed.sql:ro
-      - ./dev_menu_seed.sql:/docker-entrypoint-initdb.d/0006_dev_menu_seed.sql:ro
+      - ../migrations/0005_employees.sql:/docker-entrypoint-initdb.d/0005_employees.sql:ro
+      - ./dev_seed.sql:/docker-entrypoint-initdb.d/0006_dev_seed.sql:ro
+      - ./dev_menu_seed.sql:/docker-entrypoint-initdb.d/0007_dev_menu_seed.sql:ro
+      - ../migrations/0006_email_outbox.sql:/docker-entrypoint-initdb.d/0008_email_outbox.sql:ro
+      - ../migrations/0007_scheduler_and_bulk.sql:/docker-entrypoint-initdb.d/0009_scheduler_and_bulk.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U voucher -d voucher"]
       interval: 5s

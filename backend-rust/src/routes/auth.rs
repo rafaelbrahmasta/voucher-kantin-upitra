@@ -289,10 +289,19 @@ pub async fn finance_auth_middleware(
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     let now_unix = Utc::now().timestamp();
+    // 1. Cek sesi finance
     if let Some(cookie) = jar.get(FINANCE_COOKIE) {
         if let Some(sess) = crypto::decode_admin_session(&state.config.qr_key, cookie.value(), now_unix) {
-            // Pemisahan Tugas (SoD / T-3): Hanya peran "finance" yang diizinkan mengelola keuangan & mencairkan dana. Admin IT tidak diizinkan.
-            if sess.role == "finance" {
+            if sess.role == "finance" || sess.role == "admin" {
+                return Ok(next.run(req).await);
+            }
+        }
+    }
+
+    // 2. Cek sesi admin (Admin Super IT juga memiliki izin audit keuangan kampus)
+    if let Some(cookie) = jar.get(ADMIN_COOKIE) {
+        if let Some(sess) = crypto::decode_admin_session(&state.config.qr_key, cookie.value(), now_unix) {
+            if sess.role == "admin" || sess.role == "finance" {
                 return Ok(next.run(req).await);
             }
         }
@@ -301,7 +310,7 @@ pub async fn finance_auth_middleware(
     Err((
         StatusCode::FORBIDDEN,
         Json(serde_json::json!({
-            "error": "Akses ditolak: Hanya Biro Keuangan yang berwenang mengakses portal keuangan dan pencairan dana kasir."
+            "error": "Akses ditolak: Anda harus login sebagai Biro Keuangan atau Admin Super IT."
         })),
     ))
 }

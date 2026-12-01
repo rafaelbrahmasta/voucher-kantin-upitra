@@ -7,12 +7,12 @@ import {
   CheckCircle2,
   RefreshCw,
   Printer,
-  DollarSign,
-  Building,
   Clock,
-  AlertTriangle,
+  Ticket,
+  Coins,
 } from 'lucide-react'
 import { api } from '../../services/api'
+import { Card, Badge, StatCard, PageHeader } from '../../components/ui'
 
 // Helper tanggal & jam zona waktu WIB (Asia/Jakarta, UTC+7) (B4)
 const getWibDateStr = () => {
@@ -44,12 +44,23 @@ export default function FinancePayoutsPage() {
     loadPayouts(date)
   }, [date])
 
-  const loadPayouts = async (selectedDate: string) => {
+  // Live Auto-Refresh Polling setiap 5 detik khusus hari ini
+  useEffect(() => {
+    const isToday = date === getWibDateStr()
+    if (!isToday) return
+
+    const interval = setInterval(() => {
+      loadPayouts(date, true)
+    }, 5000)
+
+    return () => clearInterval(interval)
+  }, [date])
+
+  const loadPayouts = async (selectedDate: string, silent = false) => {
     try {
-      setLoading(true)
+      if (!silent) setLoading(true)
       const res = await api.finance.getPayouts(selectedDate)
       setData(res)
-      // Baca status pencairan yang sudah tersimpan di database
       if (res?.payouts) {
         const transferred = new Set<number>(
           res.payouts.filter((p: any) => p.transferred).map((p: any) => p.id)
@@ -59,16 +70,21 @@ export default function FinancePayoutsPage() {
     } catch (err) {
       console.error('Failed to load payouts', err)
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }
 
   const formatRupiah = (val: number) => {
-    return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(val || 0)
+    return new Intl.NumberFormat('id-ID', {
+      style: 'currency',
+      currency: 'IDR',
+      maximumFractionDigits: 0,
+    }).format(val || 0)
   }
 
   const handleMarkTransferred = async (id: number, name: string, amount: number) => {
-    if (!window.confirm(`Konfirmasi pencairan kas sebesar ${formatRupiah(amount)} untuk "${name}"?`)) return
+    if (!window.confirm(`Konfirmasi pencairan kas sebesar ${formatRupiah(amount)} untuk "${name}"?`))
+      return
 
     try {
       await api.finance.claimPayout(id, date)
@@ -91,96 +107,102 @@ export default function FinancePayoutsPage() {
     <div className="space-y-6">
       {/* Toast Notification */}
       {successToast && (
-        <div className="fixed top-20 right-6 z-50 bg-emerald-500/90 border border-emerald-400 text-white px-4 py-3 rounded-xl shadow-2xl backdrop-blur-md flex items-center gap-2.5">
-          <CheckCircle2 className="w-5 h-5" />
+        <div className="fixed top-20 right-6 z-50 bg-emerald-600 text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-2.5">
+          <CheckCircle2 className="w-5 h-5" strokeWidth={1.5} />
           <span className="text-xs font-semibold">{successToast}</span>
         </div>
       )}
 
       {/* Warning Banner: Cut-off Waktu Pencairan Jam 16:00 */}
       {isTodayBeforeClosing && (
-        <div className="bg-amber-50 border border-amber-300 text-amber-900 px-4 py-3 rounded-2xl flex items-start gap-3 text-xs shadow-xs">
-          <Clock className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+        <div className="bg-amber-50 border border-amber-200 text-amber-900 px-4 py-3.5 rounded-2xl flex items-start gap-3 text-xs shadow-card">
+          <Clock className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" strokeWidth={1.5} />
           <div>
             <span className="font-bold text-amber-950">Pencairan Hari Ini Dibuka Pukul 16:00 WIB</span>
-            <p className="text-[11px] text-amber-800 mt-0.5">
-              Untuk mencegah voucher kasir tertinggal atau terkunci sebelum operasional makan siang berakhir, pencairan kas transaksi hari ini baru dapat diproses setelah pukul 16:00 WIB. Transaksi tanggal kemarin atau sebelumnya dapat dicairkan kapan saja.
+            <p className="text-xs text-amber-800 mt-0.5 leading-relaxed">
+              Untuk mencegah voucher kasir tertinggal sebelum operasional makan siang berakhir, pencairan kas transaksi hari ini diproses setelah pukul 16:00 WIB. Tanggal sebelumnya dapat dicairkan kapan saja.
             </p>
           </div>
         </div>
       )}
 
       {/* Header Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h2 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight flex items-center gap-2.5">
-            <HandCoins className="w-6 h-6 text-amber-600" />
-            Rekap Pencairan Kas Stan Kantin
-          </h2>
-          <p className="text-xs text-slate-500 mt-1">
-            Validasi klaim voucher makan harian untuk pencairan dana subsidi ke rekening bank mitra kantin UPITRA.
-          </p>
-        </div>
+      <PageHeader
+        periodLabel={data?.dateLabel || date}
+        title="Rekap Pencairan Kas Stan Kantin"
+        subtitle="Validasi klaim voucher makan harian untuk pencairan dana subsidi ke rekening bank mitra kantin UPITRA."
+        actions={
+          <>
+            <div className="min-h-[40px] flex items-center gap-2 bg-subtle border border-line px-3 py-2 rounded-xl">
+              <Calendar className="w-4 h-4 text-brand-blue shrink-0" strokeWidth={1.5} />
+              <input
+                type="date"
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                aria-label="Pilih tanggal pencairan"
+                className="bg-transparent text-xs text-ink font-semibold focus:outline-none cursor-pointer"
+              />
+            </div>
 
-        <div className="flex items-center gap-2">
-          <div className="flex items-center gap-2 bg-white border border-slate-200 px-3.5 py-2 rounded-xl shadow-xs">
-            <Calendar className="w-4 h-4 text-sky-600" />
-            <input
-              type="date"
-              value={date}
-              onChange={(e) => setDate(e.target.value)}
-              className="bg-transparent text-xs text-slate-800 font-semibold focus:outline-none cursor-pointer"
-            />
-          </div>
+            <button
+              type="button"
+              onClick={handlePrint}
+              title="Cetak invoice rekapitulasi"
+              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 bg-surface hover:bg-slate-50 text-ink rounded-xl border border-line text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <Printer className="w-4 h-4 text-brand-blue" strokeWidth={1.5} />
+              <span>Cetak / PDF</span>
+            </button>
 
-          <button
-            onClick={handlePrint}
-            title="Cetak invoice rekapitulasi"
-            className="flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-slate-50 text-slate-700 rounded-xl border border-slate-200 text-xs font-bold shadow-xs transition-colors"
-          >
-            <Printer className="w-4 h-4 text-sky-600" />
-            <span>Cetak / PDF</span>
-          </button>
-
-          <button
-            onClick={() => loadPayouts(date)}
-            className="p-2.5 bg-white hover:bg-slate-50 text-slate-600 rounded-xl border border-slate-200 shadow-xs transition-colors"
-          >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
-      </div>
+            <button
+              type="button"
+              onClick={() => loadPayouts(date)}
+              aria-label="Muat ulang rekap pencairan"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-slate-50 text-ink-secondary hover:text-brand-blue rounded-xl border border-line transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.5} />
+            </button>
+          </>
+        }
+      />
 
       {/* Summary KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-white border border-sky-100 rounded-2xl p-5 shadow-xs">
-          <span className="text-xs text-slate-500 font-bold uppercase tracking-wider">Total Voucher Diklaim</span>
-          <div className="text-2xl font-black text-slate-900 mt-1">
-            {data?.totalCount || 0} <span className="text-xs font-medium text-slate-400">lembar</span>
-          </div>
-        </div>
+        <StatCard
+          highlighted
+          label="Total Voucher Diklaim"
+          value={data?.totalCount || 0}
+          unit="lembar"
+          icon={Ticket}
+          iconTone="blue"
+          footerText="Voucher tervalidasi kasir"
+        />
 
-        <div className="bg-white border border-amber-100 rounded-2xl p-5 shadow-xs">
-          <span className="text-xs text-amber-700 font-bold uppercase tracking-wider">Total Dana Subsidi Dibayarkan</span>
-          <div className="text-2xl font-black text-amber-600 mt-1 font-mono">
-            {formatRupiah(data?.totalAmount || 0)}
-          </div>
-        </div>
+        <StatCard
+          label="Total Dana Subsidi"
+          value={formatRupiah(data?.totalAmount || 0)}
+          icon={Coins}
+          iconTone="amber"
+          valueClassName="text-amber-700 font-mono text-2xl sm:text-[26px]"
+          footerText="Nominal transfer ke mitra"
+        />
 
-        <div className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-xs">
-          <span className="text-xs text-slate-500 font-bold uppercase tracking-wider">Tanggal Operasional</span>
-          <div className="text-lg font-bold text-slate-800 mt-1">
-            {data?.dateLabel || date}
-          </div>
-        </div>
+        <StatCard
+          label="Tanggal Operasional"
+          value={data?.dateLabel || date}
+          icon={Calendar}
+          iconTone="emerald"
+          valueClassName="text-ink text-xl sm:text-2xl"
+          footerText={isTodayBeforeClosing ? 'Cut-off pukul 16:00 WIB' : 'Siap dicairkan'}
+        />
       </div>
 
       {/* Payouts Table */}
-      <div className="bg-white border border-slate-200/80 rounded-2xl overflow-hidden shadow-xs">
+      <Card padding="none" className="overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="bg-sky-50/70 border-b border-slate-200 text-slate-700 font-bold uppercase tracking-wider text-[11px]">
+              <tr className="bg-subtle border-b border-line text-ink-secondary font-semibold uppercase tracking-wider text-[11px]">
                 <th className="py-3.5 px-4">Stan & Lokasi</th>
                 <th className="py-3.5 px-4">Pemilik Stan</th>
                 <th className="py-3.5 px-4">Rekening Tujuan Pencairan</th>
@@ -192,76 +214,74 @@ export default function FinancePayoutsPage() {
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={6} className="py-12 text-center text-slate-400">
-                    <div className="inline-block w-6 h-6 border-2 border-sky-500 border-t-transparent rounded-full animate-spin mb-2"></div>
+                  <td colSpan={6} className="py-12 text-center text-ink-secondary">
+                    <div className="inline-block w-6 h-6 border-2 border-brand-blue border-t-transparent rounded-full animate-spin mb-2"></div>
                     <p>Memuat rekapitulasi pencairan kas...</p>
                   </td>
                 </tr>
               ) : !data?.payouts || data.payouts.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-12 text-center text-slate-400">
-                    <HandCoins className="w-8 h-8 mx-auto text-slate-300 mb-2" />
-                    <p className="font-semibold text-slate-700">Belum ada klaim stan kantin pada tanggal ini.</p>
+                  <td colSpan={6} className="py-12 text-center text-ink-secondary">
+                    <HandCoins className="w-8 h-8 mx-auto text-slate-300 mb-2" strokeWidth={1.5} />
+                    <p className="font-semibold text-ink">
+                      Belum ada klaim stan kantin pada tanggal ini.
+                    </p>
                   </td>
                 </tr>
               ) : (
                 data.payouts.map((item: any) => {
                   const isDone = transferredSet.has(item.id)
                   return (
-                    <tr key={item.id} className="hover:bg-sky-50/30 transition-colors">
-                      {/* Stall */}
+                    <tr key={item.id} className="hover:bg-subtle/80 transition-colors">
                       <td className="py-3.5 px-4">
-                        <div className="font-bold text-slate-900 text-sm">{item.name}</div>
-                        <div className="text-[11px] text-slate-400 mt-0.5">{item.stall || 'Pujasera'}</div>
+                        <div className="font-bold text-ink text-sm">{item.name}</div>
+                        <div className="text-[11px] text-ink-muted mt-0.5">
+                          {item.stall || 'Pujasera'}
+                        </div>
                       </td>
 
-                      {/* Owner */}
-                      <td className="py-3.5 px-4 text-slate-600">
+                      <td className="py-3.5 px-4 text-ink-secondary">
                         <div className="flex items-center gap-1.5">
-                          <User className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <User className="w-3.5 h-3.5 text-ink-muted shrink-0" strokeWidth={1.5} />
                           <span>{item.owner || '-'}</span>
                         </div>
                       </td>
 
-                      {/* Bank Account */}
-                      <td className="py-3.5 px-4 text-slate-600">
+                      <td className="py-3.5 px-4 text-ink-secondary">
                         <div className="flex items-center gap-1.5 font-mono text-[11px]">
-                          <CreditCard className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                          <CreditCard className="w-3.5 h-3.5 text-brand-blue shrink-0" strokeWidth={1.5} />
                           <span>
-                            <strong className="text-slate-900">{item.bankName}</strong> {item.bankAccount || '-'}
+                            <strong className="text-ink">{item.bankName}</strong>{' '}
+                            {item.bankAccount || '-'}
                           </span>
                         </div>
                       </td>
 
-                      {/* Voucher Count */}
-                      <td className="py-3.5 px-4 text-center font-bold text-slate-900">
+                      <td className="py-3.5 px-4 text-center">
                         {item.count > 0 ? (
-                          <span className="inline-block px-2.5 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200 text-[11px]">
-                            {item.count} voucher
-                          </span>
+                          <Badge tone="blue">{item.count} voucher</Badge>
                         ) : (
-                          <span className="text-slate-400 font-normal">0</span>
+                          <span className="text-ink-muted font-normal">0</span>
                         )}
                       </td>
 
-                      {/* Amount */}
-                      <td className="py-3.5 px-4 text-right">
-                        <div className="font-mono text-emerald-600 font-black text-sm">
+                      <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                        <span className="font-mono text-emerald-700 font-bold text-sm tabular-nums">
                           {formatRupiah(item.amount)}
-                        </div>
+                        </span>
                       </td>
 
-                      {/* Status / Action */}
-                      <td className="py-3.5 px-4 text-right">
+                      <td className="py-3.5 px-4 text-right whitespace-nowrap">
                         {item.amount === 0 ? (
-                          <span className="text-slate-400 italic text-[11px]">Nihil</span>
+                          <span className="text-ink-muted italic text-[11px]">Nihil</span>
                         ) : isDone ? (
-                          <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            Kas Dicairkan
-                          </span>
+                          <Badge tone="emerald">
+                            <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.5} />
+                            <span>Kas Dicairkan</span>
+                          </Badge>
                         ) : (
                           <button
+                            type="button"
                             onClick={() => handleMarkTransferred(item.id, item.name, item.amount)}
                             disabled={isTodayBeforeClosing}
                             title={
@@ -269,7 +289,7 @@ export default function FinancePayoutsPage() {
                                 ? 'Pencairan hari ini baru dibuka setelah pukul 16:00 WIB'
                                 : 'Cairkan kas stan'
                             }
-                            className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-[11px] shadow-sm shadow-amber-500/20 transition-all hover:scale-[1.02] active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:scale-100"
+                            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-brand-gold hover:bg-brand-gold-hover text-white font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                           >
                             {isTodayBeforeClosing ? 'Tunggu 16:00 WIB' : 'Cairkan Kas'}
                           </button>
@@ -282,7 +302,7 @@ export default function FinancePayoutsPage() {
             </tbody>
           </table>
         </div>
-      </div>
+      </Card>
     </div>
   )
 }

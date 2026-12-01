@@ -1,12 +1,26 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
-  QrCode, CheckCircle2, XCircle, AlertCircle, Clock, LogOut,
-  Plus, Minus, ShoppingCart, ChevronRight, Loader2, RotateCcw,
-  Keyboard, Camera, List, Banknote
+  QrCode,
+  CheckCircle2,
+  XCircle,
+  AlertCircle,
+  Clock,
+  LogOut,
+  Plus,
+  Minus,
+  ShoppingCart,
+  ChevronRight,
+  Loader2,
+  RotateCcw,
+  Keyboard,
+  Camera,
+  List,
+  Banknote,
 } from 'lucide-react'
 import { api } from '../../services/api'
 import { MenuItemScan, ScanResult, TodayData } from '../../types'
+import { BrandLogo, Card, Badge } from '../../components/ui'
 import jsQR from 'jsqr'
 
 // ─── Tipe tampilan utama ───────────────────────────────────────────────
@@ -21,43 +35,78 @@ function ResultCard({
   onReset: () => void
 }) {
   const isOk = result.result === 'ok'
-  const configs: Record<string, { icon: React.ReactNode; color: string; bg: string; label: string; desc: string }> = {
-    ok:      { icon: <CheckCircle2 className="w-10 h-10" />, color: 'text-emerald-600', bg: 'border-emerald-200 bg-emerald-50/80', label: 'Voucher Diterima!', desc: `Rp${(result.amount ?? 0).toLocaleString('id')} berhasil diklaim` },
-    invalid: { icon: <XCircle className="w-10 h-10" />,      color: 'text-rose-600',    bg: 'border-rose-200 bg-rose-50/80',       label: 'QR Tidak Valid',   desc: 'Kode voucher tidak dikenali atau rusak' },
-    used:    { icon: <AlertCircle className="w-10 h-10" />,   color: 'text-amber-600',   bg: 'border-amber-200 bg-amber-50/80',     label: 'Sudah Digunakan',  desc: 'Voucher ini sudah diklaim sebelumnya' },
-    expired: { icon: <Clock className="w-10 h-10" />,         color: 'text-slate-600',   bg: 'border-slate-200 bg-slate-50',     label: 'Kedaluwarsa',      desc: 'Voucher hari ini sudah tidak berlaku' },
-    void:    { icon: <XCircle className="w-10 h-10" />,       color: 'text-rose-600',    bg: 'border-rose-200 bg-rose-50/80',       label: 'Dibatalkan',       desc: 'Voucher ini sudah dibatalkan' },
+  const configs: Record<
+    string,
+    { icon: React.ReactNode; color: string; bg: string; label: string; desc: string }
+  > = {
+    ok: {
+      icon: <CheckCircle2 className="w-10 h-10" strokeWidth={1.5} />,
+      color: 'text-emerald-700',
+      bg: 'border-emerald-200 bg-emerald-50/70',
+      label: 'Voucher Diterima!',
+      desc: `Rp${(result.amount ?? 0).toLocaleString('id')} berhasil diklaim`,
+    },
+    invalid: {
+      icon: <XCircle className="w-10 h-10" strokeWidth={1.5} />,
+      color: 'text-rose-700',
+      bg: 'border-rose-200 bg-rose-50/70',
+      label: 'QR Tidak Valid',
+      desc: 'Kode voucher tidak dikenali atau rusak',
+    },
+    used: {
+      icon: <AlertCircle className="w-10 h-10" strokeWidth={1.5} />,
+      color: 'text-amber-700',
+      bg: 'border-amber-200 bg-amber-50/70',
+      label: 'Sudah Digunakan',
+      desc: 'Voucher ini sudah diklaim sebelumnya',
+    },
+    expired: {
+      icon: <Clock className="w-10 h-10" strokeWidth={1.5} />,
+      color: 'text-ink-secondary',
+      bg: 'border-line bg-subtle',
+      label: 'Kedaluwarsa',
+      desc: 'Voucher hari ini sudah tidak berlaku',
+    },
+    void: {
+      icon: <XCircle className="w-10 h-10" strokeWidth={1.5} />,
+      color: 'text-rose-700',
+      bg: 'border-rose-200 bg-rose-50/70',
+      label: 'Dibatalkan',
+      desc: 'Voucher ini sudah dibatalkan',
+    },
   }
   const cfg = configs[result.result] ?? configs.invalid
 
   return (
-    <div className={`rounded-2xl border p-6 ${cfg.bg} flex flex-col gap-4 shadow-sm`}>
+    <div className={`rounded-2xl border p-6 ${cfg.bg} flex flex-col gap-4 shadow-card`}>
       {/* Status */}
       <div className="flex items-center gap-4">
         <div className={cfg.color}>{cfg.icon}</div>
         <div>
           <div className={`text-lg font-bold ${cfg.color}`}>{cfg.label}</div>
-          <div className="text-xs text-slate-600">{cfg.desc}</div>
+          <div className="text-xs text-ink-secondary">{cfg.desc}</div>
         </div>
       </div>
 
       {/* Detail staf */}
       {result.staff && (
-        <div className="bg-white rounded-xl p-3.5 border border-slate-200/80 text-xs space-y-1.5 shadow-xs">
+        <div className="bg-surface rounded-xl p-3.5 border border-line text-xs space-y-1.5">
           <div className="flex justify-between">
-            <span className="text-slate-500">Pemilik Voucher</span>
-            <span className="font-bold text-slate-800">{result.staff}</span>
+            <span className="text-ink-secondary">Pemilik Voucher</span>
+            <span className="font-bold text-ink">{result.staff}</span>
           </div>
           {result.unit && (
             <div className="flex justify-between">
-              <span className="text-slate-500">Unit / Fakultas</span>
-              <span className="text-slate-700 font-medium">{result.unit}</span>
+              <span className="text-ink-secondary">Unit / Fakultas</span>
+              <span className="text-ink font-medium">{result.unit}</span>
             </div>
           )}
           {isOk && result.amount && (
             <div className="flex justify-between border-t border-slate-100 pt-1.5 mt-1.5">
-              <span className="text-slate-500 font-medium">Nilai Voucher</span>
-              <span className="font-bold text-emerald-600">Rp{result.amount.toLocaleString('id')}</span>
+              <span className="text-ink-secondary font-medium">Nilai Voucher</span>
+              <span className="font-bold text-emerald-700">
+                Rp{result.amount.toLocaleString('id')}
+              </span>
             </div>
           )}
         </div>
@@ -65,26 +114,30 @@ function ResultCard({
 
       {/* Rincian pesanan */}
       {isOk && result.order && result.order.items.length > 0 && (
-        <div className="bg-white rounded-xl p-3.5 border border-slate-200/80 text-xs space-y-2 shadow-xs">
-          <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">Rincian Pesanan</div>
+        <div className="bg-surface rounded-xl p-3.5 border border-line text-xs space-y-2">
+          <div className="text-[11px] font-semibold text-ink-secondary uppercase tracking-wider mb-1">
+            Rincian Pesanan
+          </div>
           {result.order.items.map((item, i) => (
-            <div key={i} className="flex justify-between text-slate-700">
-              <span>{item.name} ×{item.qty}</span>
+            <div key={i} className="flex justify-between text-ink">
+              <span>
+                {item.name} ×{item.qty}
+              </span>
               <span className="font-medium">Rp{item.subtotal.toLocaleString('id')}</span>
             </div>
           ))}
           <div className="border-t border-slate-100 pt-2 mt-2 flex justify-between font-bold">
-            <span className="text-slate-600">Total Pesanan</span>
-            <span className="text-slate-900">Rp{result.order.total.toLocaleString('id')}</span>
+            <span className="text-ink-secondary">Total Pesanan</span>
+            <span className="text-ink">Rp{result.order.total.toLocaleString('id')}</span>
           </div>
           {result.order.pay > 0 && (
-            <div className="flex justify-between text-amber-700 font-bold bg-amber-50 p-2 rounded-lg border border-amber-200">
+            <div className="flex justify-between text-amber-800 font-bold bg-amber-50 p-2 rounded-lg border border-amber-200">
               <span>Bayar Tunai (selisih)</span>
               <span>Rp{result.order.pay.toLocaleString('id')}</span>
             </div>
           )}
           {result.order.pay <= 0 && (
-            <div className="flex justify-between text-emerald-700 font-bold bg-emerald-50 p-2 rounded-lg border border-emerald-200">
+            <div className="flex justify-between text-emerald-800 font-bold bg-emerald-50 p-2 rounded-lg border border-emerald-200">
               <span>Voucher menutup seluruh pesanan</span>
               <span>✓</span>
             </div>
@@ -93,11 +146,12 @@ function ResultCard({
       )}
 
       <button
+        type="button"
         onClick={onReset}
-        className="w-full flex items-center justify-center gap-2 bg-sky-600 hover:bg-sky-500 text-white rounded-xl py-3 text-xs font-bold shadow-md shadow-sky-600/20 transition-all"
+        className="w-full min-h-[44px] flex items-center justify-center gap-2 bg-brand-blue hover:bg-brand-blue-hover text-white rounded-xl py-2.5 text-xs font-semibold shadow-card transition-colors cursor-pointer"
       >
-        <RotateCcw className="w-4 h-4" />
-        Scan Berikutnya
+        <RotateCcw className="w-4 h-4" strokeWidth={1.5} />
+        <span>Scan Berikutnya</span>
       </button>
     </div>
   )
@@ -116,7 +170,7 @@ function MenuPicker({
   if (items.length === 0) return null
   return (
     <div className="space-y-2">
-      <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+      <div className="text-[11px] font-semibold text-ink-secondary uppercase tracking-wider">
         Pilih Menu (Opsional)
       </div>
       {items.map((item) => {
@@ -124,26 +178,34 @@ function MenuPicker({
         return (
           <div
             key={item.id}
-            className="flex items-center justify-between bg-white border border-slate-200 rounded-xl px-4 py-2.5 shadow-xs"
+            className="flex items-center justify-between bg-surface border border-line rounded-xl px-4 py-2.5 shadow-card"
           >
             <div>
-              <div className="text-xs font-bold text-slate-800">{item.name}</div>
-              <div className="text-[11px] text-slate-500 font-medium">Rp{item.price.toLocaleString('id')}</div>
+              <div className="text-xs font-bold text-ink">{item.name}</div>
+              <div className="text-[11px] text-ink-secondary font-medium">
+                Rp{item.price.toLocaleString('id')}
+              </div>
             </div>
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2">
               <button
+                type="button"
                 onClick={() => onChange(item.id, Math.max(0, qty - 1))}
                 disabled={qty === 0}
-                className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-30 flex items-center justify-center transition-all text-slate-700"
+                aria-label={`Kurangi ${item.name}`}
+                className="w-10 h-10 rounded-xl bg-subtle hover:bg-slate-200/70 disabled:opacity-30 flex items-center justify-center transition-colors text-ink cursor-pointer disabled:cursor-not-allowed"
               >
-                <Minus className="w-3.5 h-3.5" />
+                <Minus className="w-4 h-4" strokeWidth={1.5} />
               </button>
-              <span className="w-5 text-center text-xs font-bold text-slate-800">{qty}</span>
+              <span className="w-6 text-center text-xs font-bold text-ink tabular-nums">
+                {qty}
+              </span>
               <button
+                type="button"
                 onClick={() => onChange(item.id, qty + 1)}
-                className="w-7 h-7 rounded-lg bg-sky-600 hover:bg-sky-500 text-white flex items-center justify-center transition-all shadow-xs"
+                aria-label={`Tambah ${item.name}`}
+                className="w-10 h-10 rounded-xl bg-brand-blue hover:bg-brand-blue-hover text-white flex items-center justify-center transition-colors cursor-pointer"
               >
-                <Plus className="w-3.5 h-3.5" />
+                <Plus className="w-4 h-4" strokeWidth={1.5} />
               </button>
             </div>
           </div>
@@ -196,12 +258,15 @@ export default function ScanPage() {
       if (session.authenticated) {
         const name = session.stall || session.displayName || 'Stan Kantin'
         setStallName(name)
-        localStorage.setItem('upitra_kasir_session', JSON.stringify({
-          authenticated: true,
-          role: 'tenant',
-          tenantId: session.tenantId,
-          stall: name,
-        }))
+        localStorage.setItem(
+          'upitra_kasir_session',
+          JSON.stringify({
+            authenticated: true,
+            role: 'tenant',
+            tenantId: session.tenantId,
+            stall: name,
+          })
+        )
         loadMenu()
         loadToday()
         return
@@ -253,7 +318,6 @@ export default function ScanPage() {
         tick()
       }
     } catch {
-      // Gagal akses kamera (mungkin desktop atau izin ditolak), alihkan ke manual
       setInputMode('manual')
     }
   }, [])
@@ -308,7 +372,6 @@ export default function ScanPage() {
     setScanning(true)
     stopCamera()
 
-    // Susun pesanan dari keranjang
     const items = Object.entries(cart)
       .filter(([_, qty]) => qty > 0)
       .map(([id, qty]) => ({ id: Number(id), qty }))
@@ -365,9 +428,9 @@ export default function ScanPage() {
 
   if (authLoading) {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center font-sans text-slate-600">
+      <div className="min-h-screen bg-canvas flex items-center justify-center font-sans text-ink-secondary">
         <div className="flex items-center gap-3">
-          <Loader2 className="w-5 h-5 animate-spin text-sky-600" />
+          <Loader2 className="w-5 h-5 animate-spin text-brand-blue" strokeWidth={1.5} />
           <span className="text-xs font-semibold">Memuat portal kasir UPITRA...</span>
         </div>
       </div>
@@ -375,54 +438,60 @@ export default function ScanPage() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-800 font-sans flex flex-col max-w-md mx-auto border-x border-slate-200">
+    <div className="min-h-screen bg-canvas text-ink font-sans flex flex-col max-w-md mx-auto border-x border-line">
       {/* ── Header ── */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-sky-100 px-4 py-3 shadow-xs">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-sky-100 text-sky-700 flex items-center justify-center border border-sky-200">
-              <QrCode className="w-4 h-4" />
-            </div>
-            <div>
-              <div className="text-xs font-black text-slate-900 leading-tight">{stallName}</div>
-              <div className="text-[10px] text-sky-700 font-bold uppercase tracking-wider">Kasir UPITRA</div>
+      <header className="sticky top-0 z-30 bg-surface border-b border-line px-4 py-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <BrandLogo size="sm" />
+            <div className="min-w-0">
+              <div className="text-xs font-extrabold text-ink leading-tight truncate">
+                {stallName}
+              </div>
+              <div className="text-[10px] text-brand-blue font-semibold uppercase tracking-wider">
+                Kasir UPITRA
+              </div>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            {/* Badge hari ini */}
+
+          <div className="flex items-center gap-2 shrink-0">
             {todayData && (
-              <div className="hidden sm:flex items-center gap-1.5 bg-sky-50 border border-sky-200 rounded-full px-3 py-1 text-xs text-sky-800 font-semibold">
-                <Banknote className="w-3.5 h-3.5 text-sky-600" />
-                {todayData.count} scan · Rp{todayData.total.toLocaleString('id')}
+              <div className="hidden sm:flex items-center gap-1.5 bg-blue-50 border border-blue-100 rounded-full px-3 py-1 text-xs text-brand-blue font-semibold">
+                <Banknote className="w-3.5 h-3.5" strokeWidth={1.5} />
+                <span>
+                  {todayData.count} scan · Rp{todayData.total.toLocaleString('id')}
+                </span>
               </div>
             )}
             <button
+              type="button"
               onClick={handleLogout}
-              className="flex items-center gap-1 text-xs text-rose-700 hover:text-white bg-rose-50 hover:bg-rose-600 border border-rose-200 px-2.5 py-1.5 rounded-lg transition-all font-semibold"
+              className="min-h-[40px] flex items-center gap-1.5 text-xs text-ink-secondary hover:text-rose-600 bg-surface hover:bg-rose-50 border border-line hover:border-rose-200 px-3 py-1.5 rounded-xl transition-colors font-semibold cursor-pointer"
             >
-              <LogOut className="w-3.5 h-3.5" />
+              <LogOut className="w-4 h-4" strokeWidth={1.5} />
               <span className="hidden sm:inline">Keluar</span>
             </button>
           </div>
         </div>
 
         {/* Tab nav */}
-        <div className="flex gap-1 mt-3">
+        <div className="flex gap-1.5 mt-3 bg-subtle p-1 rounded-xl border border-line">
           {[
             { id: 'scan', label: 'Scanner', icon: Camera },
             { id: 'today', label: 'Hari Ini', icon: List },
           ].map(({ id, label, icon: Icon }) => (
             <button
+              type="button"
               key={id}
               onClick={() => setView(id as View)}
-              className={`flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl text-xs font-bold transition-all ${
+              className={`flex-1 min-h-[40px] flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                 view === id
-                  ? 'bg-sky-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:text-sky-700 hover:bg-sky-50'
+                  ? 'bg-brand-blue text-white shadow-card'
+                  : 'text-ink-secondary hover:text-ink'
               }`}
             >
-              <Icon className="w-3.5 h-3.5" />
-              {label}
+              <Icon className="w-4 h-4" strokeWidth={1.5} />
+              <span>{label}</span>
             </button>
           ))}
         </div>
@@ -430,92 +499,90 @@ export default function ScanPage() {
 
       {/* ── Main content ── */}
       <main className="flex-1 p-4 space-y-4 overflow-y-auto">
-        {/* Anti-manipulasi Security & Operating Hours Banner */}
-        <div className="bg-gradient-to-r from-emerald-50 via-sky-50 to-white border border-emerald-200 rounded-xl p-2.5 shadow-xs flex items-center justify-between text-[11px]">
-          <div className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-            <span className="font-extrabold text-slate-800">10:00 – 16:00 WIB</span>
-            <span className="text-slate-400">|</span>
-            <span className="text-emerald-800 font-medium">Proteksi Kriptografis Aktif</span>
+        {/* Security & Operating Hours Banner */}
+        <Card padding="sm" className="flex items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-brand-emerald shrink-0"></span>
+            <span className="font-bold text-ink">10:00 – 16:00 WIB</span>
+            <span className="text-ink-muted">|</span>
+            <span className="text-emerald-700 font-medium">Proteksi Kriptografis</span>
           </div>
-          <span className="text-[10px] bg-emerald-100 text-emerald-800 font-bold px-2 py-0.5 rounded-full border border-emerald-300">
-            HMAC-SHA256
-          </span>
-        </div>
+          <Badge tone="emerald">HMAC-SHA256</Badge>
+        </Card>
 
         {/* ======= VIEW: SCAN ======= */}
         {(view === 'scan' || view === 'result') && (
           <>
             {view === 'scan' && (
               <>
-                {/* Mode toggle */}
-                {window.location.protocol !== 'https:' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1' && (
-                  <div className="bg-amber-50 border border-amber-200 text-amber-800 text-[11px] p-2.5 rounded-xl flex items-center gap-2">
-                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                    <span>Akses HTTP: Browser HP membatasi kamera di HTTP. Buka via HTTPS atau gunakan tab <b>Ketik Kode</b> di bawah.</span>
-                  </div>
-                )}
+                {window.location.protocol !== 'https:' &&
+                  window.location.hostname !== 'localhost' &&
+                  window.location.hostname !== '127.0.0.1' && (
+                    <div className="bg-amber-50 border border-amber-200 text-amber-800 text-[11px] p-3 rounded-xl flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" strokeWidth={1.5} />
+                      <span>
+                        Akses HTTP: Browser HP membatasi kamera di HTTP. Buka via HTTPS atau
+                        gunakan tab <b>Ketik Kode</b> di bawah.
+                      </span>
+                    </div>
+                  )}
+
                 <div className="flex gap-2">
                   <button
+                    type="button"
                     onClick={() => setInputMode('camera')}
-                    className={`flex-1 flex items-center justify-center gap-2 py-2 rounded-xl text-xs font-bold border transition-all ${
+                    className={`flex-1 min-h-[42px] flex items-center justify-center gap-2 py-2 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
                       inputMode === 'camera'
-                        ? 'bg-sky-600 border-sky-600 text-white shadow-xs'
-                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                        ? 'bg-brand-blue border-brand-blue text-white'
+                        : 'bg-surface border-line text-ink-secondary hover:bg-slate-50'
                     }`}
                   >
-                    <Camera className="w-4 h-4" /> Kamera
+                    <Camera className="w-4 h-4" strokeWidth={1.5} />
+                    <span>Kamera</span>
                   </button>
                   <button
+                    type="button"
                     onClick={() => setInputMode('manual')}
-                    className={`flex-1 flex items-center justify-center gap-2 py-2 rounded-xl text-xs font-bold border transition-all ${
+                    className={`flex-1 min-h-[42px] flex items-center justify-center gap-2 py-2 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
                       inputMode === 'manual'
-                        ? 'bg-sky-600 border-sky-600 text-white shadow-xs'
-                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                        ? 'bg-brand-blue border-brand-blue text-white'
+                        : 'bg-surface border-line text-ink-secondary hover:bg-slate-50'
                     }`}
                   >
-                    <Keyboard className="w-4 h-4" /> Ketik Kode
+                    <Keyboard className="w-4 h-4" strokeWidth={1.5} />
+                    <span>Ketik Kode</span>
                   </button>
                 </div>
 
                 {/* Kamera viewfinder */}
                 {inputMode === 'camera' && (
-                  <div className="relative rounded-2xl overflow-hidden bg-slate-900 aspect-square border-2 border-sky-300 shadow-lg shadow-sky-900/10">
+                  <div className="relative rounded-2xl overflow-hidden bg-slate-900 aspect-square border border-line shadow-card">
                     <video
                       ref={videoRef}
                       className="w-full h-full object-cover"
                       muted
                       playsInline
                     />
-                    {/* Canvas tersembunyi untuk proses frame */}
                     <canvas ref={canvasRef} className="hidden" />
 
-                    {/* HUD overlay */}
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                      {/* Corner reticles */}
                       <div className="relative w-52 h-52">
-                        {/* Top-left */}
-                        <div className="absolute top-0 left-0 w-10 h-10 border-t-4 border-l-4 border-sky-400 rounded-tl-lg" />
-                        {/* Top-right */}
-                        <div className="absolute top-0 right-0 w-10 h-10 border-t-4 border-r-4 border-sky-400 rounded-tr-lg" />
-                        {/* Bottom-left */}
-                        <div className="absolute bottom-0 left-0 w-10 h-10 border-b-4 border-l-4 border-sky-400 rounded-bl-lg" />
-                        {/* Bottom-right */}
-                        <div className="absolute bottom-0 right-0 w-10 h-10 border-b-4 border-r-4 border-sky-400 rounded-br-lg" />
-                        {/* Laser scan line */}
-                        <div className="absolute left-2 right-2 top-1/2 h-0.5 bg-sky-400 animate-laser shadow-[0_0_12px_#38bdf8]" />
+                        <div className="absolute top-0 left-0 w-10 h-10 border-t-4 border-l-4 border-blue-400 rounded-tl-lg" />
+                        <div className="absolute top-0 right-0 w-10 h-10 border-t-4 border-r-4 border-blue-400 rounded-tr-lg" />
+                        <div className="absolute bottom-0 left-0 w-10 h-10 border-b-4 border-l-4 border-blue-400 rounded-bl-lg" />
+                        <div className="absolute bottom-0 right-0 w-10 h-10 border-b-4 border-r-4 border-blue-400 rounded-br-lg" />
+                        <div className="absolute left-2 right-2 top-1/2 h-0.5 bg-blue-400 animate-laser shadow-[0_0_12px_#60a5fa]" />
                       </div>
                     </div>
 
-                    {/* Status label */}
                     <div className="absolute bottom-3 left-0 right-0 flex justify-center">
                       {scanning ? (
-                        <div className="flex items-center gap-2 bg-slate-900/80 backdrop-blur rounded-full px-4 py-1.5 text-xs text-sky-300 font-semibold">
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          Memproses voucher...
+                        <div className="flex items-center gap-2 bg-slate-900/80 backdrop-blur rounded-full px-4 py-1.5 text-xs text-blue-300 font-semibold">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />
+                          <span>Memproses voucher...</span>
                         </div>
                       ) : (
-                        <div className="bg-slate-900/80 backdrop-blur rounded-full px-4 py-1.5 text-xs text-sky-200/90 font-medium">
+                        <div className="bg-slate-900/80 backdrop-blur rounded-full px-4 py-1.5 text-xs text-slate-200 font-medium">
                           Arahkan kamera ke QR code voucher
                         </div>
                       )}
@@ -525,56 +592,69 @@ export default function ScanPage() {
 
                 {/* Input kode manual */}
                 {inputMode === 'manual' && (
-                  <form onSubmit={handleManualSubmit} className="space-y-3 bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1">
-                        Nomor Kode Voucher atau Teks QR
-                      </label>
-                      <p className="text-[11px] text-slate-500 mb-2">
-                        Masukkan Nomor Kode yang tertera di bawah gambar QR Code pada email staf penerima.
-                      </p>
-                      <input
-                        type="text"
-                        value={manualCode}
-                        onChange={(e) => setManualCode(e.target.value)}
-                        placeholder="Contoh: UP-2026-X89K2P atau kode dari email"
-                        className="w-full bg-slate-50 border border-slate-300 text-slate-900 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500 font-mono font-bold"
-                        autoComplete="off"
-                        autoFocus
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={!manualCode.trim() || scanning}
-                      className="w-full flex items-center justify-center gap-2 bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white font-bold rounded-xl py-3 text-xs shadow-md shadow-sky-600/20 transition-all cursor-pointer"
-                    >
-                      {scanning ? <Loader2 className="w-4 h-4 animate-spin" /> : <ChevronRight className="w-4 h-4" />}
-                      {scanning ? 'Memproses...' : 'Proses Voucher'}
-                    </button>
-                  </form>
+                  <Card padding="sm">
+                    <form onSubmit={handleManualSubmit} className="space-y-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-ink mb-1">
+                          Nomor Kode Voucher atau Teks QR
+                        </label>
+                        <p className="text-[11px] text-ink-secondary mb-2">
+                          Masukkan Nomor Kode yang tertera di bawah gambar QR Code pada email staf
+                          penerima.
+                        </p>
+                        <input
+                          type="text"
+                          value={manualCode}
+                          onChange={(e) => setManualCode(e.target.value)}
+                          placeholder="Contoh: UP-2026-X89K2P atau kode dari email"
+                          className="w-full min-h-[44px] bg-subtle border border-line text-ink rounded-xl px-4 py-3 text-sm focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-mono font-bold"
+                          autoComplete="off"
+                          autoFocus
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={!manualCode.trim() || scanning}
+                        className="w-full min-h-[44px] flex items-center justify-center gap-2 bg-brand-blue hover:bg-brand-blue-hover disabled:opacity-40 text-white font-semibold rounded-xl py-2.5 text-xs shadow-card transition-colors cursor-pointer"
+                      >
+                        {scanning ? (
+                          <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />
+                        ) : (
+                          <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
+                        )}
+                        <span>{scanning ? 'Memproses...' : 'Proses Voucher'}</span>
+                      </button>
+                    </form>
+                  </Card>
                 )}
 
                 {/* Pemilih menu */}
                 {!menuLoading && menuItems.length > 0 && (
                   <div className="space-y-3">
                     <button
+                      type="button"
                       onClick={() => setShowMenu(!showMenu)}
-                      className="w-full flex items-center justify-between text-xs font-bold text-slate-700 bg-white border border-slate-200 rounded-xl px-4 py-3 hover:bg-slate-50 transition-all shadow-xs"
+                      className="w-full min-h-[44px] flex items-center justify-between text-xs font-semibold text-ink bg-surface border border-line rounded-xl px-4 py-3 hover:bg-slate-50 transition-colors shadow-card cursor-pointer"
                     >
                       <div className="flex items-center gap-2">
-                        <ShoppingCart className="w-4 h-4 text-sky-600" />
-                        Tambah Pesanan Menu
+                        <ShoppingCart className="w-4 h-4 text-brand-blue" strokeWidth={1.5} />
+                        <span>Tambah Pesanan Menu</span>
                         {cartTotal > 0 && (
-                          <span className="bg-sky-600 text-white text-[10px] font-bold px-2 py-0.5 rounded-full">
-                            Rp{cartTotal.toLocaleString('id')}
-                          </span>
+                          <Badge tone="blue">Rp{cartTotal.toLocaleString('id')}</Badge>
                         )}
                       </div>
-                      <ChevronRight className={`w-4 h-4 transition-transform ${showMenu ? 'rotate-90' : ''}`} />
+                      <ChevronRight
+                        className={`w-4 h-4 transition-transform ${showMenu ? 'rotate-90' : ''}`}
+                        strokeWidth={1.5}
+                      />
                     </button>
 
                     {showMenu && (
-                      <MenuPicker items={menuItems} cart={cart} onChange={(id, qty) => setCart((c) => ({ ...c, [id]: qty }))} />
+                      <MenuPicker
+                        items={menuItems}
+                        cart={cart}
+                        onChange={(id, qty) => setCart((c) => ({ ...c, [id]: qty }))}
+                      />
                     )}
                   </div>
                 )}
@@ -582,9 +662,7 @@ export default function ScanPage() {
             )}
 
             {/* Hasil scan */}
-            {view === 'result' && result && (
-              <ResultCard result={result} onReset={resetScan} />
-            )}
+            {view === 'result' && result && <ResultCard result={result} onReset={resetScan} />}
           </>
         )}
 
@@ -592,70 +670,82 @@ export default function ScanPage() {
         {view === 'today' && (
           <div className="space-y-4">
             <div className="grid grid-cols-2 gap-3">
-              <div className="bg-white border border-sky-100 rounded-2xl p-4 text-center shadow-xs">
-                <div className="text-3xl font-black text-sky-600">{todayData?.count ?? 0}</div>
-                <div className="text-xs text-slate-500 font-medium mt-1">Voucher Diklaim</div>
-              </div>
-              <div className="bg-white border border-emerald-100 rounded-2xl p-4 text-center shadow-xs">
-                <div className="text-2xl font-black text-emerald-600">
+              <Card padding="sm" className="text-center">
+                <div className="text-3xl font-extrabold text-brand-blue tabular-nums">
+                  {todayData?.count ?? 0}
+                </div>
+                <div className="text-xs text-ink-secondary font-medium mt-1">Voucher Diklaim</div>
+              </Card>
+              <Card padding="sm" className="text-center">
+                <div className="text-2xl font-extrabold text-emerald-700 font-mono tabular-nums">
                   Rp{(todayData?.total ?? 0).toLocaleString('id')}
                 </div>
-                <div className="text-xs text-slate-500 font-medium mt-1">Total Kas Hari Ini</div>
-              </div>
+                <div className="text-xs text-ink-secondary font-medium mt-1">
+                  Total Kas Hari Ini
+                </div>
+              </Card>
             </div>
 
             {/* Riwayat Scan Terakhir Stan Ini */}
-            <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-3">
+            <Card padding="sm" className="space-y-3">
               <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-                <span className="text-xs font-bold text-slate-800">Riwayat Scan Terakhir Stan Ini</span>
-                <span className="text-[10px] text-slate-400">Hari ini</span>
+                <span className="text-xs font-bold text-ink">Riwayat Scan Terakhir Stan Ini</span>
+                <Badge tone="slate">Hari ini</Badge>
               </div>
 
               {todayData?.recent && todayData.recent.length > 0 ? (
                 <div className="space-y-2 max-h-60 overflow-y-auto divide-y divide-slate-100">
                   {todayData.recent.map((tx, idx) => (
-                    <div key={idx} className="pt-2 first:pt-0 flex items-center justify-between text-xs">
-                      <div>
-                        <div className="font-bold text-slate-900">{tx.staff_name}</div>
-                        <div className="text-[10px] text-slate-500 flex items-center gap-1.5">
+                    <div
+                      key={idx}
+                      className="pt-2 first:pt-0 flex items-center justify-between text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold text-ink truncate">{tx.staff_name}</div>
+                        <div className="text-[11px] text-ink-secondary flex items-center gap-1.5">
                           <span>{tx.unit || 'UPITRA'}</span>
                           {tx.short_code && (
-                            <span className="font-mono bg-slate-100 px-1 py-0.2 rounded text-slate-600">
+                            <span className="font-mono bg-subtle border border-line px-1.5 py-0.2 rounded text-ink">
                               {tx.short_code}
                             </span>
                           )}
                         </div>
                       </div>
-                      <div className="text-right">
-                        <div className="font-bold text-emerald-600">+Rp{tx.amount.toLocaleString('id')}</div>
-                        <div className="text-[9px] text-slate-400 font-mono">
+                      <div className="text-right shrink-0">
+                        <div className="font-bold text-emerald-700 font-mono">
+                          +Rp{tx.amount.toLocaleString('id')}
+                        </div>
+                        <div className="text-[10px] text-ink-muted font-mono">
                           {new Date(tx.used_at).toLocaleTimeString('id-ID', {
                             hour: '2-digit',
                             minute: '2-digit',
                             timeZone: 'Asia/Jakarta',
-                          })} WIB
+                          })}{' '}
+                          WIB
                         </div>
                       </div>
                     </div>
                   ))}
                 </div>
               ) : (
-                <div className="py-6 text-center text-xs text-slate-400 italic">
+                <div className="py-6 text-center text-xs text-ink-muted italic">
                   Belum ada voucher yang di-scan di stan ini hari ini.
                 </div>
               )}
-            </div>
+            </Card>
 
-            <div className="bg-sky-50/70 border border-sky-100 rounded-xl p-3 text-center text-[11px] text-sky-800 font-medium">
-              ℹ️ Seluruh voucher yang berhasil di-scan akan otomatis masuk ke daftar pencairan kas kasir setelah cut-off pukul 16:00 WIB.
+            <div className="bg-blue-50/70 border border-blue-100 rounded-xl p-3 text-center text-[11px] text-blue-900 font-medium">
+              Seluruh voucher yang berhasil di-scan akan otomatis masuk ke daftar pencairan kas kasir
+              setelah cut-off pukul 16:00 WIB.
             </div>
 
             <button
+              type="button"
               onClick={loadToday}
-              className="w-full flex items-center justify-center gap-2 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-xl py-2.5 text-xs font-bold text-sky-800 transition-all shadow-xs cursor-pointer"
+              className="w-full min-h-[42px] flex items-center justify-center gap-2 bg-surface hover:bg-slate-50 border border-line rounded-xl py-2.5 text-xs font-semibold text-ink transition-colors shadow-card cursor-pointer"
             >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Refresh Data
+              <RotateCcw className="w-3.5 h-3.5 text-brand-blue" strokeWidth={1.5} />
+              <span>Refresh Data</span>
             </button>
           </div>
         )}

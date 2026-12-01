@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
-import { QrCode, ArrowRight, Loader2, KeyRound, Store } from 'lucide-react'
+import { ArrowRight, Loader2, KeyRound, Store, ArrowLeft } from 'lucide-react'
 import { api } from '../../services/api'
+import { BrandLogo, Card, Badge } from '../../components/ui'
 
 export default function KasirLoginPage() {
   const navigate = useNavigate()
@@ -49,18 +50,26 @@ export default function KasirLoginPage() {
     try {
       const res = await api.kasir.pair({ code: normalized })
       if (res.ok) {
-        localStorage.setItem('upitra_kasir_session', JSON.stringify({
-          authenticated: true,
-          role: 'tenant',
-          tenantId: res.tenant_id,
-          stall: res.stall || 'Stan Kantin',
-        }))
+        localStorage.setItem(
+          'upitra_kasir_session',
+          JSON.stringify({
+            authenticated: true,
+            role: 'tenant',
+            tenantId: res.tenant_id,
+            stall: res.stall || 'Stan Kantin',
+          })
+        )
         navigate('/scan')
       } else {
-        setError(res.error || 'Kode pairing tidak valid atau sudah kedaluwarsa. Minta kode baru dari Admin IT.')
+        setError(
+          res.error ||
+            'Kode pairing tidak valid atau sudah kedaluwarsa. Minta kode baru dari Admin IT.'
+        )
       }
     } catch (err: any) {
-      setError(err.message || 'Gagal terhubung ke server. Pastikan HP terhubung ke jaringan kampus.')
+      setError(
+        err.message || 'Gagal terhubung ke server. Pastikan HP terhubung ke jaringan kampus.'
+      )
     } finally {
       setLoading(false)
     }
@@ -72,12 +81,15 @@ export default function KasirLoginPage() {
     try {
       const res = await api.kasir.pair({ tenant_id: tenantId })
       if (res.ok) {
-        localStorage.setItem('upitra_kasir_session', JSON.stringify({
-          authenticated: true,
-          role: 'tenant',
-          tenantId: res.tenant_id || tenantId,
-          stall: res.stall || stallName,
-        }))
+        localStorage.setItem(
+          'upitra_kasir_session',
+          JSON.stringify({
+            authenticated: true,
+            role: 'tenant',
+            tenantId: res.tenant_id || tenantId,
+            stall: res.stall || stallName,
+          })
+        )
         navigate('/scan')
       } else {
         setError(res.error || 'Gagal menghubungkan ke stan kantin')
@@ -90,25 +102,27 @@ export default function KasirLoginPage() {
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-sky-50 via-white to-sky-100/70 flex flex-col justify-between p-4 font-sans text-slate-800">
+    <div className="min-h-screen bg-canvas flex flex-col justify-between p-4 font-sans text-ink">
       {/* Top Bar */}
       <div className="max-w-md w-full mx-auto pt-6 flex items-center justify-between">
-        <Link to="/" className="flex items-center gap-2 text-xs font-semibold text-sky-700 hover:text-sky-900 transition-colors">
-          ← Beranda UPITRA
+        <Link
+          to="/"
+          className="min-h-[40px] inline-flex items-center gap-1.5 text-xs font-semibold text-ink-secondary hover:text-brand-blue transition-colors"
+        >
+          <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
+          <span>Beranda UPITRA</span>
         </Link>
-        <span className="text-[11px] bg-sky-100 text-sky-800 border border-sky-200 px-2.5 py-0.5 rounded-full font-bold">
-          Portal Kasir Kantin
-        </span>
+        <Badge tone="emerald">Portal Kasir Kantin</Badge>
       </div>
 
       {/* Main Card */}
-      <div className="w-full max-w-sm mx-auto my-auto bg-white border border-sky-100 rounded-3xl p-7 shadow-xl shadow-sky-900/5">
+      <Card padding="lg" className="w-full max-w-sm mx-auto my-8">
         <div className="text-center mb-6">
-          <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-sky-500 to-sky-600 flex items-center justify-center mx-auto mb-4 shadow-lg shadow-sky-500/25">
-            <QrCode className="w-8 h-8 text-white" />
+          <div className="flex justify-center mb-4">
+            <BrandLogo size="lg" />
           </div>
-          <h1 className="text-xl font-black text-slate-900">Hubungkan Kasir Stan</h1>
-          <p className="text-xs text-slate-500 mt-1">Sistem Voucher Kantin UPITRA</p>
+          <h1 className="text-xl font-extrabold text-ink">Hubungkan Kasir Stan</h1>
+          <p className="text-xs text-ink-secondary mt-1">Voucher Kantin UPITRA</p>
         </div>
 
         {error && (
@@ -120,7 +134,7 @@ export default function KasirLoginPage() {
         {/* Form Input Kode Pairing */}
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="block text-xs font-bold text-slate-700 mb-2">
+            <label className="block text-xs font-semibold text-ink mb-2">
               Masukkan Kode Pairing dari Admin IT
             </label>
             <input
@@ -129,43 +143,45 @@ export default function KasirLoginPage() {
               onChange={(e) => handleCodeChange(e.target.value)}
               placeholder="XXXXX-XXXXX"
               maxLength={11}
-              className="w-full bg-slate-50 border border-slate-300 text-slate-900 text-center text-2xl font-mono tracking-widest rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500 placeholder:text-slate-300 uppercase font-black"
+              className="w-full min-h-[48px] bg-subtle border border-line text-ink text-center text-2xl font-mono tracking-widest rounded-xl px-4 py-3 focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue placeholder:text-slate-300 uppercase font-extrabold"
               autoComplete="off"
               autoFocus
               spellCheck={false}
             />
-            <div className="mt-3 p-3 bg-sky-50/80 rounded-xl border border-sky-100 text-[11px] text-slate-600 leading-relaxed text-left">
-              <div className="flex items-center gap-1.5 font-bold text-sky-800 mb-1">
-                <KeyRound className="w-3.5 h-3.5" />
+            <div className="mt-3 p-3 bg-blue-50/70 rounded-xl border border-blue-100 text-[11px] text-ink-secondary leading-relaxed text-left">
+              <div className="flex items-center gap-1.5 font-bold text-brand-blue mb-1">
+                <KeyRound className="w-3.5 h-3.5" strokeWidth={1.5} />
                 <span>Petunjuk Kasir:</span>
               </div>
-              Buka menu <strong>Admin IT &gt; Stan Kantin</strong> lalu klik tombol <strong>"Kode Pairing"</strong> pada stan yang bersangkutan untuk mendapatkan 10 karakter kode aktivasi.
+              Buka menu <strong>Admin IT &gt; Stan Kantin</strong> lalu klik tombol{' '}
+              <strong>&quot;Kode Pairing&quot;</strong> pada stan yang bersangkutan untuk
+              mendapatkan 10 karakter kode aktivasi.
             </div>
           </div>
 
           <button
             type="submit"
             disabled={loading || code.replace(/[^a-zA-Z0-9]/g, '').length !== 10}
-            className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shadow-md shadow-sky-600/25 transition-all disabled:opacity-40 cursor-pointer"
+            className="w-full min-h-[44px] flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-brand-blue hover:bg-brand-blue-hover text-white text-xs font-semibold shadow-card transition-colors disabled:opacity-40 cursor-pointer"
           >
             {loading ? (
               <>
-                <Loader2 className="w-4 h-4 animate-spin" />
+                <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />
                 <span>Memverifikasi Kode...</span>
               </>
             ) : (
               <>
                 <span>Aktifkan Scanner</span>
-                <ArrowRight className="w-4 h-4" />
+                <ArrowRight className="w-4 h-4" strokeWidth={1.5} />
               </>
             )}
           </button>
         </form>
 
         {/* Quick Select for Trial / Uji Coba Langsung */}
-        {tenantList.length > 0 && (
+        {!loadingTenants && tenantList.length > 0 && (
           <div className="mt-6 pt-5 border-t border-slate-100 text-center">
-            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block mb-2.5">
+            <span className="text-[11px] font-semibold text-ink-muted uppercase tracking-wider block mb-2.5">
               Atau Pilih Stan Langsung (Trial / Uji Coba):
             </span>
             <div className="space-y-2">
@@ -175,16 +191,20 @@ export default function KasirLoginPage() {
                   type="button"
                   onClick={() => handleQuickLogin(t.id, t.name)}
                   disabled={loading}
-                  className="w-full py-2.5 px-3 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-900 text-xs font-bold transition-all flex items-center justify-between cursor-pointer group"
+                  className="w-full min-h-[44px] py-2.5 px-3 rounded-xl bg-subtle hover:bg-blue-50 border border-line hover:border-blue-200 text-ink text-xs font-semibold transition-colors flex items-center justify-between cursor-pointer group"
                 >
-                  <div className="flex items-center gap-2 text-left">
-                    <Store className="w-4 h-4 text-sky-600 shrink-0" />
-                    <div>
-                      <div className="font-extrabold leading-tight">{t.name}</div>
-                      {t.stall && <div className="text-[10px] text-slate-500 font-normal">{t.stall}</div>}
+                  <div className="flex items-center gap-2.5 text-left min-w-0">
+                    <Store className="w-4 h-4 text-brand-blue shrink-0" strokeWidth={1.5} />
+                    <div className="min-w-0">
+                      <div className="font-bold leading-tight truncate">{t.name}</div>
+                      {t.stall && (
+                        <div className="text-[11px] text-ink-muted font-normal truncate">
+                          {t.stall}
+                        </div>
+                      )}
                     </div>
                   </div>
-                  <span className="text-[10px] bg-white group-hover:bg-sky-600 group-hover:text-white text-sky-700 px-2.5 py-1 rounded-lg border border-sky-200 font-bold transition-colors">
+                  <span className="text-[11px] bg-surface group-hover:bg-brand-blue group-hover:text-white text-brand-blue px-2.5 py-1 rounded-lg border border-line group-hover:border-brand-blue font-semibold transition-colors shrink-0">
                     Buka Scanner →
                   </span>
                 </button>
@@ -192,9 +212,9 @@ export default function KasirLoginPage() {
             </div>
           </div>
         )}
-      </div>
+      </Card>
 
-      <div className="text-center text-xs text-slate-500 pb-4 font-medium">
+      <div className="text-center text-xs text-ink-muted pb-4 font-medium">
         © 2026 Universitas Pignatelli Triputra
       </div>
     </div>

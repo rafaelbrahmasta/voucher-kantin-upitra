@@ -1,11 +1,44 @@
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use voucher_kantin_backend::config::Config;
 use voucher_kantin_backend::crypto;
 use voucher_kantin_backend::db::{self, scan_by_token_hash};
-use voucher_kantin_backend::issuer::{resend_single_voucher, resend_single_voucher_at, run_issue_vouchers};
+use voucher_kantin_backend::issuer::{
+    resend_single_voucher_at, run_auto_issue_vouchers, run_issue_vouchers,
+};
+use voucher_kantin_backend::mail::{
+    DryRunMailProvider, MailPayload, MailProvider, MailSendError, MailSendOutcome,
+};
+use voucher_kantin_backend::mail_worker::process_outbox_batch;
 use voucher_kantin_backend::routes::finance::{claim_payout, parse_strict_date, ClaimError};
+
+static TEST_MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+static OUTBOX_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct FailingMailProvider;
+
+impl MailProvider for FailingMailProvider {
+    fn provider_name(&self) -> &'static str {
+        "fail_mock"
+    }
+
+    fn send<'a>(
+        &'a self,
+        _payload: &'a MailPayload,
+    ) -> Pin<Box<dyn Future<Output = Result<MailSendOutcome, MailSendError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(MailSendError::Permanent(
+                "400 Bad Request: Simulasi pengiriman email gagal permanen".to_string(),
+            ))
+        })
+    }
+}
 
 /// Helper inisialisasi lingkungan tes yang aman sesuai C3:
 /// - Menggunakan TEST_DATABASE_URL (bukan DATABASE_URL)
@@ -31,7 +64,13 @@ async fn get_test_pool_and_cfg() -> (PgPool, Config) {
         .await
         .expect("Gagal menghubungkan ke database TEST_DATABASE_URL");
 
-    let _ = db::run_auto_migrations(&pool).await;
+    TEST_MIGRATED
+        .get_or_init(|| async {
+            db::run_auto_migrations(&pool)
+                .await
+                .expect("Auto-migrasi di TEST_DATABASE_URL gagal");
+        })
+        .await;
 
     let mut cfg = Config::from_env().unwrap_or_else(|_| Config {
         env: "test".to_string(),
@@ -41,19 +80,32 @@ async fn get_test_pool_and_cfg() -> (PgPool, Config) {
         short_key: b"01234567890123456789012345678901".to_vec(),
         dev_tenant_id: 1,
         dev_user_id: 1,
-        mail_driver: "log".to_string(),
-        mail_from: "test@upitra.ac.id".to_string(),
+        voucher_auto_issue_enabled: false,
+        mail_provider: "dry_run".to_string(),
+        mail_sender: Some("test@upitra.ac.id".to_string()),
+        mail_sender_name: "Voucher Kantin UPITRA".to_string(),
+        graph_tenant_id: None,
+        graph_client_id: None,
+        graph_client_secret: None,
+        mail_rate_per_minute: 60,
+        mail_max_attempts: 5,
+        mail_dry_run_log: false,
+        mail_helpdesk_contact: None,
+        mail_test_allowed_domains: vec![],
+        mail_outbox_retention_days: 30,
+        mail_save_to_sent_items: false,
+        smtp_host: Some("localhost".to_string()),
+        smtp_port: 1025,
+        smtp_user: None,
+        smtp_pass: None,
         ms_tenant_id: None,
         ms_client_id: None,
         ms_client_secret: None,
         ms_mail_from: None,
-        smtp_host: None,
-        smtp_port: 1025,
-        smtp_user: None,
-        smtp_pass: None,
     });
     cfg.database_url = test_db_url;
-    cfg.mail_driver = "log".to_string();
+    cfg.mail_provider = "dry_run".to_string();
+    cfg.mail_dry_run_log = false;
 
     (pool, cfg)
 }
@@ -63,18 +115,25 @@ fn unique_id() -> i64 {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// C4.1: Email gagal -> voucher tetap 'issued' dengan email_sent_at NULL;
-//       penerbitan ulang membuat token baru; token LAMA ditolak oleh
-//       scan_by_token_hash (hasil 'invalid'), token BARU diterima.
+// C4.1: Outbox & Email gagal -> voucher tetap 'issued' dengan email_sent_at NULL
+//       dan outbox berstatus 'failed'; penerbitan ulang membuat token baru;
+//       saat worker berhasil ('sent'), token LAMA ditolak oleh
+//       scan_by_token_hash (bukan 'ok'), token BARU diterima ('ok').
 // ─────────────────────────────────────────────────────────────────────────────
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_c4_1_email_failure_and_token_invalidation() -> Result<(), Box<dyn std::error::Error>> {
-    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    let _outbox_guard = OUTBOX_TEST_LOCK.lock().await;
+    let (pool, cfg) = get_test_pool_and_cfg().await;
     let uid = unique_id();
     let nip = format!("T1-NIP-{}", uid);
     let email = format!("test1_{}@upitra.ac.id", uid);
     let test_date = NaiveDate::from_ymd_opt(2030, 1, 1).unwrap();
+
+    // Bersihkan sisa pending dari tes usang sebelumnya (bila ada) agar worker hanya memproses sesi ini
+    let _ = sqlx::query("UPDATE email_outbox SET status = 'skipped' WHERE status IN ('pending', 'sending')")
+        .execute(&pool)
+        .await;
 
     // 1. Buat staf unik untuk tes ini
     let staff_id: i64 = sqlx::query_scalar(
@@ -102,14 +161,12 @@ async fn test_c4_1_email_failure_and_token_invalidation() -> Result<(), Box<dyn 
     .fetch_one(&pool)
     .await?;
 
-    // 2. Simulasikan pengiriman email GAGAL dengan mail_driver = "fail"
-    cfg.mail_driver = "fail".to_string();
+    // 2. Terbitkan ke outbox (worker belum jalan -> email_sent_at NULL, outbox pending, QR inline CID + kode teks ada)
     let res = run_issue_vouchers(&pool, &cfg, Some(test_date), true, false).await?;
     assert!(res.issued_count >= 1);
 
-    // Verifikasi voucher staf berstatus 'issued' dan email_sent_at masih NULL
-    let row: (i64, Vec<u8>, Option<DateTime<Utc>>, String) = sqlx::query_as(
-        "SELECT id, token_hash, email_sent_at, status::text FROM vouchers WHERE staff_id = $1 AND voucher_date = $2"
+    let row: (i64, Vec<u8>, Option<DateTime<Utc>>, String, String) = sqlx::query_as(
+        "SELECT id, token_hash, email_sent_at, status::text, short_code FROM vouchers WHERE staff_id = $1 AND voucher_date = $2"
     )
     .bind(staff_id)
     .bind(test_date)
@@ -118,13 +175,56 @@ async fn test_c4_1_email_failure_and_token_invalidation() -> Result<(), Box<dyn 
 
     let voucher_id = row.0;
     let old_token_hash = row.1;
-    assert!(row.2.is_none(), "email_sent_at harus NULL saat pengiriman email gagal");
+    let short_code = row.4;
+    assert!(row.2.is_none(), "email_sent_at harus NULL sebelum worker mengirim");
     assert_eq!(row.3, "issued");
 
-    // 3. Penerbitan ulang (retry otomatis) dengan mail_driver = "log"
-    cfg.mail_driver = "log".to_string();
+    let outbox_init: (i64, String, String, String, Option<String>) = sqlx::query_as(
+        "SELECT id, status::text, body, body_text, inline_cid FROM email_outbox WHERE voucher_id = $1 ORDER BY id DESC LIMIT 1"
+    )
+    .bind(voucher_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(outbox_init.1, "pending");
+    assert!(outbox_init.2.contains("src=\"cid:voucher-qr\""), "HTML outbox harus memakai inline CID");
+    assert!(!outbox_init.2.contains("data:image/png;base64"), "HTML outbox tidak boleh memakai data URI base64");
+    assert!(outbox_init.3.contains(&short_code), "Text cadangan wajib memuat kode voucher 8 karakter");
+    assert_eq!(outbox_init.4.as_deref(), Some("voucher-qr"));
+
+    // Simulasikan pengiriman email GAGAL permanen via worker dengan FailingMailProvider
+    let fail_stats = process_outbox_batch(&pool, &FailingMailProvider, &cfg, 500, Some(Duration::ZERO)).await?;
+    assert!(fail_stats.failed >= 1);
+
+    let outbox_after_fail: String = sqlx::query_scalar(
+        "SELECT status::text FROM email_outbox WHERE id = $1"
+    )
+    .bind(outbox_init.0)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(outbox_after_fail, "failed", "Baris outbox harus berstatus 'failed' saat provider gagal permanen");
+
+    let email_sent_after_fail: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT email_sent_at FROM vouchers WHERE id = $1"
+    )
+    .bind(voucher_id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(email_sent_after_fail.is_none(), "vouchers.email_sent_at harus tetap NULL saat pengiriman gagal");
+
+    // 3. Penerbitan ulang (retry otomatis karena email_sent_at NULL dan outbox sebelumnya failed) -> token baru di-queue
     let res_retry = run_issue_vouchers(&pool, &cfg, Some(test_date), true, false).await?;
     assert!(res_retry.issued_count >= 1);
+
+    // Jalankan worker dengan DryRunMailProvider (simulasi sukses tanpa email sungguhan)
+    let ok_stats = process_outbox_batch(
+        &pool,
+        &DryRunMailProvider { dry_run_log: false },
+        &cfg,
+        500,
+        Some(Duration::ZERO),
+    )
+    .await?;
+    assert!(ok_stats.sent >= 1);
 
     let row_retry: (Vec<u8>, Option<DateTime<Utc>>) = sqlx::query_as(
         "SELECT token_hash, email_sent_at FROM vouchers WHERE id = $1"
@@ -135,7 +235,15 @@ async fn test_c4_1_email_failure_and_token_invalidation() -> Result<(), Box<dyn 
 
     let new_token_hash = row_retry.0;
     assert_ne!(old_token_hash, new_token_hash, "Token hash baru harus berbeda dari token hash lama");
-    assert!(row_retry.1.is_some(), "email_sent_at harus terisi setelah retry sukses");
+    assert!(row_retry.1.is_some(), "email_sent_at harus terisi setelah worker retry sukses");
+
+    let outbox_old_after_retry: String = sqlx::query_scalar(
+        "SELECT status::text FROM email_outbox WHERE id = $1"
+    )
+    .bind(outbox_init.0)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(outbox_old_after_retry, "skipped", "Antrean gagal lama harus ditandai skipped saat token baru diterbitkan");
 
     // Sesuaikan valid_from & valid_until agar waktu sekarang berada dalam rentang berlaku untuk pengujian scan
     sqlx::query("UPDATE vouchers SET valid_from = now() - interval '5 minutes', valid_until = now() + interval '5 minutes' WHERE id = $1")
@@ -151,8 +259,8 @@ async fn test_c4_1_email_failure_and_token_invalidation() -> Result<(), Box<dyn 
     let scan_new = scan_by_token_hash(&pool, &new_token_hash, tenant_id, cashier_id, None).await?;
     assert_eq!(scan_new.result, "ok", "Token BARU harus sukses diterima oleh kasir");
 
-    // Cleanup data milik tes ini
-    let _ = sqlx::query("DELETE FROM vouchers WHERE id = $1").bind(voucher_id).execute(&pool).await;
+    // Cleanup data milik tes ini & voucher lain pada test_date
+    let _ = sqlx::query("DELETE FROM vouchers WHERE voucher_date = $1").bind(test_date).execute(&pool).await;
     let _ = sqlx::query("DELETE FROM users WHERE id = $1").bind(cashier_id).execute(&pool).await;
     let _ = sqlx::query("DELETE FROM tenants WHERE id = $1").bind(tenant_id).execute(&pool).await;
     let _ = sqlx::query("DELETE FROM staff WHERE id = $1").bind(staff_id).execute(&pool).await;
@@ -162,11 +270,13 @@ async fn test_c4_1_email_failure_and_token_invalidation() -> Result<(), Box<dyn 
 
 // ─────────────────────────────────────────────────────────────────────────────
 // C4.2: Penerbitan dengan `--force` pada voucher yang emailnya sudah terkirim
-//       TIDAK mengubah token_hash; dengan `--resend` token_hash berubah.
+//       TIDAK mengubah token_hash & tidak menggandakan outbox;
+//       dengan `--resend` token_hash berubah dan mengantrekan email baru.
 // ─────────────────────────────────────────────────────────────────────────────
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_c4_2_force_vs_resend_behavior() -> Result<(), Box<dyn std::error::Error>> {
+    let _outbox_guard = OUTBOX_TEST_LOCK.lock().await;
     let (pool, cfg) = get_test_pool_and_cfg().await;
     let uid = unique_id();
     let nip = format!("T2-NIP-{}", uid);
@@ -183,8 +293,16 @@ async fn test_c4_2_force_vs_resend_behavior() -> Result<(), Box<dyn std::error::
     .fetch_one(&pool)
     .await?;
 
-    // Terbitkan awal dengan email sukses (driver log)
+    // Terbitkan awal ke outbox + jalankan worker dry_run
     run_issue_vouchers(&pool, &cfg, Some(test_date), true, false).await?;
+    process_outbox_batch(
+        &pool,
+        &DryRunMailProvider { dry_run_log: false },
+        &cfg,
+        500,
+        Some(Duration::ZERO),
+    )
+    .await?;
 
     let row_init: (i64, Vec<u8>, Option<DateTime<Utc>>) = sqlx::query_as(
         "SELECT id, token_hash, email_sent_at FROM vouchers WHERE staff_id = $1 AND voucher_date = $2"
@@ -196,9 +314,9 @@ async fn test_c4_2_force_vs_resend_behavior() -> Result<(), Box<dyn std::error::
 
     let voucher_id = row_init.0;
     let hash_init = row_init.1;
-    assert!(row_init.2.is_some(), "Email harus berstatus terkirim");
+    assert!(row_init.2.is_some(), "Email harus berstatus terkirim setelah worker berjalan");
 
-    // Terbitkan dengan --force (force=true, resend=false) -> Hash TIDAK BOLEH berubah
+    // Terbitkan dengan --force (force=true, resend=false) -> Hash & jumlah outbox TIDAK BOLEH berubah
     let res_force = run_issue_vouchers(&pool, &cfg, Some(test_date), true, false).await?;
     assert_eq!(res_force.failed_count, 0);
 
@@ -210,7 +328,15 @@ async fn test_c4_2_force_vs_resend_behavior() -> Result<(), Box<dyn std::error::
     .await?;
     assert_eq!(row_after_force.0, hash_init, "Flag --force saja TIDAK BOLEH mengubah token_hash voucher yang emailnya sudah terkirim");
 
-    // Terbitkan dengan --resend (force=false, resend=true) -> Hash HARUS BERUBAH
+    let outbox_cnt_force: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM email_outbox WHERE voucher_id = $1"
+    )
+    .bind(voucher_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(outbox_cnt_force, 1, "Flag --force tidak boleh menggandakan entri email_outbox");
+
+    // Terbitkan dengan --resend (force=false, resend=true) -> Hash HARUS BERUBAH & antrean outbox baru dibuat
     let res_resend = run_issue_vouchers(&pool, &cfg, Some(test_date), false, true).await?;
     assert_eq!(res_resend.failed_count, 0);
 
@@ -222,8 +348,16 @@ async fn test_c4_2_force_vs_resend_behavior() -> Result<(), Box<dyn std::error::
     .await?;
     assert_ne!(row_after_resend.0, hash_init, "Flag --resend HARUS mengubah token_hash voucher");
 
+    let outbox_cnt_resend: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM email_outbox WHERE voucher_id = $1"
+    )
+    .bind(voucher_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(outbox_cnt_resend, 2, "Flag --resend harus membuat entri outbox pengiriman ulang");
+
     // Cleanup
-    let _ = sqlx::query("DELETE FROM vouchers WHERE id = $1").bind(voucher_id).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM vouchers WHERE voucher_date = $1").bind(test_date).execute(&pool).await;
     let _ = sqlx::query("DELETE FROM staff WHERE id = $1").bind(staff_id).execute(&pool).await;
 
     Ok(())
@@ -231,11 +365,12 @@ async fn test_c4_2_force_vs_resend_behavior() -> Result<(), Box<dyn std::error::
 
 // ─────────────────────────────────────────────────────────────────────────────
 // C4.3: Satu staf yang error saat diproses tidak menghentikan staf lain;
-//       failed_count benar.
+//       failed_count benar; transaksi rollback penuh sehingga staf error tidak meninggalkan outbox.
 // ─────────────────────────────────────────────────────────────────────────────
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_c4_3_error_isolation_and_failed_count() -> Result<(), Box<dyn std::error::Error>> {
+    let _outbox_guard = OUTBOX_TEST_LOCK.lock().await;
     let (pool, cfg) = get_test_pool_and_cfg().await;
     let uid = unique_id();
     let test_date = NaiveDate::from_ymd_opt(2030, 3, 3).unwrap();
@@ -290,7 +425,15 @@ async fn test_c4_3_error_isolation_and_failed_count() -> Result<(), Box<dyn std:
     let has_fail_detail = summary.details.iter().any(|d| d.contains("Gagal:") && d.contains(&format!("Staff Gagal {}", uid)));
     assert!(has_fail_detail, "Details harus memuat pesan error per staf");
 
-    // Verifikasi staff_b berhasil mendapatkan voucher
+    let outbox_a: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM email_outbox WHERE staff_id = $1"
+    )
+    .bind(staff_a)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(outbox_a, 0, "Staf yang gagal insert voucher tidak boleh meninggalkan outbox");
+
+    // Verifikasi staff_b berhasil mendapatkan voucher + antrean outbox
     let voucher_b: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM vouchers WHERE staff_id = $1 AND voucher_date = $2"
     )
@@ -300,10 +443,18 @@ async fn test_c4_3_error_isolation_and_failed_count() -> Result<(), Box<dyn std:
     .await?;
     assert!(voucher_b.is_some(), "Staf lain (staff_b) harus tetap berhasil mendapatkan voucher");
 
-    // Cleanup
     if let Some(vid) = voucher_b {
-        let _ = sqlx::query("DELETE FROM vouchers WHERE id = $1").bind(vid).execute(&pool).await;
+        let outbox_b: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM email_outbox WHERE voucher_id = $1 AND status = 'pending'"
+        )
+        .bind(vid)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(outbox_b, 1, "staff_b harus memiliki tepat 1 antrean outbox pending");
     }
+
+    // Cleanup
+    let _ = sqlx::query("DELETE FROM vouchers WHERE voucher_date = $1").bind(test_date).execute(&pool).await;
     let _ = sqlx::query("DELETE FROM staff WHERE id = ANY($1)").bind(&[staff_a, staff_b]).execute(&pool).await;
 
     Ok(())
@@ -359,9 +510,25 @@ async fn test_c4_4_resend_validation_rules() -> Result<(), Box<dyn std::error::E
     .fetch_one(&pool)
     .await?;
 
-    let res_na = resend_single_voucher(&pool, &cfg, staff_nonactive).await;
-    assert!(res_na.is_err(), "Resend harus ditolak untuk staf nonaktif");
-    assert!(res_na.unwrap_err().contains("nonaktif"));
+    let time_10_wib = today
+        .and_hms_opt(10, 0, 0)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+    let time_17_wib = today
+        .and_hms_opt(17, 0, 0)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+
+    // Nonaktif harus ditolak sebelum cek kedaluwarsa — simulasikan 10:00 WIB dan 17:00 WIB
+    let res_na_10 = resend_single_voucher_at(&pool, &cfg, staff_nonactive, time_10_wib).await;
+    assert!(res_na_10.is_err(), "Resend harus ditolak untuk staf nonaktif pada 10:00 WIB");
+    assert!(res_na_10.unwrap_err().contains("nonaktif"));
+
+    let res_na_17 = resend_single_voucher_at(&pool, &cfg, staff_nonactive, time_17_wib).await;
+    assert!(res_na_17.is_err(), "Resend harus ditolak untuk staf nonaktif meski sudah 17:00 WIB");
+    assert!(res_na_17.unwrap_err().contains("nonaktif"));
 
     // 4b. Voucher berstatus 'used' (harus mengisi used_at, used_by_tenant_id, scanned_by_user_id sesuai constraint)
     let staff_used: i64 = sqlx::query_scalar(
@@ -388,8 +555,9 @@ async fn test_c4_4_resend_validation_rules() -> Result<(), Box<dyn std::error::E
     .fetch_one(&pool)
     .await?;
 
-    let res_used = resend_single_voucher(&pool, &cfg, staff_used).await;
-    assert!(res_used.is_err(), "Resend harus ditolak jika voucher sudah status 'used'");
+    let res_used = resend_single_voucher_at(&pool, &cfg, staff_used, time_10_wib).await;
+    assert!(res_used.is_err(), "Resend harus ditolak jika voucher sudah status 'used' pada 10:00 WIB");
+    assert!(res_used.unwrap_err().contains("used"));
 
     // 4c. Setelah 16:00 WIB
     let staff_active: i64 = sqlx::query_scalar(
@@ -414,14 +582,8 @@ async fn test_c4_4_resend_validation_rules() -> Result<(), Box<dyn std::error::E
     .fetch_one(&pool)
     .await?;
 
-    // Simulasikan waktu saat ini adalah pukul 16:30 WIB
-    let time_after_16 = today
-        .and_hms_opt(16, 30, 0)
-        .unwrap()
-        .and_local_timezone(wib)
-        .unwrap();
-
-    let res_after_16 = resend_single_voucher_at(&pool, &cfg, staff_active, time_after_16).await;
+    // Simulasikan waktu saat ini adalah pukul 17:00 WIB (setelah 16:00 WIB)
+    let res_after_16 = resend_single_voucher_at(&pool, &cfg, staff_active, time_17_wib).await;
     assert!(res_after_16.is_err(), "Resend harus ditolak setelah pukul 16:00 WIB");
     assert!(res_after_16.unwrap_err().contains("16:00"));
 
@@ -825,6 +987,1020 @@ async fn test_c4_8_vouchers_scanned_after_settlement_excluded() -> Result<(), Bo
     let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)").bind(&[cashier_id, finance_user_id]).execute(&pool).await;
     let _ = sqlx::query("DELETE FROM staff WHERE id = ANY($1)").bind(&[staff_id_1, staff_id_2]).execute(&pool).await;
     let _ = sqlx::query("DELETE FROM tenants WHERE id = $1").bind(tenant_id).execute(&pool).await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tahap A Catatan 2(b) & 2(c): Penggabungan transaksional memindahkan relasi
+// staff.employee_id & vouchers.employee_id, serta idempotensi import ulang.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_employee_merge_moves_staff_and_vouchers_and_idempotent() -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let keep_key = format!("NIDN-KEEP-{}", uid);
+    let dup_key = format!("dup-slug-{}", uid);
+
+    let keep_id: i64 = sqlx::query_scalar(r#"
+        INSERT INTO employees (source_key, nama_lengkap, nama_ternormalisasi, kategori, fakultas, prodi, nidn)
+        VALUES ($1, 'Budi Gabung, M.Kom', 'budi gabung', 'dosen_tetap', 'Fakultas Sains dan Teknologi', 'S1 Informatika', $1)
+        RETURNING id
+    "#)
+    .bind(&keep_key)
+    .fetch_one(&pool)
+    .await?;
+
+    let dup_id: i64 = sqlx::query_scalar(r#"
+        INSERT INTO employees (source_key, nama_lengkap, nama_ternormalisasi, kategori, fakultas, prodi)
+        VALUES ($1, 'Budi Gabung', 'budi gabung', 'dosen_tidak_tetap', 'Fakultas Sains dan Teknologi', 'S1 Informatika')
+        RETURNING id
+    "#)
+    .bind(&dup_key)
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_id: i64 = sqlx::query_scalar(r#"
+        INSERT INTO staff (nip, name, email, unit, is_active, employee_id)
+        VALUES ($1, 'Budi Gabung', $2, 'Informatika', true, $3)
+        RETURNING id
+    "#)
+    .bind(format!("NIP-{}", uid))
+    .bind(format!("budi_merge_{}@upitra.ac.id", uid))
+    .bind(dup_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let v_date = NaiveDate::from_ymd_opt(2031, 5, 1).unwrap();
+    let voucher_id: i64 = sqlx::query_scalar(r#"
+        INSERT INTO vouchers (staff_id, employee_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status)
+        VALUES ($1, $2, $3, 5000, $4, $5, now(), now() + interval '6 hours', 'issued')
+        RETURNING id
+    "#)
+    .bind(staff_id)
+    .bind(dup_id)
+    .bind(v_date)
+    .bind(crypto::hash_token(&format!("m_tok_{}", uid)))
+    .bind(crypto::hash_token(&format!("m_sc_{}", uid)))
+    .fetch_one(&pool)
+    .await?;
+
+    // Jalankan penggabungan transaksional
+    voucher_kantin_backend::employee_importer::merge_employee_records(&pool, keep_id, dup_id).await?;
+
+    let staff_emp: Option<i64> = sqlx::query_scalar("SELECT employee_id FROM staff WHERE id = $1")
+        .bind(staff_id)
+        .fetch_one(&pool)
+        .await?;
+    let voucher_emp: Option<i64> = sqlx::query_scalar("SELECT employee_id FROM vouchers WHERE id = $1")
+        .bind(voucher_id)
+        .fetch_one(&pool)
+        .await?;
+    let dup_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM employees WHERE id = $1")
+        .bind(dup_id)
+        .fetch_one(&pool)
+        .await?;
+
+    assert_eq!(staff_emp, Some(keep_id), "staff.employee_id harus pindah ke keep_id");
+    assert_eq!(voucher_emp, Some(keep_id), "vouchers.employee_id harus pindah ke keep_id");
+    assert_eq!(dup_exists, 0, "record duplikat harus terhapus setelah relasi dipindah");
+
+    // 2(c): Uji idempotensi upsert_employees (import 2x, jumlah record tetap)
+    use voucher_kantin_backend::employee_importer::{upsert_employees, EmployeeRecord, ImportReport};
+    let idem_key = format!("IDEM-{}", uid);
+    let recs = vec![EmployeeRecord {
+        source_key: idem_key.clone(),
+        nama_lengkap: format!("Dosen Idem {}", uid),
+        nama_ternormalisasi: format!("dosen idem {}", uid),
+        kategori: "dosen_tetap".to_string(),
+        unit_kerja: String::new(),
+        fakultas: "Fakultas Sains dan Teknologi".to_string(),
+        prodi: "S1 Informatika".to_string(),
+        jabatan_fungsional: "Lektor".to_string(),
+        jabatan_struktural: String::new(),
+        nidn: Some(idem_key.clone()),
+        email: None,
+        is_active: true,
+        nidn_pinjam: false,
+        perlu_tinjauan: false,
+        catatan_status: "FT".to_string(),
+        sheet_sumber: "Test".to_string(),
+    }];
+    let mut r1 = ImportReport::default();
+    upsert_employees(&pool, recs.clone(), &mut r1).await?;
+    let cnt1: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM employees WHERE source_key = $1")
+        .bind(&idem_key)
+        .fetch_one(&pool)
+        .await?;
+
+    let mut r2 = ImportReport::default();
+    upsert_employees(&pool, recs, &mut r2).await?;
+    let cnt2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM employees WHERE source_key = $1")
+        .bind(&idem_key)
+        .fetch_one(&pool)
+        .await?;
+
+    assert_eq!(cnt1, 1);
+    assert_eq!(cnt2, 1, "Import ulang harus tetap idempotent (1 record)");
+
+    // Cleanup
+    let _ = sqlx::query("DELETE FROM employees WHERE source_key = $1").bind(&idem_key).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM vouchers WHERE id = $1").bind(voucher_id).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = $1").bind(staff_id).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM employees WHERE id = $1").bind(keep_id).execute(&pool).await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tahap B: PATCH employee (kategori, nidn_pinjam, perlu_tinjauan, catatan) + audit_log
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_employee_patch_updates_fields_and_writes_audit_log() -> Result<(), Box<dyn std::error::Error>> {
+    use voucher_kantin_backend::models::EmployeePatchInput;
+
+    let (pool, _cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let emp = db::create_employee(
+        &pool,
+        &voucher_kantin_backend::models::EmployeeCreateInput {
+            nama_lengkap: format!("Uji Patch {}", uid),
+            kategori: "dosen_tetap".to_string(),
+            unit_kerja: String::new(),
+            fakultas: "FST".to_string(),
+            prodi: "S1 Informatika".to_string(),
+            jabatan_fungsional: "Lektor".to_string(),
+            jabatan_struktural: String::new(),
+            nidn: Some(format!("99{}", uid % 10_000_000)),
+            email: None,
+            is_active: true,
+            nidn_pinjam: false,
+            perlu_tinjauan: true,
+            catatan_status: "msh butuh".to_string(),
+        },
+    )
+    .await?;
+
+    let patch = EmployeePatchInput {
+        is_active: Some(false),
+        kategori: Some("dosen_tidak_tetap".to_string()),
+        nidn_pinjam: Some(true),
+        perlu_tinjauan: Some(false),
+        catatan_status: Some("Sudah dikonfirmasi kepegawaian".to_string()),
+        nama_lengkap: None,
+        unit_kerja: None,
+        fakultas: None,
+        prodi: None,
+        jabatan_fungsional: None,
+        jabatan_struktural: None,
+        nidn: None,
+        email: None,
+        reason: Some("Konfirmasi status".to_string()),
+    };
+
+    let (before, after) = db::patch_employee(&pool, emp.id, &patch)
+        .await?
+        .expect("pegawai harus ada");
+
+    assert!(before.is_active);
+    assert!(!after.is_active);
+    assert_eq!(after.kategori, "dosen_tidak_tetap");
+    assert!(after.nidn_pinjam);
+    assert!(!after.perlu_tinjauan);
+    assert_eq!(after.catatan_status, "Sudah dikonfirmasi kepegawaian");
+
+    let audit_id = db::write_audit_log(
+        &pool,
+        None,
+        "EMPLOYEE_UPDATED",
+        None,
+        serde_json::json!({ "employee_id": emp.id }),
+        Some("Konfirmasi status"),
+        Some("127.0.0.1"),
+    )
+    .await?;
+    assert!(audit_id > 0);
+
+    // Cleanup
+    let _ = sqlx::query("DELETE FROM audit_log WHERE id = $1").bind(audit_id).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM employees WHERE id = $1").bind(emp.id).execute(&pool).await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tahap B HTTP End-to-End: Auth 401, POST /api/employees, PATCH /api/employees/:id
+// + audit_log user_id tercatat, filter query, summary perlu_tinjauan, & validasi
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_employee_http_endpoints_and_audit() -> Result<(), Box<dyn std::error::Error>> {
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::employees::employee_router;
+    use voucher_kantin_backend::AppState;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let admin_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'dummy', 'Admin Test HTTP', true) RETURNING id"
+    )
+    .bind(format!("admin_http_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let state = std::sync::Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_pair: RateLimiter::new(8, 60),
+        rate_limiter_login: RateLimiter::new(5, 60),
+    });
+
+    let app = employee_router(state.clone()).with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{}", addr);
+    let client = reqwest::Client::new();
+
+    // 1. Tanpa cookie -> 401 Unauthorized (admin-only)
+    let unauth = client.get(format!("{}/api/employees", base)).send().await?;
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Buat cookie admin_sess yang sah
+    let exp = Utc::now().timestamp() + 3600;
+    let sess_cookie = crypto::encode_admin_session(
+        &cfg.qr_key,
+        &crypto::AdminSession {
+            user_id: admin_user_id,
+            display_name: "Admin Test HTTP".to_string(),
+            role: "admin".to_string(),
+        },
+        exp,
+    );
+    let cookie_hdr = format!("admin_sess={}", sess_cookie);
+
+    // 2. Validasi server-side: kategori invalid -> 400 dengan pesan Indonesia
+    let bad_resp = client
+        .post(format!("{}/api/employees", base))
+        .header("Cookie", &cookie_hdr)
+        .json(&serde_json::json!({
+            "nama_lengkap": "Uji Error",
+            "kategori": "invalid_enum",
+            "fakultas": "BAUK"
+        }))
+        .send()
+        .await?;
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let bad_json: serde_json::Value = bad_resp.json().await?;
+    assert!(bad_json["error"].as_str().unwrap().contains("Kategori tidak valid"));
+
+    // 3. POST /api/employees -> 201 Created (tendik BAUK harus mengisi unit_kerja='BAUK' & fakultas='')
+    let create_resp = client
+        .post(format!("{}/api/employees", base))
+        .header("Cookie", &cookie_hdr)
+        .json(&serde_json::json!({
+            "nama_lengkap": format!("Siti Tendik HTTP {}", uid),
+            "kategori": "tendik",
+            "fakultas": "BAUK",
+            "jabatan_struktural": "Staf Keuangan",
+            "nidn": format!("TND{}", uid % 1_000_000),
+            "email": format!("siti.http.{}@upitra.ac.id", uid),
+            "is_active": true,
+            "perlu_tinjauan": true,
+            "catatan_status": "Baru masuk"
+        }))
+        .send()
+        .await?;
+    assert_eq!(create_resp.status(), reqwest::StatusCode::CREATED);
+    let create_json: serde_json::Value = create_resp.json().await?;
+    assert_eq!(create_json["employee"]["unit_kerja"], "BAUK");
+    assert_eq!(create_json["employee"]["fakultas"], "");
+    let emp_id = create_json["employee"]["id"].as_i64().unwrap();
+
+    // 4. PATCH /api/employees/:id -> ubah is_active, kategori, nidn_pinjam, perlu_tinjauan, catatan_status
+    let patch_resp = client
+        .patch(format!("{}/api/employees/{}", base, emp_id))
+        .header("Cookie", &cookie_hdr)
+        .json(&serde_json::json!({
+            "is_active": false,
+            "kategori": "dosen_tidak_tetap",
+            "nidn_pinjam": true,
+            "perlu_tinjauan": false,
+            "catatan_status": "Dikonfirmasi oleh kepegawaian",
+            "reason": "Hasil konfirmasi HR"
+        }))
+        .send()
+        .await?;
+    assert_eq!(patch_resp.status(), reqwest::StatusCode::OK);
+    let patch_json: serde_json::Value = patch_resp.json().await?;
+    assert_eq!(patch_json["employee"]["is_active"], false);
+    assert_eq!(patch_json["employee"]["kategori"], "dosen_tidak_tetap");
+    assert_eq!(patch_json["employee"]["nidn_pinjam"], true);
+    assert_eq!(patch_json["employee"]["perlu_tinjauan"], false);
+    assert_eq!(patch_json["employee"]["catatan_status"], "Dikonfirmasi oleh kepegawaian");
+
+    // 5. Verifikasi audit_log mencatat user_id pengubah + action EMPLOYEE_UPDATED
+    let audit_row: (Option<i64>, String, Option<String>) = sqlx::query_as(
+        "SELECT user_id, action, reason FROM audit_log WHERE action = 'EMPLOYEE_UPDATED' AND (detail->>'employee_id')::bigint = $1 ORDER BY id DESC LIMIT 1"
+    )
+    .bind(emp_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audit_row.0, Some(admin_user_id));
+    assert_eq!(audit_row.1, "EMPLOYEE_UPDATED");
+    assert_eq!(audit_row.2.as_deref(), Some("Hasil konfirmasi HR"));
+
+    // 6. GET /api/employees?nidn_pinjam=true&perlu_tinjauan=false&has_email=true & GET /api/employees/summary & /filters
+    let list_resp = client
+        .get(format!("{}/api/employees?nidn_pinjam=true&perlu_tinjauan=false&has_email=true&q={}", base, uid))
+        .header("Cookie", &cookie_hdr)
+        .send()
+        .await?;
+    assert_eq!(list_resp.status(), reqwest::StatusCode::OK);
+    let list_json: serde_json::Value = list_resp.json().await?;
+    assert_eq!(list_json["total"], 1);
+    assert!(list_json["employees"][0].get("email").is_some());
+    assert!(list_json["employees"][0].get("jabatan_fungsional").is_some());
+    assert!(list_json["employees"][0].get("jabatan_struktural").is_some());
+
+    let no_email_resp = client
+        .get(format!("{}/api/employees?has_email=false&q={}", base, uid))
+        .header("Cookie", &cookie_hdr)
+        .send()
+        .await?;
+    assert_eq!(no_email_resp.status(), reqwest::StatusCode::OK);
+    let no_email_json: serde_json::Value = no_email_resp.json().await?;
+    assert_eq!(no_email_json["total"], 0);
+
+    let sum_resp = client
+        .get(format!("{}/api/employees/summary", base))
+        .header("Cookie", &cookie_hdr)
+        .send()
+        .await?;
+    assert_eq!(sum_resp.status(), reqwest::StatusCode::OK);
+    let sum_json: serde_json::Value = sum_resp.json().await?;
+    assert!(sum_json["perlu_tinjauan"].is_i64());
+    assert!(sum_json["nidn_pinjam"].is_i64());
+
+    let filters_resp = client
+        .get(format!("{}/api/employees/filters", base))
+        .header("Cookie", &cookie_hdr)
+        .send()
+        .await?;
+    assert_eq!(filters_resp.status(), reqwest::StatusCode::OK);
+    let filters_json: serde_json::Value = filters_resp.json().await?;
+    assert!(filters_json["fakultas"].is_array());
+    assert!(filters_json["prodi_per_fakultas"].is_object());
+    assert!(filters_json["unit_kerja"].is_array());
+    let jf_arr = filters_json["jabatan_fungsional"].as_array().unwrap();
+    assert!(jf_arr.iter().any(|v| v == "Belum ada"));
+
+    // 6b. Filter ?unit_kerja=BAUK & ?jabatan_fungsional=kosong
+    let uk_resp = client
+        .get(format!("{}/api/employees?unit_kerja=BAUK&jabatan_fungsional=kosong&q={}", base, uid))
+        .header("Cookie", &cookie_hdr)
+        .send()
+        .await?;
+    assert_eq!(uk_resp.status(), reqwest::StatusCode::OK);
+    let uk_json: serde_json::Value = uk_resp.json().await?;
+    assert_eq!(uk_json["total"], 1);
+    assert_eq!(uk_json["employees"][0]["unit_kerja"], "BAUK");
+
+    // 7. POST /api/employees/import/preview (CSV) tanpa menyimpan + konfirmasi import (pakai kolom unit_kerja)
+    let preview_nidn = format!("PRV{}", uid % 1_000_000);
+    let csv_body = format!(
+        "nama_lengkap,unit_kerja,fakultas,jabatan,status_aktif,nip_atau_id,email\nPreview Test {},BAUK,,Staf IT,aktif,{},\n",
+        uid, preview_nidn
+    );
+    let boundary = "----VKBoundaryTest123";
+    let mp_body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"preview.csv\"\r\nContent-Type: text/csv\r\n\r\n{c}\r\n--{b}--\r\n",
+        b = boundary,
+        c = csv_body
+    );
+
+    let prev_resp = client
+        .post(format!("{}/api/employees/import/preview", base))
+        .header("Cookie", &cookie_hdr)
+        .header("Content-Type", format!("multipart/form-data; boundary={}", boundary))
+        .body(mp_body.clone())
+        .send()
+        .await?;
+    assert_eq!(prev_resp.status(), reqwest::StatusCode::OK);
+    let prev_json: serde_json::Value = prev_resp.json().await?;
+    assert_eq!(prev_json["preview"]["summary"]["will_insert"], 1);
+    let exists_after_preview: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM employees WHERE source_key = $1")
+        .bind(&preview_nidn)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(exists_after_preview, 0, "Preview TIDAK boleh menyimpan ke database");
+
+    // POST /api/employees/import tanpa confirm -> 400
+    let unconf_resp = client
+        .post(format!("{}/api/employees/import", base))
+        .header("Cookie", &cookie_hdr)
+        .header("Content-Type", format!("multipart/form-data; boundary={}", boundary))
+        .body(mp_body.clone())
+        .send()
+        .await?;
+    assert_eq!(unconf_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // POST /api/employees/import?confirm=true -> 200 & tersimpan
+    let conf_resp = client
+        .post(format!("{}/api/employees/import?confirm=true", base))
+        .header("Cookie", &cookie_hdr)
+        .header("Content-Type", format!("multipart/form-data; boundary={}", boundary))
+        .body(mp_body)
+        .send()
+        .await?;
+    assert_eq!(conf_resp.status(), reqwest::StatusCode::OK);
+    let inserted_id: i64 = sqlx::query_scalar("SELECT id FROM employees WHERE source_key = $1")
+        .bind(&preview_nidn)
+        .fetch_one(&pool)
+        .await?;
+
+    // 8. POST /api/employees/emails/import: valid + invalid + duplicate + ambiguous
+    // Buat 2 kembar tanpa NIDN agar menguji deteksi ambigu
+    let twin_name = format!("Kembar Email {}", uid);
+    let twin1_id: i64 = sqlx::query_scalar(
+        "INSERT INTO employees (source_key, nama_lengkap, nama_ternormalisasi, kategori, fakultas, prodi) VALUES ($1, $2, $3, 'tendik', 'BAUK', '') RETURNING id"
+    )
+    .bind(format!("tw1-{}", uid))
+    .bind(&twin_name)
+    .bind(format!("kembar email {}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let twin2_id: i64 = sqlx::query_scalar(
+        "INSERT INTO employees (source_key, nama_lengkap, nama_ternormalisasi, kategori, fakultas, prodi) VALUES ($1, $2, $3, 'tendik', 'BAAK', '') RETURNING id"
+    )
+    .bind(format!("tw2-{}", uid))
+    .bind(&twin_name)
+    .bind(format!("kembar email {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let emails_csv = format!(
+        "nidn,nama_lengkap,email\n\
+         {},,updated.{}@upitra.ac.id\n\
+         ,,format-salah\n\
+         ,Nama Fiktif {},fiktif@upitra.ac.id\n\
+         ,{} ,duplikat.{}@upitra.ac.id\n\
+         ,{} ,duplikat.{}@upitra.ac.id\n\
+         ,{},kembar.{}@upitra.ac.id\n",
+        preview_nidn, uid, uid, twin_name, uid, twin_name, uid, twin_name, uid
+    );
+    let mp_emails = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"emails.csv\"\r\nContent-Type: text/csv\r\n\r\n{c}\r\n--{b}--\r\n",
+        b = boundary,
+        c = emails_csv
+    );
+    let email_imp_resp = client
+        .post(format!("{}/api/employees/emails/import", base))
+        .header("Cookie", &cookie_hdr)
+        .header("Content-Type", format!("multipart/form-data; boundary={}", boundary))
+        .body(mp_emails)
+        .send()
+        .await?;
+    assert_eq!(email_imp_resp.status(), reqwest::StatusCode::OK);
+    let email_json: serde_json::Value = email_imp_resp.json().await?;
+    assert_eq!(email_json["report"]["updated_count"], 1);
+    assert_eq!(email_json["report"]["error_count"], 2);
+    assert_eq!(email_json["report"]["duplicate_count"], 2);
+    assert_eq!(email_json["report"]["ambiguous_count"], 1);
+
+    // Pastikan email kembar TIDAK ter-update
+    let twin_emails: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT email FROM employees WHERE id = $1), (SELECT email FROM employees WHERE id = $2)"
+    )
+    .bind(twin1_id)
+    .bind(twin2_id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(twin_emails.0.is_none() && twin_emails.1.is_none());
+
+    srv.abort();
+
+    // Cleanup
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1").bind(admin_user_id).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM employees WHERE id = ANY($1)").bind(&[emp_id, inserted_id, twin1_id, twin2_id]).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1").bind(admin_user_id).execute(&pool).await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Email Guard A: Migrasi staff.auto_issue idempoten & scheduler scope terisolasi
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_auto_issue_migration_idempotent_and_scheduler_scope() -> Result<(), Box<dyn std::error::Error>> {
+    let _outbox_guard = OUTBOX_TEST_LOCK.lock().await;
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    // Hari Rabu bukan libur
+    let test_date = NaiveDate::from_ymd_opt(2030, 5, 8).unwrap();
+
+    // 1. Jalankan migrasi 0006 dua kali untuk menguji idempotensi
+    db::ensure_outbox_and_auto_issue_migrations(&pool).await?;
+    db::ensure_outbox_and_auto_issue_migrations(&pool).await?;
+
+    // 2. Buat employee + staff tertaut employee_id (default auto_issue HARUS false)
+    let emp_id: i64 = sqlx::query_scalar(
+        "INSERT INTO employees (source_key, nama_lengkap, nama_ternormalisasi, kategori, fakultas, prodi, email) VALUES ($1, $2, $3, 'dosen_tetap', 'FST', 'S1 Informatika', $4) RETURNING id"
+    )
+    .bind(format!("AUTO-EMP-{}", uid))
+    .bind(format!("Dosen Sync {}", uid))
+    .bind(format!("dosen sync {}", uid))
+    .bind(format!("sync_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_synced: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active, employee_id) VALUES ($1, $2, $3, 'FST', true, $4) RETURNING id"
+    )
+    .bind(format!("SYNC-{}", uid))
+    .bind(format!("Dosen Sync {}", uid))
+    .bind(format!("sync_{}@upitra.ac.id", uid))
+    .bind(emp_id)
+    .fetch_one(&pool)
+    .await?;
+
+    // 3. Buat staff dengan auto_issue = true eksplisit (misal staff pilot / legacy)
+    let staff_auto: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active, auto_issue) VALUES ($1, $2, $3, 'IT', true, true) RETURNING id"
+    )
+    .bind(format!("AUTO-{}", uid))
+    .bind(format!("Staff Auto {}", uid))
+    .bind(format!("auto_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    // 4. Jalankan migrasi ulang -> staff_synced TIDAK BOLEH berubah jadi auto_issue = true
+    db::ensure_outbox_and_auto_issue_migrations(&pool).await?;
+    let synced_flag: bool = sqlx::query_scalar("SELECT auto_issue FROM staff WHERE id = $1")
+        .bind(staff_synced)
+        .fetch_one(&pool)
+        .await?;
+    assert!(!synced_flag, "Re-run migrasi tidak boleh mengubah auto_issue staff tertaut employees");
+
+    // 5. Jalankan penjadwal otomatis -> hanya staff_auto yang mendapat voucher & outbox
+    let summary = run_auto_issue_vouchers(&pool, &cfg, Some(test_date)).await?;
+    assert!(summary.issued_count >= 1);
+
+    let v_synced: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM vouchers WHERE staff_id = $1 AND voucher_date = $2"
+    )
+    .bind(staff_synced)
+    .bind(test_date)
+    .fetch_optional(&pool)
+    .await?;
+    assert!(v_synced.is_none(), "Scheduler otomatis DILARANG menerbitkan voucher untuk staff auto_issue=false");
+
+    let v_auto: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM vouchers WHERE staff_id = $1 AND voucher_date = $2"
+    )
+    .bind(staff_auto)
+    .bind(test_date)
+    .fetch_optional(&pool)
+    .await?;
+    assert!(v_auto.is_some(), "Scheduler otomatis harus menerbitkan voucher untuk staff auto_issue=true");
+
+    // Cleanup
+    let _ = sqlx::query("DELETE FROM vouchers WHERE voucher_date = $1").bind(test_date).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = ANY($1)").bind(&[staff_synced, staff_auto]).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM employees WHERE id = $1").bind(emp_id).execute(&pool).await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Email Guard B: GET /api/admin/staff & GET /api/admin/staff/:id/voucher
+//                murni read-only (tidak pernah memicu penerbitan atau outbox)
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_get_staff_endpoints_are_strictly_readonly() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::routing::get;
+    use axum::{middleware, Router};
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::{admin, auth};
+    use voucher_kantin_backend::AppState;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let admin_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'dummy', 'Admin RO Test', true) RETURNING id"
+    )
+    .bind(format!("admin_ro_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active, auto_issue) VALUES ($1, $2, $3, 'IT-RO', true, true) RETURNING id"
+    )
+    .bind(format!("RO-{}", uid))
+    .bind(format!("Staff ReadOnly {}", uid))
+    .bind(format!("ro_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_pair: RateLimiter::new(8, 60),
+        rate_limiter_login: RateLimiter::new(5, 60),
+    });
+
+    let app = Router::new()
+        .route("/api/admin/staff", get(admin::handle_admin_staff_list))
+        .route("/api/admin/staff/:id/voucher", get(admin::handle_admin_staff_get_voucher))
+        .route_layer(middleware::from_fn_with_state(state.clone(), auth::admin_auth_middleware))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let exp = Utc::now().timestamp() + 3600;
+    let sess_cookie = crypto::encode_admin_session(
+        &cfg.qr_key,
+        &crypto::AdminSession {
+            user_id: admin_user_id,
+            display_name: "Admin RO Test".to_string(),
+            role: "admin".to_string(),
+        },
+        exp,
+    );
+    let cookie_hdr = format!("admin_sess={}", sess_cookie);
+    let client = reqwest::Client::new();
+
+    // Panggil kedua endpoint GET saat staf belum punya voucher hari ini
+    let r_list = client
+        .get(format!("http://{}/api/admin/staff?q=RO-{}", addr, uid))
+        .header("Cookie", &cookie_hdr)
+        .send()
+        .await?;
+    assert_eq!(r_list.status(), reqwest::StatusCode::OK);
+
+    let r_vch = client
+        .get(format!("http://{}/api/admin/staff/{}/voucher", addr, staff_id))
+        .header("Cookie", &cookie_hdr)
+        .send()
+        .await?;
+    assert_eq!(r_vch.status(), reqwest::StatusCode::NOT_FOUND, "GET voucher tidak boleh auto-issue secara diam-diam");
+
+    let voucher_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vouchers WHERE staff_id = $1")
+        .bind(staff_id)
+        .fetch_one(&pool)
+        .await?;
+    let outbox_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM email_outbox WHERE staff_id = $1")
+        .bind(staff_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(voucher_cnt, 0, "GET endpoint tidak boleh membuat voucher");
+    assert_eq!(outbox_cnt, 0, "GET endpoint tidak boleh mengantrekan email_outbox");
+
+    srv.abort();
+    let _ = sqlx::query("DELETE FROM staff WHERE id = $1").bind(staff_id).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1").bind(admin_user_id).execute(&pool).await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Outbox Concurrency (SKIP LOCKED) & Pemulihan 'sending' yang macet (> 5 menit)
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_outbox_skip_locked_concurrent_claims_and_stale_recovery() -> Result<(), Box<dyn std::error::Error>> {
+    let _outbox_guard = OUTBOX_TEST_LOCK.lock().await;
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let _ = sqlx::query("UPDATE email_outbox SET status = 'skipped' WHERE status IN ('pending', 'sending')")
+        .execute(&pool)
+        .await;
+
+    // 1. Masukkan 1 baris pending, uji klaim paralel dengan FOR UPDATE SKIP LOCKED
+    let key1 = format!("skip-locked-1-{}", uid);
+    let outbox_id_1: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO email_outbox (to_email, subject, body, body_text, status, provider, idempotency_key)
+        VALUES ($1, 'Subjek SKIP LOCKED 1', '<p>ok</p>', 'ok', 'pending', 'dry_run', $2)
+        RETURNING id
+        "#,
+    )
+    .bind(format!("skip1_{}@upitra.ac.id", uid))
+    .bind(&key1)
+    .fetch_one(&pool)
+    .await?;
+
+    let (c1, c2) = tokio::join!(
+        db::claim_next_outbox_item(&pool),
+        db::claim_next_outbox_item(&pool)
+    );
+    let j1 = c1?;
+    let j2 = c2?;
+    assert!(j1.is_some() ^ j2.is_some(), "Tepat 1 worker harus mengklaim item pending");
+    let claimed = j1.or(j2).unwrap();
+    assert_eq!(claimed.id, outbox_id_1);
+    assert_eq!(claimed.attempts, 1);
+
+    // 2. Simulasikan crash saat sending (> 5 menit) -> recover_stale_sending_outbox mengembalikan ke pending
+    sqlx::query("UPDATE email_outbox SET sending_started_at = now() - interval '6 minutes' WHERE id = $1")
+        .bind(outbox_id_1)
+        .execute(&pool)
+        .await?;
+    let recovered = db::recover_stale_sending_outbox(&pool, 300).await?;
+    assert!(recovered >= 1, "Worker macet > 5 menit harus dipulihkan ke pending");
+
+    // 3. Dua process_outbox_batch paralel memakai CountingProvider -> total send == 1 (anti kirim ganda)
+    struct CountingDryRun(Arc<AtomicUsize>);
+    impl MailProvider for CountingDryRun {
+        fn provider_name(&self) -> &'static str {
+            "counting_dry_run"
+        }
+        fn send<'a>(
+            &'a self,
+            _payload: &'a MailPayload,
+        ) -> Pin<Box<dyn Future<Output = Result<MailSendOutcome, MailSendError>> + Send + 'a>> {
+            let ctr = self.0.clone();
+            Box::pin(async move {
+                ctr.fetch_add(1, Ordering::SeqCst);
+                Ok(MailSendOutcome {
+                    provider: "dry_run".to_string(),
+                    graph_request_id: Some("cnt-ok".to_string()),
+                    accepted_note: "ok".to_string(),
+                })
+            })
+        }
+    }
+
+    let send_counter = Arc::new(AtomicUsize::new(0));
+    let p1 = CountingDryRun(send_counter.clone());
+    let p2 = CountingDryRun(send_counter.clone());
+    let (b1, b2) = tokio::join!(
+        process_outbox_batch(&pool, &p1, &cfg, 1, Some(Duration::ZERO)),
+        process_outbox_batch(&pool, &p2, &cfg, 1, Some(Duration::ZERO))
+    );
+    assert!(b1.is_ok() && b2.is_ok());
+    assert_eq!(
+        send_counter.load(Ordering::SeqCst),
+        1,
+        "Dua worker paralel tidak boleh mengirim item outbox yang sama lebih dari 1 kali"
+    );
+
+    let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1").bind(outbox_id_1).execute(&pool).await;
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Outbox Retensi (Approved E): Menghapus body & QR sensitif setelah N hari,
+// menjaga metadata & tidak menyentuh email terbaru.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_outbox_retention_purges_old_sent_bodies() -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let old_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO email_outbox (
+            to_email, subject, body, body_text, inline_png_b64, inline_cid,
+            status, provider, graph_request_id, idempotency_key, sent_at
+        )
+        VALUES ($1, 'Subjek Lama', '<p>KODE-RAHASIA-LAMA</p>', 'KODE-RAHASIA-LAMA', 'B64PNG_LAMA', 'voucher-qr',
+                'sent', 'graph', 'req-old-123', $2, now() - interval '31 days')
+        RETURNING id
+        "#,
+    )
+    .bind(format!("ret_old_{}@upitra.ac.id", uid))
+    .bind(format!("ret-old-{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let fresh_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO email_outbox (
+            to_email, subject, body, body_text, inline_png_b64, inline_cid,
+            status, provider, graph_request_id, idempotency_key, sent_at
+        )
+        VALUES ($1, 'Subjek Baru', '<p>KODE-BARU</p>', 'KODE-BARU', 'B64PNG_BARU', 'voucher-qr',
+                'sent', 'graph', 'req-new-456', $2, now() - interval '5 days')
+        RETURNING id
+        "#,
+    )
+    .bind(format!("ret_new_{}@upitra.ac.id", uid))
+    .bind(format!("ret-new-{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let purged = db::purge_expired_outbox_bodies(&pool, 30).await?;
+    assert!(purged >= 1);
+
+    let old_row: (String, String, Option<String>, Option<DateTime<Utc>>, Option<String>) = sqlx::query_as(
+        "SELECT body, body_text, inline_png_b64, body_purged_at, graph_request_id FROM email_outbox WHERE id = $1"
+    )
+    .bind(old_id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(!old_row.0.contains("KODE-RAHASIA-LAMA"));
+    assert!(old_row.0.contains("retensi"));
+    assert!(old_row.1.contains("retensi"));
+    assert!(old_row.2.is_none(), "inline_png_b64 wajib dihapus");
+    assert!(old_row.3.is_some(), "body_purged_at harus terisi");
+    assert_eq!(old_row.4.as_deref(), Some("req-old-123"), "Metadata audit harus dipertahankan");
+
+    let fresh_row: (Option<String>, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT inline_png_b64, body_purged_at FROM email_outbox WHERE id = $1"
+    )
+    .bind(fresh_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(fresh_row.0.as_deref(), Some("B64PNG_BARU"));
+    assert!(fresh_row.1.is_none());
+
+    let _ = sqlx::query("DELETE FROM email_outbox WHERE id = ANY($1)").bind(&[old_id, fresh_id]).execute(&pool).await;
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Admin Mail HTTP Endpoints (/api/admin/mail/*): status, test guards (domain,
+// checkbox manual, rate limit 5/jam, audit_log), outbox tanpa body, & retry
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_mail_admin_http_endpoints_and_test_email_guards() -> Result<(), Box<dyn std::error::Error>> {
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::mail_admin::mail_admin_router;
+    use voucher_kantin_backend::AppState;
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    cfg.graph_client_secret = Some("rahasia-super-tidak-boleh-bocor".to_string());
+    cfg.mail_test_allowed_domains = vec!["upitra.ac.id".to_string()];
+
+    // Buat admin dengan username berbentuk email agar memprioritaskan alamat admin sendiri
+    let admin_email = format!("admin.mail.{}@upitra.ac.id", uid);
+    let admin_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'dummy', 'Admin Mail', true) RETURNING id"
+    )
+    .bind(&admin_email)
+    .fetch_one(&pool)
+    .await?;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_pair: RateLimiter::new(8, 60),
+        rate_limiter_login: RateLimiter::new(5, 60),
+    });
+
+    let app = mail_admin_router(state.clone()).with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{}", addr);
+    let client = reqwest::Client::new();
+
+    // 1. Tanpa cookie -> 401
+    let r_unauth = client.get(format!("{}/api/admin/mail/status", base)).send().await?;
+    assert_eq!(r_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let exp = Utc::now().timestamp() + 3600;
+    let cookie = format!(
+        "admin_sess={}",
+        crypto::encode_admin_session(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: admin_user_id,
+                display_name: "Admin Mail".to_string(),
+                role: "admin".to_string(),
+            },
+            exp,
+        )
+    );
+
+    // 2. GET /api/admin/mail/status -> tidak bocor secret + memuat disclaimer 202
+    let r_status = client
+        .get(format!("{}/api/admin/mail/status", base))
+        .header("Cookie", &cookie)
+        .send()
+        .await?;
+    assert_eq!(r_status.status(), reqwest::StatusCode::OK);
+    let status_txt = r_status.text().await?;
+    assert!(!status_txt.contains("rahasia-super-tidak-boleh-bocor"));
+    assert!(status_txt.contains("Diterima server email"));
+
+    // 3. POST /api/admin/mail/test: manual ke alamat lain tanpa confirm_manual -> 400
+    let r_no_chk = client
+        .post(format!("{}/api/admin/mail/test", base))
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({
+            "to_email": format!("dosen.lain.{}@upitra.ac.id", uid),
+            "confirm_manual": false
+        }))
+        .send()
+        .await?;
+    assert_eq!(r_no_chk.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. Domain di luar MAIL_TEST_ALLOWED_DOMAINS -> 403
+    let r_bad_dom = client
+        .post(format!("{}/api/admin/mail/test", base))
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({
+            "to_email": "someone@gmail.com",
+            "confirm_manual": true
+        }))
+        .send()
+        .await?;
+    assert_eq!(r_bad_dom.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 5. Email milik admin sendiri -> otomatis diizinkan & dicatat di audit_log (5x/jam)
+    for i in 0..5 {
+        let r_ok = client
+            .post(format!("{}/api/admin/mail/test", base))
+            .header("Cookie", &cookie)
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        assert_eq!(r_ok.status(), reqwest::StatusCode::OK, "Tes email ke-{} harus sukses", i + 1);
+    }
+
+    // Ke-6 dalam 1 jam -> 429 Too Many Requests
+    let r_6th = client
+        .post(format!("{}/api/admin/mail/test", base))
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({}))
+        .send()
+        .await?;
+    assert_eq!(r_6th.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    let audit_mail_test_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE user_id = $1 AND action = 'MAIL_TEST'"
+    )
+    .bind(admin_user_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audit_mail_test_cnt, 5);
+
+    // 6. GET /api/admin/mail/outbox tidak mengekspos body/body_text/inline_png_b64 & retry item failed
+    let failed_outbox_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO email_outbox (to_email, subject, body, body_text, inline_png_b64, status, provider, last_error, idempotency_key)
+        VALUES ($1, 'Voucher Secret Test', '<p>TOPSECRET</p>', 'TOPSECRET', 'B64_SECRET', 'failed', 'dry_run', 'Simulasi gagal', $2)
+        RETURNING id
+        "#,
+    )
+    .bind(format!("out_meta_{}@upitra.ac.id", uid))
+    .bind(format!("http-outbox-{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let r_outbox = client
+        .get(format!("{}/api/admin/mail/outbox?status=failed&q={}", base, uid))
+        .header("Cookie", &cookie)
+        .send()
+        .await?;
+    assert_eq!(r_outbox.status(), reqwest::StatusCode::OK);
+    let outbox_txt = r_outbox.text().await?;
+    assert!(!outbox_txt.contains("TOPSECRET"));
+    assert!(!outbox_txt.contains("B64_SECRET"));
+
+    let r_retry = client
+        .post(format!("{}/api/admin/mail/outbox/{}/retry", base, failed_outbox_id))
+        .header("Cookie", &cookie)
+        .send()
+        .await?;
+    assert_eq!(r_retry.status(), reqwest::StatusCode::OK);
+    let new_status: String = sqlx::query_scalar("SELECT status::text FROM email_outbox WHERE id = $1")
+        .bind(failed_outbox_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(new_status, "pending");
+
+    srv.abort();
+    let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1").bind(failed_outbox_id).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1").bind(admin_user_id).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1").bind(admin_user_id).execute(&pool).await;
 
     Ok(())
 }

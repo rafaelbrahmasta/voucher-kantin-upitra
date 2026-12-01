@@ -97,6 +97,147 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
         }
     }
 
+    // 0005_employees DDL (Tabel employees & relasi opsional di staff / vouchers)
+    let _ = sqlx::query(r#"
+        DO $$ BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'employee_category') THEN
+            CREATE TYPE employee_category AS ENUM ('dosen_tetap', 'dosen_tidak_tetap', 'tendik');
+          END IF;
+        END $$;
+    "#).execute(pool).await;
+
+    sqlx::query(r#"
+        CREATE TABLE IF NOT EXISTS employees (
+            id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            source_key           varchar(180) NOT NULL,
+            nama_lengkap         varchar(200) NOT NULL,
+            nama_ternormalisasi  varchar(200) NOT NULL DEFAULT '',
+            kategori             employee_category NOT NULL,
+            unit_kerja           varchar(150) NOT NULL DEFAULT '',
+            fakultas             varchar(150) NOT NULL DEFAULT '',
+            prodi                varchar(150) NOT NULL DEFAULT '',
+            jabatan_fungsional   varchar(100) NOT NULL DEFAULT '',
+            jabatan_struktural   varchar(150) NOT NULL DEFAULT '',
+            nidn                 varchar(30),
+            email                varchar(255),
+            is_active            boolean NOT NULL DEFAULT true,
+            nidn_pinjam          boolean NOT NULL DEFAULT false,
+            perlu_tinjauan       boolean NOT NULL DEFAULT false,
+            catatan_status       text NOT NULL DEFAULT '',
+            created_at           timestamptz NOT NULL DEFAULT now(),
+            updated_at           timestamptz NOT NULL DEFAULT now()
+        );
+    "#).execute(pool).await?;
+
+    // Tambah kolom baru jika tabel employees sudah ada dari run sebelumnya
+    let _ = sqlx::query("ALTER TABLE employees ADD COLUMN IF NOT EXISTS nama_ternormalisasi varchar(200) NOT NULL DEFAULT '';").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE employees ADD COLUMN IF NOT EXISTS unit_kerja varchar(150) NOT NULL DEFAULT '';").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE employees ADD COLUMN IF NOT EXISTS nidn_pinjam boolean NOT NULL DEFAULT false;").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE employees ADD COLUMN IF NOT EXISTS perlu_tinjauan boolean NOT NULL DEFAULT false;").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE employees ADD COLUMN IF NOT EXISTS catatan_status text NOT NULL DEFAULT '';").execute(pool).await;
+
+    let _ = sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS employees_source_key_uq ON employees (source_key);").execute(pool).await;
+    // Catatan 2: Hapus UNIQUE global pada nama_ternormalisasi jika sempat terbuat, ganti index biasa
+    let _ = sqlx::query("DROP INDEX IF EXISTS employees_nama_ternormalisasi_uq;").execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_nama_ternormalisasi_idx ON employees (nama_ternormalisasi);").execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_kategori_idx ON employees (kategori);").execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_unit_kerja_idx ON employees (unit_kerja);").execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_fakultas_idx ON employees (fakultas);").execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_prodi_idx ON employees (prodi);").execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_is_active_idx ON employees (is_active);").execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_nidn_pinjam_idx ON employees (nidn_pinjam);").execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_perlu_tinjauan_idx ON employees (perlu_tinjauan);").execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_nama_lower_idx ON employees (LOWER(nama_lengkap));").execute(pool).await;
+
+    let _ = sqlx::query("ALTER TABLE staff ADD COLUMN IF NOT EXISTS employee_id bigint REFERENCES employees(id) ON DELETE SET NULL;").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS employee_id bigint REFERENCES employees(id) ON DELETE SET NULL;").execute(pool).await;
+
+    ensure_outbox_and_auto_issue_migrations(pool).await?;
+
+    Ok(())
+}
+
+/// Menjalankan migrasi 0006 (kolom staff.auto_issue backfill 1x untuk staff lama + tabel email_outbox)
+/// di schema PostgreSQL aktif saat ini. Idempotent & aman dipanggil berulang kali.
+pub async fn ensure_outbox_and_auto_issue_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        DO $$
+        BEGIN
+          IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'staff'
+              AND column_name = 'auto_issue'
+          ) THEN
+            ALTER TABLE staff ADD COLUMN auto_issue boolean NOT NULL DEFAULT false;
+            UPDATE staff SET auto_issue = true WHERE employee_id IS NULL;
+          END IF;
+        END $$;
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    let _ = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS staff_active_auto_issue_idx ON staff (id) WHERE is_active = true AND auto_issue = true;",
+    )
+    .execute(pool)
+    .await;
+
+    let _ = sqlx::query(
+        r#"
+        DO $$ BEGIN
+          IF NOT EXISTS (
+            SELECT 1
+            FROM pg_type t
+            JOIN pg_namespace n ON n.oid = t.typnamespace
+            WHERE t.typname = 'email_outbox_status'
+              AND n.nspname = current_schema()
+          ) THEN
+            CREATE TYPE email_outbox_status AS ENUM ('pending', 'sending', 'sent', 'failed', 'skipped');
+          END IF;
+        END $$;
+        "#,
+    )
+    .execute(pool)
+    .await;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS email_outbox (
+          id                 bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+          employee_id        bigint REFERENCES employees(id) ON DELETE SET NULL,
+          staff_id           bigint REFERENCES staff(id) ON DELETE SET NULL,
+          voucher_id         bigint REFERENCES vouchers(id) ON DELETE CASCADE,
+          to_email           varchar(255) NOT NULL,
+          subject            varchar(255) NOT NULL,
+          body               text NOT NULL DEFAULT '',
+          body_text          text NOT NULL DEFAULT '',
+          inline_png_b64     text,
+          inline_cid         varchar(100),
+          status             email_outbox_status NOT NULL DEFAULT 'pending',
+          attempts           integer NOT NULL DEFAULT 0,
+          last_error         text NOT NULL DEFAULT '',
+          provider           varchar(30) NOT NULL DEFAULT 'dry_run',
+          graph_request_id   varchar(128),
+          idempotency_key    varchar(220) NOT NULL UNIQUE,
+          created_at         timestamptz NOT NULL DEFAULT now(),
+          sent_at            timestamptz,
+          next_attempt_at    timestamptz NOT NULL DEFAULT now(),
+          sending_started_at timestamptz,
+          body_purged_at     timestamptz
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS email_outbox_worker_idx ON email_outbox (status, next_attempt_at, id);").execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS email_outbox_created_idx ON email_outbox (created_at DESC);").execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS email_outbox_voucher_idx ON email_outbox (voucher_id);").execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS email_outbox_retention_idx ON email_outbox (sent_at) WHERE status = 'sent' AND body_purged_at IS NULL;").execute(pool).await;
+
     Ok(())
 }
 
@@ -110,7 +251,7 @@ pub async fn list_staff(pool: &PgPool, q: Option<&str>) -> Result<Vec<Staff>, sq
     if !q_trimmed.is_empty() {
         let pattern = format!("%{}%", q_trimmed.to_lowercase());
         let sql = r#"
-            SELECT s.id, s.nip, s.name, s.email, s.unit, s.is_active, s.created_at,
+            SELECT s.id, s.nip, s.name, s.email, s.unit, s.is_active, s.auto_issue, s.created_at,
                    v.id AS today_voucher_id,
                    v.short_code AS today_voucher_code,
                    v.qr_payload AS today_qr_payload,
@@ -134,7 +275,7 @@ pub async fn list_staff(pool: &PgPool, q: Option<&str>) -> Result<Vec<Staff>, sq
             .await
     } else {
         let sql = r#"
-            SELECT s.id, s.nip, s.name, s.email, s.unit, s.is_active, s.created_at,
+            SELECT s.id, s.nip, s.name, s.email, s.unit, s.is_active, s.auto_issue, s.created_at,
                    v.id AS today_voucher_id,
                    v.short_code AS today_voucher_code,
                    v.qr_payload AS today_qr_payload,
@@ -156,7 +297,7 @@ pub async fn list_staff(pool: &PgPool, q: Option<&str>) -> Result<Vec<Staff>, sq
 
 pub async fn get_staff(pool: &PgPool, id: i64) -> Result<Option<Staff>, sqlx::Error> {
     let sql = r#"
-        SELECT id, nip, name, email, unit, is_active, created_at,
+        SELECT id, nip, name, email, unit, is_active, auto_issue, created_at,
                NULL::bigint AS today_voucher_id,
                NULL::varchar AS today_voucher_code,
                NULL::text AS today_qr_payload,
@@ -176,8 +317,8 @@ pub async fn get_staff(pool: &PgPool, id: i64) -> Result<Option<Staff>, sqlx::Er
 pub async fn create_staff(pool: &PgPool, in_data: &StaffInput) -> Result<i64, sqlx::Error> {
     let nip_val = in_data.nip.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty());
     let sql = r#"
-        INSERT INTO staff (nip, name, email, unit, is_active)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO staff (nip, name, email, unit, is_active, auto_issue)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING id
     "#;
     let row = sqlx::query(sql)
@@ -186,6 +327,7 @@ pub async fn create_staff(pool: &PgPool, in_data: &StaffInput) -> Result<i64, sq
         .bind(in_data.email.trim().to_lowercase())
         .bind(in_data.unit.trim())
         .bind(in_data.is_active)
+        .bind(in_data.auto_issue.unwrap_or(false))
         .fetch_one(pool)
         .await?;
 
@@ -196,7 +338,8 @@ pub async fn update_staff(pool: &PgPool, id: i64, in_data: &StaffInput) -> Resul
     let nip_val = in_data.nip.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty());
     let sql = r#"
         UPDATE staff
-        SET nip = $2, name = $3, email = $4, unit = $5, is_active = $6, updated_at = now()
+        SET nip = $2, name = $3, email = $4, unit = $5, is_active = $6,
+            auto_issue = COALESCE($7, auto_issue), updated_at = now()
         WHERE id = $1
     "#;
     sqlx::query(sql)
@@ -206,6 +349,7 @@ pub async fn update_staff(pool: &PgPool, id: i64, in_data: &StaffInput) -> Resul
         .bind(in_data.email.trim().to_lowercase())
         .bind(in_data.unit.trim())
         .bind(in_data.is_active)
+        .bind(in_data.auto_issue)
         .execute(pool)
         .await?;
 
@@ -933,5 +1077,967 @@ pub async fn write_audit_log(
         .await?;
 
     Ok(row.0)
+}
+
+// ── Employees Queries (Tahap B) ───────────────────────────────────
+
+#[derive(Default, Clone, Debug)]
+pub struct EmployeeFilter {
+    pub q: Option<String>,
+    pub kategori: Option<String>,
+    pub fakultas: Option<String>,
+    pub prodi: Option<String>,
+    pub unit_kerja: Option<String>,
+    pub jabatan_fungsional: Option<String>,
+    pub is_active: Option<bool>,
+    pub perlu_tinjauan: Option<bool>,
+    pub nidn_pinjam: Option<bool>,
+    pub has_email: Option<bool>,
+    pub sort_by: Option<String>,
+    pub sort_dir: Option<String>,
+    pub page: i64,
+    pub limit: i64,
+}
+
+pub async fn list_employees(
+    pool: &PgPool,
+    filter: &EmployeeFilter,
+) -> Result<(Vec<Employee>, i64, Vec<String>, Vec<String>), sqlx::Error> {
+    let q_pat = filter
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s));
+
+    let kat = filter
+        .kategori
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let fak = filter
+        .fakultas
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let prodi = filter
+        .prodi
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let unit_kerja = filter
+        .unit_kerja
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let jabfung = filter
+        .jabatan_fungsional
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let page = filter.page.max(1);
+    let limit = filter.limit.clamp(1, 200);
+    let offset = (page - 1) * limit;
+
+    let count_sql = r#"
+        SELECT COUNT(*)
+        FROM employees
+        WHERE ($1::text IS NULL OR LOWER(nama_lengkap) LIKE $1 OR LOWER(COALESCE(nidn, '')) LIKE $1 OR LOWER(fakultas) LIKE $1 OR LOWER(prodi) LIKE $1 OR LOWER(unit_kerja) LIKE $1 OR LOWER(jabatan_fungsional) LIKE $1 OR LOWER(jabatan_struktural) LIKE $1)
+          AND ($2::text IS NULL OR kategori::text = $2)
+          AND ($3::text IS NULL OR LOWER(fakultas) = LOWER($3))
+          AND ($4::text IS NULL OR LOWER(prodi) = LOWER($4))
+          AND ($5::text IS NULL OR LOWER(unit_kerja) = LOWER($5))
+          AND ($6::text IS NULL OR (LOWER($6) IN ('kosong', 'belum ada') AND jabatan_fungsional = '') OR (LOWER($6) NOT IN ('kosong', 'belum ada') AND LOWER(jabatan_fungsional) = LOWER($6)))
+          AND ($7::boolean IS NULL OR is_active = $7)
+          AND ($8::boolean IS NULL OR perlu_tinjauan = $8)
+          AND ($9::boolean IS NULL OR nidn_pinjam = $9)
+          AND ($10::boolean IS NULL OR (($10 = true AND email IS NOT NULL AND email <> '') OR ($10 = false AND (email IS NULL OR email = ''))))
+    "#;
+
+    let total: i64 = sqlx::query_scalar(count_sql)
+        .bind(&q_pat)
+        .bind(&kat)
+        .bind(&fak)
+        .bind(&prodi)
+        .bind(&unit_kerja)
+        .bind(&jabfung)
+        .bind(filter.is_active)
+        .bind(filter.perlu_tinjauan)
+        .bind(filter.nidn_pinjam)
+        .bind(filter.has_email)
+        .fetch_one(pool)
+        .await?;
+
+    let dir = match filter.sort_dir.as_deref().map(|s| s.to_ascii_uppercase()).as_deref() {
+        Some("DESC") => "DESC",
+        _ => "ASC",
+    };
+    let order_clause = match filter.sort_by.as_deref().unwrap_or("") {
+        "nama_lengkap" => format!("nama_lengkap {}, id ASC", dir),
+        "kategori" => format!("kategori::text {}, nama_lengkap ASC", dir),
+        "fakultas" => format!("fakultas {}, prodi ASC, nama_lengkap ASC", dir),
+        "unit_kerja" => format!("unit_kerja {}, nama_lengkap ASC", dir),
+        "prodi" => format!("prodi {}, nama_lengkap ASC", dir),
+        "jabatan_fungsional" => format!("jabatan_fungsional {}, nama_lengkap ASC", dir),
+        "is_active" => format!("is_active {}, nama_lengkap ASC", dir),
+        "perlu_tinjauan" => format!("perlu_tinjauan {}, nama_lengkap ASC", dir),
+        _ => "is_active DESC, perlu_tinjauan DESC, nama_lengkap ASC".to_string(),
+    };
+
+    let list_sql = format!(
+        r#"
+        SELECT id, source_key, nama_lengkap, nama_ternormalisasi,
+               kategori::text AS kategori, unit_kerja, fakultas, prodi,
+               jabatan_fungsional, jabatan_struktural, nidn, email,
+               is_active, nidn_pinjam, perlu_tinjauan, catatan_status,
+               created_at, updated_at
+        FROM employees
+        WHERE ($1::text IS NULL OR LOWER(nama_lengkap) LIKE $1 OR LOWER(COALESCE(nidn, '')) LIKE $1 OR LOWER(fakultas) LIKE $1 OR LOWER(prodi) LIKE $1 OR LOWER(unit_kerja) LIKE $1 OR LOWER(jabatan_fungsional) LIKE $1 OR LOWER(jabatan_struktural) LIKE $1)
+          AND ($2::text IS NULL OR kategori::text = $2)
+          AND ($3::text IS NULL OR LOWER(fakultas) = LOWER($3))
+          AND ($4::text IS NULL OR LOWER(prodi) = LOWER($4))
+          AND ($5::text IS NULL OR LOWER(unit_kerja) = LOWER($5))
+          AND ($6::text IS NULL OR (LOWER($6) IN ('kosong', 'belum ada') AND jabatan_fungsional = '') OR (LOWER($6) NOT IN ('kosong', 'belum ada') AND LOWER(jabatan_fungsional) = LOWER($6)))
+          AND ($7::boolean IS NULL OR is_active = $7)
+          AND ($8::boolean IS NULL OR perlu_tinjauan = $8)
+          AND ($9::boolean IS NULL OR nidn_pinjam = $9)
+          AND ($10::boolean IS NULL OR (($10 = true AND email IS NOT NULL AND email <> '') OR ($10 = false AND (email IS NULL OR email = ''))))
+        ORDER BY {}
+        LIMIT $11 OFFSET $12
+    "#,
+        order_clause
+    );
+
+    let rows = sqlx::query_as::<_, Employee>(&list_sql)
+        .bind(&q_pat)
+        .bind(&kat)
+        .bind(&fak)
+        .bind(&prodi)
+        .bind(&unit_kerja)
+        .bind(&jabfung)
+        .bind(filter.is_active)
+        .bind(filter.perlu_tinjauan)
+        .bind(filter.nidn_pinjam)
+        .bind(filter.has_email)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+
+    let fak_facets: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT fakultas FROM employees WHERE fakultas <> '' ORDER BY fakultas ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let prodi_facets: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT prodi FROM employees WHERE prodi <> '' AND ($1::text IS NULL OR LOWER(fakultas) = LOWER($1)) ORDER BY prodi ASC",
+    )
+    .bind(&fak)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    Ok((rows, total, fak_facets, prodi_facets))
+}
+
+pub async fn get_employee_filters(pool: &PgPool) -> Result<serde_json::Value, sqlx::Error> {
+    use std::collections::BTreeMap;
+
+    let pairs = sqlx::query(
+        r#"
+        SELECT DISTINCT fakultas, prodi
+        FROM employees
+        WHERE fakultas <> '' OR prodi <> ''
+        ORDER BY fakultas ASC, prodi ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut fakultas_set = std::collections::BTreeSet::new();
+    let mut prodi_set = std::collections::BTreeSet::new();
+    let mut prodi_per_fakultas: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for r in pairs {
+        let f: String = r.get("fakultas");
+        let p: String = r.get("prodi");
+        if !f.is_empty() {
+            fakultas_set.insert(f.clone());
+            let entry = prodi_per_fakultas.entry(f).or_default();
+            if !p.is_empty() && !entry.contains(&p) {
+                entry.push(p.clone());
+            }
+        }
+        if !p.is_empty() {
+            prodi_set.insert(p);
+        }
+    }
+
+    let mut jab_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT jabatan_fungsional FROM employees WHERE jabatan_fungsional <> '' ORDER BY jabatan_fungsional ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    if !jab_rows.iter().any(|j| j.eq_ignore_ascii_case("Belum ada")) {
+        jab_rows.push("Belum ada".to_string());
+    }
+
+    let unit_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT unit_kerja FROM employees WHERE unit_kerja <> '' ORDER BY unit_kerja ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(serde_json::json!({
+        "fakultas": fakultas_set.into_iter().collect::<Vec<_>>(),
+        "prodi": prodi_set.into_iter().collect::<Vec<_>>(),
+        "prodi_per_fakultas": prodi_per_fakultas,
+        "unit_kerja": unit_rows,
+        "jabatan_fungsional": jab_rows,
+    }))
+}
+
+pub async fn get_employee_by_id(pool: &PgPool, id: i64) -> Result<Option<Employee>, sqlx::Error> {
+    let sql = r#"
+        SELECT id, source_key, nama_lengkap, nama_ternormalisasi,
+               kategori::text AS kategori, unit_kerja, fakultas, prodi,
+               jabatan_fungsional, jabatan_struktural, nidn, email,
+               is_active, nidn_pinjam, perlu_tinjauan, catatan_status,
+               created_at, updated_at
+        FROM employees
+        WHERE id = $1
+    "#;
+    sqlx::query_as::<_, Employee>(sql)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn get_employees_summary(pool: &PgPool) -> Result<serde_json::Value, sqlx::Error> {
+    let counts = sqlx::query(
+        r#"
+        SELECT
+            COUNT(*) AS total,
+            COUNT(*) FILTER (WHERE is_active = true) AS aktif,
+            COUNT(*) FILTER (WHERE is_active = false) AS non_aktif,
+            COUNT(*) FILTER (WHERE perlu_tinjauan = true) AS perlu_tinjauan,
+            COUNT(*) FILTER (WHERE nidn_pinjam = true) AS nidn_pinjam,
+            COUNT(*) FILTER (WHERE kategori = 'dosen_tetap') AS dosen_tetap,
+            COUNT(*) FILTER (WHERE kategori = 'dosen_tidak_tetap') AS dosen_tidak_tetap,
+            COUNT(*) FILTER (WHERE kategori = 'tendik') AS tendik,
+            COUNT(*) FILTER (WHERE kategori <> 'tendik' AND is_active = true) AS dosen_aktif,
+            COUNT(*) FILTER (WHERE kategori <> 'tendik' AND is_active = false) AS dosen_non_aktif,
+            COUNT(*) FILTER (WHERE kategori = 'tendik' AND is_active = true) AS tendik_aktif,
+            COUNT(*) FILTER (WHERE kategori = 'tendik' AND is_active = false) AS tendik_non_aktif
+        FROM employees
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+
+    let fak_rows = sqlx::query(
+        r#"
+        SELECT
+            CASE WHEN fakultas = '' THEN 'Tanpa Fakultas' ELSE fakultas END AS fakultas,
+            COUNT(*) AS total,
+            COUNT(*) FILTER (WHERE is_active = true) AS aktif
+        FROM employees
+        WHERE fakultas <> '' OR kategori <> 'tendik'
+        GROUP BY 1
+        ORDER BY total DESC, 1 ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let per_fakultas: Vec<serde_json::Value> = fak_rows
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "fakultas": r.get::<String, _>("fakultas"),
+                "total": r.get::<i64, _>("total"),
+                "aktif": r.get::<i64, _>("aktif"),
+            })
+        })
+        .collect();
+
+    let unit_rows = sqlx::query(
+        r#"
+        SELECT
+            unit_kerja,
+            COUNT(*) AS total,
+            COUNT(*) FILTER (WHERE is_active = true) AS aktif
+        FROM employees
+        WHERE unit_kerja <> ''
+        GROUP BY 1
+        ORDER BY total DESC, 1 ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let per_unit_kerja: Vec<serde_json::Value> = unit_rows
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "unit_kerja": r.get::<String, _>("unit_kerja"),
+                "total": r.get::<i64, _>("total"),
+                "aktif": r.get::<i64, _>("aktif"),
+            })
+        })
+        .collect();
+
+    let jab_rows = sqlx::query(
+        r#"
+        SELECT
+            CASE WHEN jabatan_fungsional = '' THEN 'Belum Ada' ELSE jabatan_fungsional END AS jabatan,
+            COUNT(*) AS count
+        FROM employees
+        WHERE kategori <> 'tendik'
+        GROUP BY 1
+        ORDER BY count DESC, 1 ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let per_jabatan: Vec<serde_json::Value> = jab_rows
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "jabatan": r.get::<String, _>("jabatan"),
+                "count": r.get::<i64, _>("count"),
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({
+        "total": counts.get::<i64, _>("total"),
+        "aktif": counts.get::<i64, _>("aktif"),
+        "non_aktif": counts.get::<i64, _>("non_aktif"),
+        "dosen_aktif": counts.get::<i64, _>("dosen_aktif"),
+        "dosen_non_aktif": counts.get::<i64, _>("dosen_non_aktif"),
+        "tendik_aktif": counts.get::<i64, _>("tendik_aktif"),
+        "tendik_non_aktif": counts.get::<i64, _>("tendik_non_aktif"),
+        "perlu_tinjauan": counts.get::<i64, _>("perlu_tinjauan"),
+        "nidn_pinjam": counts.get::<i64, _>("nidn_pinjam"),
+        "per_kategori": {
+            "dosen_tetap": counts.get::<i64, _>("dosen_tetap"),
+            "dosen_tidak_tetap": counts.get::<i64, _>("dosen_tidak_tetap"),
+            "tendik": counts.get::<i64, _>("tendik"),
+        },
+        "per_fakultas": per_fakultas,
+        "per_unit_kerja": per_unit_kerja,
+        "per_jabatan_fungsional": per_jabatan,
+    }))
+}
+
+pub async fn create_employee(
+    pool: &PgPool,
+    in_data: &EmployeeCreateInput,
+) -> Result<Employee, sqlx::Error> {
+    use crate::employee_normalization::{
+        clean_jabatan_fungsional, is_fakultas_name, make_source_key, normalize_fakultas,
+        normalize_person_name, normalize_prodi, normalize_unit_kerja,
+    };
+
+    let nama = in_data.nama_lengkap.trim().to_string();
+    let nama_norm = normalize_person_name(&nama);
+    let mut unit_kerja = normalize_unit_kerja(&in_data.unit_kerja);
+    let fakultas = if in_data.fakultas.trim().is_empty() {
+        String::new()
+    } else if in_data.kategori == "tendik" {
+        if is_fakultas_name(&in_data.fakultas) {
+            normalize_fakultas(&in_data.fakultas)
+        } else {
+            if unit_kerja.is_empty() {
+                unit_kerja = normalize_unit_kerja(&in_data.fakultas);
+            }
+            String::new()
+        }
+    } else {
+        normalize_fakultas(&in_data.fakultas)
+    };
+    let prodi = if in_data.prodi.trim().is_empty() {
+        String::new()
+    } else {
+        normalize_prodi(&in_data.prodi)
+    };
+    let jabfung = clean_jabatan_fungsional(&in_data.jabatan_fungsional);
+    let jabstruk = in_data.jabatan_struktural.trim().to_string();
+    let nidn_clean = in_data
+        .nidn
+        .as_deref()
+        .map(|s| s.trim().trim_start_matches('\'').replace([' ', '-'], ""))
+        .filter(|s| !s.is_empty());
+    let email_clean = in_data
+        .email
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let unit_for_key = if !prodi.is_empty() {
+        &prodi
+    } else if !unit_kerja.is_empty() {
+        &unit_kerja
+    } else {
+        &fakultas
+    };
+    let source_key = make_source_key(nidn_clean.as_deref(), &nama, unit_for_key);
+
+    let sql = r#"
+        INSERT INTO employees
+            (source_key, nama_lengkap, nama_ternormalisasi, kategori, unit_kerja, fakultas, prodi,
+             jabatan_fungsional, jabatan_struktural, nidn, email,
+             is_active, nidn_pinjam, perlu_tinjauan, catatan_status)
+        VALUES ($1, $2, $3, $4::employee_category, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        RETURNING id, source_key, nama_lengkap, nama_ternormalisasi,
+                  kategori::text AS kategori, unit_kerja, fakultas, prodi,
+                  jabatan_fungsional, jabatan_struktural, nidn, email,
+                  is_active, nidn_pinjam, perlu_tinjauan, catatan_status,
+                  created_at, updated_at
+    "#;
+
+    sqlx::query_as::<_, Employee>(sql)
+        .bind(&source_key)
+        .bind(&nama)
+        .bind(&nama_norm)
+        .bind(&in_data.kategori)
+        .bind(&unit_kerja)
+        .bind(&fakultas)
+        .bind(&prodi)
+        .bind(&jabfung)
+        .bind(&jabstruk)
+        .bind(nidn_clean.as_deref())
+        .bind(email_clean.as_deref())
+        .bind(in_data.is_active)
+        .bind(in_data.nidn_pinjam)
+        .bind(in_data.perlu_tinjauan)
+        .bind(in_data.catatan_status.trim())
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn patch_employee(
+    pool: &PgPool,
+    id: i64,
+    patch: &EmployeePatchInput,
+) -> Result<Option<(Employee, Employee)>, sqlx::Error> {
+    use crate::employee_normalization::{
+        clean_jabatan_fungsional, normalize_person_name, normalize_unit_kerja,
+    };
+
+    let before = match get_employee_by_id(pool, id).await? {
+        Some(emp) => emp,
+        None => return Ok(None),
+    };
+
+    let new_nama = patch
+        .nama_lengkap
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| before.nama_lengkap.clone());
+    let new_nama_norm = normalize_person_name(&new_nama);
+    let new_kategori = patch
+        .kategori
+        .clone()
+        .unwrap_or_else(|| before.kategori.clone());
+    let new_unit_kerja = patch
+        .unit_kerja
+        .as_deref()
+        .map(normalize_unit_kerja)
+        .unwrap_or_else(|| before.unit_kerja.clone());
+    let new_fakultas = patch
+        .fakultas
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| before.fakultas.clone());
+    let new_prodi = patch
+        .prodi
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| before.prodi.clone());
+    let new_jabfung = patch
+        .jabatan_fungsional
+        .as_deref()
+        .map(clean_jabatan_fungsional)
+        .unwrap_or_else(|| before.jabatan_fungsional.clone());
+    let new_jabstruk = patch
+        .jabatan_struktural
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| before.jabatan_struktural.clone());
+    let new_nidn = match &patch.nidn {
+        Some(n) => {
+            let c = n.trim().trim_start_matches('\'').replace([' ', '-'], "");
+            if c.is_empty() { None } else { Some(c) }
+        }
+        None => before.nidn.clone(),
+    };
+    let new_email = match &patch.email {
+        Some(e) => {
+            let c = e.trim().to_lowercase();
+            if c.is_empty() { None } else { Some(c) }
+        }
+        None => before.email.clone(),
+    };
+    let new_is_active = patch.is_active.unwrap_or(before.is_active);
+    let new_nidn_pinjam = patch.nidn_pinjam.unwrap_or(before.nidn_pinjam);
+    let new_perlu_tinjauan = patch.perlu_tinjauan.unwrap_or(before.perlu_tinjauan);
+    let new_catatan = patch
+        .catatan_status
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| before.catatan_status.clone());
+
+    let sql = r#"
+        UPDATE employees
+        SET nama_lengkap        = $2,
+            nama_ternormalisasi = $3,
+            kategori            = $4::employee_category,
+            unit_kerja          = $5,
+            fakultas            = $6,
+            prodi               = $7,
+            jabatan_fungsional  = $8,
+            jabatan_struktural  = $9,
+            nidn                = $10,
+            email               = $11,
+            is_active           = $12,
+            nidn_pinjam         = $13,
+            perlu_tinjauan      = $14,
+            catatan_status      = $15,
+            updated_at          = now()
+        WHERE id = $1
+        RETURNING id, source_key, nama_lengkap, nama_ternormalisasi,
+                  kategori::text AS kategori, unit_kerja, fakultas, prodi,
+                  jabatan_fungsional, jabatan_struktural, nidn, email,
+                  is_active, nidn_pinjam, perlu_tinjauan, catatan_status,
+                  created_at, updated_at
+    "#;
+
+    let after = sqlx::query_as::<_, Employee>(sql)
+        .bind(id)
+        .bind(&new_nama)
+        .bind(&new_nama_norm)
+        .bind(&new_kategori)
+        .bind(&new_unit_kerja)
+        .bind(&new_fakultas)
+        .bind(&new_prodi)
+        .bind(&new_jabfung)
+        .bind(&new_jabstruk)
+        .bind(new_nidn.as_deref())
+        .bind(new_email.as_deref())
+        .bind(new_is_active)
+        .bind(new_nidn_pinjam)
+        .bind(new_perlu_tinjauan)
+        .bind(&new_catatan)
+        .fetch_one(pool)
+        .await?;
+
+    Ok(Some((before, after)))
+}
+
+// ── Email Outbox Queries ──────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct EnqueueOutboxInput {
+    pub employee_id: Option<i64>,
+    pub staff_id: Option<i64>,
+    pub voucher_id: Option<i64>,
+    pub to_email: String,
+    pub subject: String,
+    pub body: String,
+    pub body_text: String,
+    pub inline_png_b64: Option<String>,
+    pub inline_cid: Option<String>,
+    pub status: String, // "pending" | "skipped"
+    pub last_error: String,
+    pub provider: String,
+    pub idempotency_key: String,
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct ClaimedOutboxJob {
+    pub id: i64,
+    pub employee_id: Option<i64>,
+    pub staff_id: Option<i64>,
+    pub voucher_id: Option<i64>,
+    pub to_email: String,
+    pub subject: String,
+    pub body: String,
+    pub body_text: String,
+    pub inline_png_b64: Option<String>,
+    pub inline_cid: Option<String>,
+    pub attempts: i32,
+    pub provider: String,
+    pub idempotency_key: String,
+}
+
+pub async fn enqueue_email_outbox_tx<'c>(
+    tx: &mut sqlx::Transaction<'c, sqlx::Postgres>,
+    input: &EnqueueOutboxInput,
+) -> Result<Option<i64>, sqlx::Error> {
+    let id_opt: Option<i64> = sqlx::query_scalar(
+        r#"
+        INSERT INTO email_outbox (
+          employee_id, staff_id, voucher_id, to_email, subject,
+          body, body_text, inline_png_b64, inline_cid,
+          status, last_error, provider, idempotency_key
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::email_outbox_status, $11, $12, $13)
+        ON CONFLICT (idempotency_key) DO NOTHING
+        RETURNING id
+        "#,
+    )
+    .bind(input.employee_id)
+    .bind(input.staff_id)
+    .bind(input.voucher_id)
+    .bind(&input.to_email)
+    .bind(&input.subject)
+    .bind(&input.body)
+    .bind(&input.body_text)
+    .bind(input.inline_png_b64.as_deref())
+    .bind(input.inline_cid.as_deref())
+    .bind(&input.status)
+    .bind(&input.last_error)
+    .bind(&input.provider)
+    .bind(&input.idempotency_key)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    Ok(id_opt)
+}
+
+pub async fn recover_stale_sending_outbox(
+    pool: &PgPool,
+    stale_after_secs: i64,
+) -> Result<u64, sqlx::Error> {
+    let res = sqlx::query(
+        r#"
+        UPDATE email_outbox
+        SET status = 'pending',
+            sending_started_at = NULL,
+            next_attempt_at = now(),
+            last_error = CASE
+              WHEN last_error = '' THEN 'Dipulihkan otomatis dari status sending yang melebihi batas waktu'
+              ELSE last_error
+            END
+        WHERE status = 'sending'
+          AND sending_started_at IS NOT NULL
+          AND sending_started_at < now() - make_interval(secs => $1)
+        "#,
+    )
+    .bind(stale_after_secs as f64)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn claim_next_outbox_item(
+    pool: &PgPool,
+) -> Result<Option<ClaimedOutboxJob>, sqlx::Error> {
+    sqlx::query_as::<_, ClaimedOutboxJob>(
+        r#"
+        WITH next_job AS (
+          SELECT id
+          FROM email_outbox
+          WHERE status = 'pending'
+            AND next_attempt_at <= now()
+          ORDER BY next_attempt_at ASC, id ASC
+          LIMIT 1
+          FOR UPDATE SKIP LOCKED
+        )
+        UPDATE email_outbox e
+        SET status = 'sending',
+            sending_started_at = now(),
+            attempts = e.attempts + 1
+        FROM next_job
+        WHERE e.id = next_job.id
+        RETURNING e.id, e.employee_id, e.staff_id, e.voucher_id,
+                  e.to_email, e.subject, e.body, e.body_text,
+                  e.inline_png_b64, e.inline_cid,
+                  e.attempts, e.provider, e.idempotency_key
+        "#,
+    )
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn mark_outbox_sent(
+    pool: &PgPool,
+    outbox_id: i64,
+    voucher_id: Option<i64>,
+    provider: &str,
+    graph_request_id: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        r#"
+        UPDATE email_outbox
+        SET status = 'sent',
+            sent_at = now(),
+            sending_started_at = NULL,
+            provider = $2,
+            graph_request_id = $3,
+            last_error = ''
+        WHERE id = $1
+        "#,
+    )
+    .bind(outbox_id)
+    .bind(provider)
+    .bind(graph_request_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if let Some(vid) = voucher_id {
+        sqlx::query(
+            r#"
+            UPDATE vouchers
+            SET email_sent_at = now(),
+                email_message_id = COALESCE($2, email_message_id)
+            WHERE id = $1
+            "#,
+        )
+        .bind(vid)
+        .bind(graph_request_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn mark_outbox_failed(
+    pool: &PgPool,
+    outbox_id: i64,
+    err_msg: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE email_outbox
+        SET status = 'failed',
+            sending_started_at = NULL,
+            last_error = $2
+        WHERE id = $1
+        "#,
+    )
+    .bind(outbox_id)
+    .bind(err_msg)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn reschedule_outbox_pending(
+    pool: &PgPool,
+    outbox_id: i64,
+    err_msg: &str,
+    delay_secs: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE email_outbox
+        SET status = 'pending',
+            sending_started_at = NULL,
+            last_error = $2,
+            next_attempt_at = now() + make_interval(secs => $3)
+        WHERE id = $1
+        "#,
+    )
+    .bind(outbox_id)
+    .bind(err_msg)
+    .bind(delay_secs.max(1) as f64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn purge_expired_outbox_bodies(
+    pool: &PgPool,
+    retention_days: i32,
+) -> Result<u64, sqlx::Error> {
+    let res = sqlx::query(
+        r#"
+        UPDATE email_outbox
+        SET body = '[Dihapus sesuai kebijakan retensi data sensitif]',
+            body_text = '[Dihapus sesuai kebijakan retensi data sensitif]',
+            inline_png_b64 = NULL,
+            inline_cid = NULL,
+            body_purged_at = now()
+        WHERE status = 'sent'
+          AND body_purged_at IS NULL
+          AND sent_at IS NOT NULL
+          AND sent_at < now() - make_interval(days => $1)
+        "#,
+    )
+    .bind(retention_days.max(1))
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn get_outbox_summary_24h(pool: &PgPool) -> Result<serde_json::Value, sqlx::Error> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+          COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+          COUNT(*) FILTER (WHERE status = 'sending') AS sending,
+          COUNT(*) FILTER (WHERE status = 'sent')    AS sent,
+          COUNT(*) FILTER (WHERE status = 'failed')  AS failed,
+          COUNT(*) FILTER (WHERE status = 'skipped') AS skipped,
+          COUNT(*)                                   AS total
+        FROM email_outbox
+        WHERE created_at >= now() - interval '24 hours'
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+
+    Ok(serde_json::json!({
+        "pending": row.get::<i64, _>("pending"),
+        "sending": row.get::<i64, _>("sending"),
+        "sent": row.get::<i64, _>("sent"),
+        "failed": row.get::<i64, _>("failed"),
+        "skipped": row.get::<i64, _>("skipped"),
+        "total": row.get::<i64, _>("total"),
+    }))
+}
+
+pub async fn get_outbox_error_summary(pool: &PgPool) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+    let rows = sqlx::query(
+        r#"
+        SELECT status::text AS status, last_error, COUNT(*) AS total
+        FROM email_outbox
+        WHERE last_error <> ''
+          AND status IN ('failed', 'pending', 'skipped')
+        GROUP BY status, last_error
+        ORDER BY total DESC, last_error ASC
+        LIMIT 10
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "status": r.get::<String, _>("status"),
+                "error": r.get::<String, _>("last_error"),
+                "count": r.get::<i64, _>("total"),
+            })
+        })
+        .collect())
+}
+
+pub async fn list_email_outbox(
+    pool: &PgPool,
+    status: Option<&str>,
+    q: Option<&str>,
+    page: i64,
+    limit: i64,
+) -> Result<(Vec<crate::models::EmailOutboxMeta>, i64), sqlx::Error> {
+    let st = status.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let q_pat = q
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s));
+
+    let page = page.max(1);
+    let limit = limit.clamp(1, 200);
+    let offset = (page - 1) * limit;
+
+    let total: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM email_outbox
+        WHERE ($1::text IS NULL OR status::text = $1)
+          AND ($2::text IS NULL OR LOWER(to_email) LIKE $2 OR LOWER(subject) LIKE $2 OR LOWER(last_error) LIKE $2)
+        "#,
+    )
+    .bind(&st)
+    .bind(&q_pat)
+    .fetch_one(pool)
+    .await?;
+
+    let rows = sqlx::query_as::<_, crate::models::EmailOutboxMeta>(
+        r#"
+        SELECT id, employee_id, staff_id, voucher_id,
+               to_email, subject, status::text AS status,
+               attempts, last_error, provider, graph_request_id,
+               idempotency_key, created_at, sent_at, next_attempt_at,
+               sending_started_at, body_purged_at
+        FROM email_outbox
+        WHERE ($1::text IS NULL OR status::text = $1)
+          AND ($2::text IS NULL OR LOWER(to_email) LIKE $2 OR LOWER(subject) LIKE $2 OR LOWER(last_error) LIKE $2)
+        ORDER BY created_at DESC, id DESC
+        LIMIT $3 OFFSET $4
+        "#,
+    )
+    .bind(&st)
+    .bind(&q_pat)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((rows, total))
+}
+
+pub async fn retry_failed_outbox_item(
+    pool: &PgPool,
+    outbox_id: i64,
+) -> Result<Option<crate::models::EmailOutboxMeta>, String> {
+    let row = sqlx::query_as::<_, crate::models::EmailOutboxMeta>(
+        r#"
+        UPDATE email_outbox
+        SET status = 'pending',
+            attempts = 0,
+            last_error = '',
+            next_attempt_at = now(),
+            sending_started_at = NULL
+        WHERE id = $1
+          AND status = 'failed'
+        RETURNING id, employee_id, staff_id, voucher_id,
+                  to_email, subject, status::text AS status,
+                  attempts, last_error, provider, graph_request_id,
+                  idempotency_key, created_at, sent_at, next_attempt_at,
+                  sending_started_at, body_purged_at
+        "#,
+    )
+    .bind(outbox_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("Gagal memproses antrean ulang outbox: {}", e))?;
+
+    Ok(row)
+}
+
+pub async fn count_admin_mail_tests_last_hour(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM audit_log
+        WHERE user_id = $1
+          AND action = 'MAIL_TEST'
+          AND created_at > now() - interval '1 hour'
+        "#,
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
 }
 

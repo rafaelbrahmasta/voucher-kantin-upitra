@@ -1,7 +1,11 @@
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod employee_importer;
+pub mod employee_normalization;
 pub mod issuer;
+pub mod mail;
+pub mod mail_worker;
 pub mod mailer;
 pub mod models;
 pub mod rate_limit;

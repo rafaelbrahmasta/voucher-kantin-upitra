@@ -20,9 +20,11 @@ import {
   Loader2,
   Printer,
   FileDown,
+  Clock,
 } from 'lucide-react'
 import { api } from '../../services/api'
 import { Staff, StaffVoucherData } from '../../types'
+import { Card, Badge, StatCard, PageHeader } from '../../components/ui'
 
 export default function AdminStaffPage() {
   const [staffList, setStaffList] = useState<Staff[]>([])
@@ -80,15 +82,25 @@ export default function AdminStaffPage() {
     loadStaff()
   }, [])
 
-  const loadStaff = async (query = '') => {
+  // Auto-polling live setiap 6 detik agar status voucher staf real-time terupdate saat di-scan di kasir
+  useEffect(() => {
+    const interval = setInterval(() => {
+      if (!search) {
+        loadStaff('', true)
+      }
+    }, 6000)
+    return () => clearInterval(interval)
+  }, [search])
+
+  const loadStaff = async (query = '', silent = false) => {
     try {
-      setLoading(true)
+      if (!silent) setLoading(true)
       const data = await api.admin.getStaff(query)
       setStaffList(data.staff || [])
     } catch (err: any) {
-      setErrorMessage(err.message || 'Gagal memuat daftar dosen & staf')
+      if (!silent) setErrorMessage(err.message || 'Gagal memuat daftar dosen & staf')
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }
 
@@ -160,7 +172,10 @@ export default function AdminStaffPage() {
     try {
       setResendingId(id)
       const res = await api.admin.resendVoucher(id)
-      showToast(res.message || `Voucher baru (QR Code & Nomor Kode) untuk ${name} berhasil dibuat ulang dan dikirimkan`)
+      showToast(
+        res.message ||
+          `Voucher baru (QR Code & Nomor Kode) untuk ${name} berhasil dibuat ulang dan dikirimkan`
+      )
       loadStaff(search)
     } catch (err: any) {
       alert(err.message || 'Gagal mengirim ulang voucher')
@@ -238,8 +253,7 @@ export default function AdminStaffPage() {
         : '-',
       `"${s.today_tenant_name || '-'}"`,
     ])
-    const csvContent =
-      '\uFEFF' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n')
+    const csvContent = '\uFEFF' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n')
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
@@ -273,104 +287,129 @@ export default function AdminStaffPage() {
     <div className="space-y-6">
       {/* Toast Notification */}
       {successToast && (
-        <div className="fixed top-20 right-6 z-50 bg-emerald-500/90 border border-emerald-400 text-white px-4 py-3 rounded-xl shadow-2xl backdrop-blur-md flex items-center gap-2.5 animate-bounce">
-          <CheckCircle2 className="w-5 h-5" />
+        <div className="fixed top-20 right-6 z-50 bg-emerald-600 text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-2.5">
+          <CheckCircle2 className="w-5 h-5" strokeWidth={1.5} />
           <span className="text-xs font-semibold">{successToast}</span>
         </div>
       )}
 
       {/* Header Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h2 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight flex items-center gap-2.5">
-            <Users className="w-6 h-6 text-sky-600" />
-            Manajemen Dosen & Staf
-          </h2>
-          <p className="text-xs text-slate-500 mt-1">
-            Kelola daftar penerima voucher makan harian Rp5.000 Universitas Pignatelli Triputra.
-          </p>
-        </div>
+      <PageHeader
+        periodLabel={`${totalCount} Penerima`}
+        title="Manajemen Dosen & Staf"
+        subtitle="Kelola daftar penerima voucher makan harian Rp5.000 Universitas Pignatelli Triputra."
+        actions={
+          <>
+            <button
+              type="button"
+              onClick={handleExportTodayVouchers}
+              title="Download file CSV rekap data staf penerima voucher hari ini beserta nomor kode & statusnya"
+              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface hover:bg-emerald-50 text-emerald-700 border border-line hover:border-emerald-200 text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <FileDown className="w-4 h-4" strokeWidth={1.5} />
+              <span>Export CSV Hari Ini</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleOpenModal()}
+              className="min-h-[40px] inline-flex items-center justify-center gap-2 bg-brand-blue hover:bg-brand-blue-hover text-white text-xs font-semibold px-4 py-2 rounded-xl shadow-card transition-colors cursor-pointer"
+            >
+              <Plus className="w-4 h-4" strokeWidth={1.5} />
+              <span>Tambah Dosen / Staf</span>
+            </button>
+          </>
+        }
+      />
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={handleExportTodayVouchers}
-            title="Download file CSV rekap data staf penerima voucher hari ini beserta nomor kode & statusnya"
-            className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-xs font-bold transition-all shadow-xs cursor-pointer"
-          >
-            <FileDown className="w-4 h-4 text-emerald-700" />
-            <span>Export CSV Hari Ini</span>
-          </button>
-          <button
-            onClick={() => handleOpenModal()}
-            className="flex items-center justify-center gap-2 bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold px-4 py-2.5 rounded-xl shadow-sm shadow-sky-500/25 transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            Tambah Dosen / Staf
-          </button>
-        </div>
-      </div>
-
-      {/* Metric Highlights */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <div className="bg-white border border-sky-100 rounded-2xl p-4 shadow-xs">
-          <span className="text-[11px] text-slate-500 font-semibold uppercase tracking-wider block">Total Dosen & Staf</span>
-          <div className="text-xl font-black text-slate-900 mt-1">{totalCount} <span className="text-xs font-normal text-slate-400">orang</span></div>
-          <span className="text-[10px] text-emerald-700 font-bold block mt-0.5">{activeCount} staf aktif</span>
-        </div>
-        <div className="bg-white border border-sky-200 rounded-2xl p-4 shadow-xs">
-          <span className="text-[11px] text-sky-700 font-semibold uppercase tracking-wider block">Siap Digunakan</span>
-          <div className="text-xl font-black text-sky-600 mt-1">{issuedCount} <span className="text-xs font-normal text-slate-400">voucher</span></div>
-          <span className="text-[10px] text-sky-600 font-bold block mt-0.5">Sudah terbit & siap scan</span>
-        </div>
-        <div className="bg-white border border-emerald-100 rounded-2xl p-4 shadow-xs">
-          <span className="text-[11px] text-emerald-700 font-semibold uppercase tracking-wider block">Sudah Ditukar</span>
-          <div className="text-xl font-black text-emerald-600 mt-1">{usedCount} <span className="text-xs font-normal text-slate-400">voucher</span></div>
-          <span className="text-[10px] text-emerald-700 font-bold block mt-0.5">Terklaim di stan kantin</span>
-        </div>
-        <div className="bg-white border border-amber-100 rounded-2xl p-4 shadow-xs">
-          <span className="text-[11px] text-amber-700 font-semibold uppercase tracking-wider block">Belum Terbit</span>
-          <div className="text-xl font-black text-amber-600 mt-1">{unissuedCount} <span className="text-xs font-normal text-slate-400">staf</span></div>
-          <span className="text-[10px] text-amber-700 font-bold block mt-0.5">Auto-terbit saat jam 10:00</span>
-        </div>
+      {/* Metric Highlights (4 columns) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <StatCard
+          highlighted
+          label="Total Dosen & Staf"
+          value={totalCount}
+          unit="orang"
+          icon={Users}
+          iconTone="blue"
+          footerText={`${activeCount} staf aktif`}
+        />
+        <StatCard
+          label="Siap Digunakan"
+          value={issuedCount}
+          unit="voucher"
+          icon={Ticket}
+          iconTone="indigo"
+          valueClassName="text-brand-blue"
+          footerText="Sudah terbit & siap scan"
+        />
+        <StatCard
+          label="Sudah Ditukar"
+          value={usedCount}
+          unit="voucher"
+          icon={CheckCircle2}
+          iconTone="emerald"
+          valueClassName="text-emerald-700"
+          footerText="Terklaim di stan kantin"
+        />
+        <StatCard
+          label="Belum Terbit"
+          value={unissuedCount}
+          unit="staf"
+          icon={Clock}
+          iconTone="amber"
+          valueClassName="text-amber-700"
+          footerText="Auto-terbit pukul 10:00 WIB"
+        />
       </div>
 
       {/* Search & Filter Bar */}
-      <div className="space-y-2 bg-white p-3 rounded-2xl border border-slate-200/80 shadow-xs">
+      <Card padding="sm" className="space-y-3">
         <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
           <form onSubmit={handleSearch} className="relative flex-1">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <Search
+              className="w-4 h-4 text-ink-muted absolute left-3.5 top-1/2 -translate-y-1/2"
+              strokeWidth={1.5}
+            />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Cari nama, NIP, email, atau unit..."
-              className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-10 pr-4 py-2 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-sky-500 focus:bg-white transition-colors"
+              className="w-full min-h-[40px] bg-subtle border border-line rounded-xl pl-10 pr-4 py-2 text-xs text-ink placeholder-ink-muted focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue focus:bg-surface transition-colors"
             />
           </form>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             {/* Status Tabs */}
-            <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs">
+            <div className="flex items-center bg-subtle p-1 rounded-xl border border-line text-xs">
               <button
+                type="button"
                 onClick={() => setStatusFilter('all')}
-                className={`px-3 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
-                  statusFilter === 'all' ? 'bg-sky-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                className={`min-h-[34px] px-3 py-1 rounded-lg font-semibold transition-colors cursor-pointer ${
+                  statusFilter === 'all'
+                    ? 'bg-brand-blue text-white'
+                    : 'text-ink-secondary hover:text-ink'
                 }`}
               >
                 Semua ({totalCount})
               </button>
               <button
+                type="button"
                 onClick={() => setStatusFilter('active')}
-                className={`px-3 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
-                  statusFilter === 'active' ? 'bg-emerald-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                className={`min-h-[34px] px-3 py-1 rounded-lg font-semibold transition-colors cursor-pointer ${
+                  statusFilter === 'active'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-ink-secondary hover:text-ink'
                 }`}
               >
                 Aktif ({activeCount})
               </button>
               <button
+                type="button"
                 onClick={() => setStatusFilter('inactive')}
-                className={`px-3 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
-                  statusFilter === 'inactive' ? 'bg-rose-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                className={`min-h-[34px] px-3 py-1 rounded-lg font-semibold transition-colors cursor-pointer ${
+                  statusFilter === 'inactive'
+                    ? 'bg-rose-600 text-white'
+                    : 'text-ink-secondary hover:text-ink'
                 }`}
               >
                 Nonaktif ({totalCount - activeCount})
@@ -378,67 +417,78 @@ export default function AdminStaffPage() {
             </div>
 
             <button
+              type="button"
               onClick={() => loadStaff(search)}
+              aria-label="Muat ulang daftar staf"
               title="Refresh data"
-              className="p-2 bg-white hover:bg-slate-50 text-slate-600 rounded-xl border border-slate-200 shadow-xs transition-colors cursor-pointer"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-slate-50 text-ink-secondary rounded-xl border border-line transition-colors cursor-pointer"
             >
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+              <RefreshCw
+                className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`}
+                strokeWidth={1.5}
+              />
             </button>
           </div>
         </div>
 
         {/* Quick Filter Status Voucher Hari Ini */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 text-[11px]">
-          <span className="text-slate-400 font-bold mr-1">Filter Voucher Hari Ini:</span>
+        <div className="flex flex-wrap items-center gap-2 pt-2.5 border-t border-slate-100 text-xs">
+          <span className="text-[11px] text-ink-muted font-semibold uppercase tracking-wider mr-1">
+            Filter Voucher Hari Ini:
+          </span>
           <button
+            type="button"
             onClick={() => setVoucherFilter('all')}
-            className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
+            className={`min-h-[34px] px-3 py-1 rounded-lg font-semibold transition-colors cursor-pointer ${
               voucherFilter === 'all'
-                ? 'bg-slate-800 text-white shadow-xs'
-                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                ? 'bg-ink text-white'
+                : 'bg-subtle text-ink-secondary hover:bg-slate-200/70'
             }`}
           >
             Semua Voucher
           </button>
           <button
+            type="button"
             onClick={() => setVoucherFilter('issued')}
-            className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
+            className={`min-h-[34px] px-3 py-1 rounded-lg font-semibold transition-colors cursor-pointer border ${
               voucherFilter === 'issued'
-                ? 'bg-sky-600 text-white shadow-xs'
-                : 'bg-sky-50 text-sky-700 hover:bg-sky-100 border border-sky-200'
+                ? 'bg-brand-blue border-brand-blue text-white'
+                : 'bg-blue-50 text-brand-blue hover:bg-blue-100 border-blue-200'
             }`}
           >
             Siap Pakai ({issuedCount})
           </button>
           <button
+            type="button"
             onClick={() => setVoucherFilter('used')}
-            className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
+            className={`min-h-[34px] px-3 py-1 rounded-lg font-semibold transition-colors cursor-pointer border ${
               voucherFilter === 'used'
-                ? 'bg-emerald-600 text-white shadow-xs'
-                : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200'
+                ? 'bg-emerald-600 border-emerald-600 text-white'
+                : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border-emerald-200'
             }`}
           >
             Sudah Ditukar ({usedCount})
           </button>
           <button
+            type="button"
             onClick={() => setVoucherFilter('unissued')}
-            className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
+            className={`min-h-[34px] px-3 py-1 rounded-lg font-semibold transition-colors cursor-pointer border ${
               voucherFilter === 'unissued'
-                ? 'bg-amber-600 text-white shadow-xs'
-                : 'bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-200'
+                ? 'bg-brand-gold border-brand-gold text-white'
+                : 'bg-amber-50 text-amber-800 hover:bg-amber-100 border-amber-200'
             }`}
           >
             Belum Terbit ({unissuedCount})
           </button>
         </div>
-      </div>
+      </Card>
 
       {/* Staff Table */}
-      <div className="bg-white border border-slate-200/80 rounded-2xl overflow-hidden shadow-xs">
+      <Card padding="none" className="overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="bg-sky-50/70 border-b border-slate-200 text-slate-700 font-bold uppercase tracking-wider text-[11px]">
+              <tr className="bg-subtle border-b border-line text-ink-secondary font-semibold uppercase tracking-wider text-[11px]">
                 <th className="py-3.5 px-4">Nama Lengkap & NIP</th>
                 <th className="py-3.5 px-4">Email Kampus (Outlook)</th>
                 <th className="py-3.5 px-4">Unit / Fakultas</th>
@@ -450,40 +500,45 @@ export default function AdminStaffPage() {
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={6} className="py-12 text-center text-slate-400">
-                    <div className="inline-block w-6 h-6 border-2 border-sky-500 border-t-transparent rounded-full animate-spin mb-2"></div>
+                  <td colSpan={6} className="py-12 text-center text-ink-secondary">
+                    <div className="inline-block w-6 h-6 border-2 border-brand-blue border-t-transparent rounded-full animate-spin mb-2"></div>
                     <p>Memuat data dosen dan staf...</p>
                   </td>
                 </tr>
               ) : filteredStaff.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-12 text-center text-slate-400">
-                    <Users className="w-8 h-8 mx-auto text-slate-300 mb-2" />
-                    <p className="font-semibold text-slate-700">Tidak ada data dosen atau staf ditemukan.</p>
-                    <p className="text-[11px] text-slate-400 mt-1">Coba sesuaikan kata kunci pencarian atau tambah staf baru.</p>
+                  <td colSpan={6} className="py-12 text-center text-ink-secondary">
+                    <Users className="w-8 h-8 mx-auto text-slate-300 mb-2" strokeWidth={1.5} />
+                    <p className="font-semibold text-ink">
+                      Tidak ada data dosen atau staf ditemukan.
+                    </p>
+                    <p className="text-[11px] text-ink-muted mt-1">
+                      Coba sesuaikan kata kunci pencarian atau tambah staf baru.
+                    </p>
                   </td>
                 </tr>
               ) : (
                 filteredStaff.map((staff) => (
-                  <tr
-                    key={staff.id}
-                    className="hover:bg-sky-50/30 transition-colors group"
-                  >
+                  <tr key={staff.id} className="hover:bg-subtle/80 transition-colors group">
                     {/* Name & NIP */}
                     <td className="py-3.5 px-4">
-                      <div className="font-bold text-slate-900 text-sm group-hover:text-sky-600 transition-colors">
+                      <div className="font-bold text-ink text-sm group-hover:text-brand-blue transition-colors">
                         {staff.name}
                       </div>
-                      <div className="flex items-center gap-1.5 text-slate-400 font-mono text-[11px] mt-0.5">
-                        <IdCard className="w-3.5 h-3.5 text-slate-400" />
-                        {staff.nip ? staff.nip : <span className="italic text-slate-400">Tanpa NIP</span>}
+                      <div className="flex items-center gap-1.5 text-ink-muted font-mono text-[11px] mt-0.5">
+                        <IdCard className="w-3.5 h-3.5 text-ink-muted" strokeWidth={1.5} />
+                        {staff.nip ? (
+                          staff.nip
+                        ) : (
+                          <span className="italic text-ink-muted">Tanpa NIP</span>
+                        )}
                       </div>
                     </td>
 
                     {/* Email */}
-                    <td className="py-3.5 px-4 text-slate-600">
+                    <td className="py-3.5 px-4 text-ink-secondary">
                       <div className="flex items-center gap-1.5 font-mono text-[11px]">
-                        <Mail className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                        <Mail className="w-3.5 h-3.5 text-brand-blue shrink-0" strokeWidth={1.5} />
                         <span className="truncate max-w-[220px]" title={staff.email}>
                           {staff.email}
                         </span>
@@ -491,70 +546,75 @@ export default function AdminStaffPage() {
                     </td>
 
                     {/* Unit / Faculty */}
-                    <td className="py-3.5 px-4 text-slate-600">
+                    <td className="py-3.5 px-4 text-ink-secondary">
                       <div className="flex items-center gap-1.5">
-                        <Building2 className="w-3.5 h-3.5 text-sky-600 shrink-0" />
-                        <span>{staff.unit || <span className="italic text-slate-400">Umum</span>}</span>
+                        <Building2 className="w-3.5 h-3.5 text-ink-muted shrink-0" strokeWidth={1.5} />
+                        <span>
+                          {staff.unit || <span className="italic text-ink-muted">Umum</span>}
+                        </span>
                       </div>
                     </td>
 
                     {/* Status Master */}
                     <td className="py-3.5 px-4 text-center">
                       {staff.is_active ? (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                          <CheckCircle2 className="w-3 h-3" />
-                          Aktif (Dapat Voucher)
-                        </span>
+                        <Badge tone="emerald">
+                          <CheckCircle2 className="w-3 h-3" strokeWidth={1.5} />
+                          <span>Aktif</span>
+                        </Badge>
                       ) : (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold bg-slate-100 text-slate-500 border border-slate-200">
-                          <XCircle className="w-3 h-3" />
-                          Nonaktif
-                        </span>
+                        <Badge tone="slate">
+                          <XCircle className="w-3 h-3" strokeWidth={1.5} />
+                          <span>Nonaktif</span>
+                        </Badge>
                       )}
                     </td>
 
-                    {/* Status Voucher Hari Ini, Serial Number & Tombol Lihat QR */}
+                    {/* Status Voucher Hari Ini */}
                     <td className="py-3.5 px-4 text-center">
                       {staff.today_voucher_status === 'used' ? (
                         <div className="flex flex-col items-center gap-1">
-                          <span className="inline-flex items-center gap-1 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full text-[10px] font-bold text-emerald-700">
-                            <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                            Terpakai di Stan
-                          </span>
+                          <Badge tone="emerald">
+                            <CheckCircle2 className="w-3 h-3" strokeWidth={1.5} />
+                            <span>Terpakai di Stan</span>
+                          </Badge>
                           {staff.today_tenant_name && (
-                            <span className="text-[10px] text-slate-600 font-medium truncate max-w-[140px]" title={staff.today_tenant_name}>
+                            <span
+                              className="text-[11px] text-ink-secondary font-medium truncate max-w-[140px]"
+                              title={staff.today_tenant_name}
+                            >
                               {staff.today_tenant_name}
                             </span>
                           )}
                           {staff.today_voucher_used_at && (
-                            <span className="text-[9px] text-slate-400 font-mono">
+                            <span className="text-[10px] text-ink-muted font-mono">
                               {new Date(staff.today_voucher_used_at).toLocaleTimeString('id-ID', {
                                 hour: '2-digit',
                                 minute: '2-digit',
                                 timeZone: 'Asia/Jakarta',
-                              })} WIB
+                              })}{' '}
+                              WIB
                             </span>
                           )}
                           <div className="flex items-center justify-center gap-1.5 mt-0.5">
-                            <span className="font-mono text-xs font-black text-slate-600 bg-slate-100 border border-slate-300 px-2 py-0.5 rounded-lg tracking-wider">
+                            <span className="font-mono text-xs font-bold text-ink bg-subtle border border-line px-2 py-0.5 rounded-lg tracking-wider">
                               {staff.today_voucher_code || 'VOUCHER'}
                             </span>
                             <button
                               type="button"
                               onClick={() => handleViewVoucherCard(staff)}
                               title="Lihat detail kartu voucher & QR Code"
-                              className="inline-flex items-center gap-1 bg-slate-100 hover:bg-slate-200 text-slate-700 px-2 py-0.5 rounded-lg text-[10px] font-bold border border-slate-300 transition-colors cursor-pointer"
+                              className="min-h-[32px] inline-flex items-center gap-1 bg-subtle hover:bg-slate-200/70 text-ink px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-line transition-colors cursor-pointer"
                             >
-                              <QrCode className="w-3 h-3" />
-                              Lihat QR
+                              <QrCode className="w-3.5 h-3.5" strokeWidth={1.5} />
+                              <span>Lihat QR</span>
                             </button>
                           </div>
                         </div>
                       ) : staff.today_voucher_status === 'issued' ? (
                         <div className="flex flex-col items-center gap-1.5">
-                          {/* Serial Number & Tombol Buka QR Code */}
                           <div className="flex items-center justify-center gap-1.5">
-                            <span className="font-mono text-xs font-black text-sky-900 bg-sky-100/90 border border-sky-300 px-2 py-0.5 rounded-lg tracking-wider shadow-2xs">
+                            <span className="font-mono text-xs font-bold text-brand-blue bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-lg tracking-wider">
                               {staff.today_voucher_code || 'VOUCHER'}
                             </span>
                             <button
@@ -563,48 +623,61 @@ export default function AdminStaffPage() {
                                 navigator.clipboard.writeText(staff.today_voucher_code || '')
                                 showToast(`Kode ${staff.today_voucher_code} disalin!`)
                               }}
+                              aria-label="Salin kode voucher"
                               title="Salin Nomor Kode"
-                              className="p-1 hover:bg-sky-100 rounded text-sky-700 transition-colors cursor-pointer"
+                              className="min-w-[32px] min-h-[32px] flex items-center justify-center hover:bg-blue-50 rounded-lg text-brand-blue transition-colors cursor-pointer"
                             >
-                              <Copy className="w-3 h-3" />
+                              <Copy className="w-3.5 h-3.5" strokeWidth={1.5} />
                             </button>
                             <button
                               type="button"
                               onClick={() => handleViewVoucherCard(staff)}
                               title="Lihat QR Code & Kartu Voucher Dosen/Staf ini"
-                              className="inline-flex items-center gap-1 bg-sky-600 hover:bg-sky-700 text-white px-2 py-0.5 rounded-lg text-[10px] font-bold shadow-xs transition-colors cursor-pointer"
+                              className="min-h-[32px] inline-flex items-center gap-1 bg-brand-blue hover:bg-brand-blue-hover text-white px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer"
                             >
-                              <QrCode className="w-3 h-3" />
-                              Lihat QR
+                              <QrCode className="w-3.5 h-3.5" strokeWidth={1.5} />
+                              <span>Lihat QR</span>
                             </button>
                           </div>
 
-                          {/* Status Pengiriman Email & Tombol Kirim Ulang */}
-                          <div className="flex items-center justify-center gap-1 text-[10px]">
+                          <div className="flex items-center justify-center gap-1 text-[11px]">
                             {staff.today_voucher_email_sent ? (
-                              <span className="inline-flex items-center gap-1 text-sky-700 font-semibold" title="Voucher aktif & sudah terkirim ke email dosen/staf">
-                                <Ticket className="w-3 h-3 text-sky-600" />
-                                Terkirim ke Email
+                              <span
+                                className="inline-flex items-center gap-1 text-brand-blue font-semibold"
+                                title="Voucher aktif & sudah terkirim ke email dosen/staf"
+                              >
+                                <Ticket className="w-3.5 h-3.5" strokeWidth={1.5} />
+                                <span>Terkirim ke Email</span>
                               </span>
                             ) : (
-                              <span className="inline-flex items-center gap-1 text-amber-700 font-bold bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200" title="Email belum terkirim. Klik tombol refresh untuk kirim ulang">
-                                <AlertCircle className="w-3 h-3 text-amber-600" />
-                                Email Tertunda
-                              </span>
+                              <Badge tone="amber" title="Email belum terkirim. Klik tombol refresh untuk kirim ulang">
+                                <AlertCircle className="w-3 h-3" strokeWidth={1.5} />
+                                <span>Email Tertunda</span>
+                              </Badge>
                             )}
                             <button
                               type="button"
-                              onClick={() => handleResend(staff.id, staff.name, staff.today_voucher_email_sent)}
+                              onClick={() =>
+                                handleResend(staff.id, staff.name, staff.today_voucher_email_sent)
+                              }
                               disabled={resendingId === staff.id}
+                              aria-label="Kirim ulang email voucher"
                               title="Buat ulang token & kirim ulang email voucher"
-                              className="p-0.5 hover:bg-slate-100 rounded text-slate-500 hover:text-sky-600 transition-colors cursor-pointer disabled:opacity-50 ml-1"
+                              className="min-w-[30px] min-h-[30px] flex items-center justify-center hover:bg-slate-100 rounded-lg text-ink-secondary hover:text-brand-blue transition-colors cursor-pointer disabled:opacity-50"
                             >
-                              <RefreshCw className={`w-3 h-3 ${resendingId === staff.id ? 'animate-spin text-sky-600' : ''}`} />
+                              <RefreshCw
+                                className={`w-3.5 h-3.5 ${
+                                  resendingId === staff.id ? 'animate-spin text-brand-blue' : ''
+                                }`}
+                                strokeWidth={1.5}
+                              />
                             </button>
                           </div>
                         </div>
                       ) : staff.is_active ? (
-                        <span className="text-slate-400 text-xs italic font-medium">Belum Terbit</span>
+                        <span className="text-ink-muted text-xs italic font-medium">
+                          Belum Terbit
+                        </span>
                       ) : (
                         <span className="text-slate-300 text-xs">-</span>
                       )}
@@ -613,35 +686,38 @@ export default function AdminStaffPage() {
                     {/* Actions */}
                     <td className="py-3.5 px-4 text-right">
                       <div className="flex items-center justify-end gap-1.5">
-                        {/* Toggle Active Button */}
                         <button
+                          type="button"
                           onClick={() => handleToggle(staff.id)}
+                          aria-label={staff.is_active ? `Nonaktifkan ${staff.name}` : `Aktifkan ${staff.name}`}
                           title={staff.is_active ? 'Nonaktifkan voucher' : 'Aktifkan voucher'}
-                          className={`p-1.5 rounded-lg border transition-all ${
+                          className={`min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl border transition-colors cursor-pointer ${
                             staff.is_active
                               ? 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
                               : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
                           }`}
                         >
-                          <Power className="w-3.5 h-3.5" />
+                          <Power className="w-4 h-4" strokeWidth={1.5} />
                         </button>
 
-                        {/* Edit Button */}
                         <button
+                          type="button"
                           onClick={() => handleOpenModal(staff)}
+                          aria-label={`Ubah data ${staff.name}`}
                           title="Ubah data"
-                          className="p-1.5 rounded-lg bg-sky-50 text-sky-700 border border-sky-200 hover:bg-sky-100 transition-all"
+                          className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-blue-50 text-brand-blue border border-blue-200 hover:bg-blue-100 transition-colors cursor-pointer"
                         >
-                          <Edit2 className="w-3.5 h-3.5" />
+                          <Edit2 className="w-4 h-4" strokeWidth={1.5} />
                         </button>
 
-                        {/* Delete Button */}
                         <button
+                          type="button"
                           onClick={() => handleDelete(staff.id, staff.name)}
+                          aria-label={`Hapus data ${staff.name}`}
                           title="Hapus data"
-                          className="p-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 transition-all"
+                          className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 transition-colors cursor-pointer"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Trash2 className="w-4 h-4" strokeWidth={1.5} />
                         </button>
                       </div>
                     </td>
@@ -651,37 +727,39 @@ export default function AdminStaffPage() {
             </tbody>
           </table>
         </div>
-      </div>
+      </Card>
 
       {/* Modal Tambah / Edit */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-3xl max-w-md w-full shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
-            {/* Modal Header */}
-            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-sky-50/60">
-              <h3 className="font-bold text-sm text-slate-900 flex items-center gap-2">
-                <Users className="w-4 h-4 text-sky-600" />
-                {editingStaff ? `Ubah Data: ${editingStaff.name}` : 'Tambah Dosen & Staf Baru'}
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-surface border border-line rounded-2xl max-w-md w-full shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-line bg-subtle">
+              <h3 className="font-bold text-sm text-ink flex items-center gap-2">
+                <Users className="w-4 h-4 text-brand-blue" strokeWidth={1.5} />
+                <span>
+                  {editingStaff ? `Ubah Data: ${editingStaff.name}` : 'Tambah Dosen & Staf Baru'}
+                </span>
               </h3>
               <button
+                type="button"
                 onClick={handleCloseModal}
-                className="text-slate-400 hover:text-slate-700 p-1 rounded-lg transition-colors"
+                aria-label="Tutup modal"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center text-ink-muted hover:text-ink rounded-xl hover:bg-slate-100 transition-colors cursor-pointer"
               >
-                <X className="w-4 h-4" />
+                <X className="w-4 h-4" strokeWidth={1.5} />
               </button>
             </div>
 
-            {/* Modal Form */}
             <form onSubmit={handleSubmit} className="p-6 space-y-4">
               {errorMessage && (
                 <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <AlertCircle className="w-4 h-4 shrink-0" strokeWidth={1.5} />
                   <span>{errorMessage}</span>
                 </div>
               )}
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
+                <label className="block text-xs font-semibold text-ink mb-1.5">
                   Nama Lengkap & Gelar <span className="text-rose-500">*</span>
                 </label>
                 <input
@@ -690,12 +768,12 @@ export default function AdminStaffPage() {
                   value={formData.name}
                   onChange={(e) => setFormData({ ...formData, name: e.target.value })}
                   placeholder="Contoh: Dr. Rina Kusuma, M.Kom."
-                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2 text-xs text-slate-900 focus:bg-white focus:outline-none focus:border-sky-500"
+                  className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
+                <label className="block text-xs font-semibold text-ink mb-1.5">
                   Email Kampus (Akun Microsoft 365) <span className="text-rose-500">*</span>
                 </label>
                 <input
@@ -704,16 +782,16 @@ export default function AdminStaffPage() {
                   value={formData.email}
                   onChange={(e) => setFormData({ ...formData, email: e.target.value })}
                   placeholder="nama@upitra.ac.id atau nama@student.upitra.ac.id"
-                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2 text-xs text-slate-900 focus:bg-white focus:outline-none focus:border-sky-500 font-mono"
+                  className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-mono"
                 />
-                <p className="text-[10px] text-slate-400 mt-1">
-                  Email ini yang menerima voucher QR code otomatis setiap pagi pukul 09.55 WIB.
+                <p className="text-[11px] text-ink-muted mt-1">
+                  Email ini menerima voucher QR code otomatis setiap pagi pukul 10.00 WIB.
                 </p>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                  <label className="block text-xs font-semibold text-ink mb-1.5">
                     NIP / Nomor Pegawai
                   </label>
                   <input
@@ -721,12 +799,12 @@ export default function AdminStaffPage() {
                     value={formData.nip}
                     onChange={(e) => setFormData({ ...formData, nip: e.target.value })}
                     placeholder="UPITRA-001"
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2 text-xs text-slate-900 focus:bg-white focus:outline-none focus:border-sky-500 font-mono"
+                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-mono"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                  <label className="block text-xs font-semibold text-ink mb-1.5">
                     Unit / Fakultas
                   </label>
                   <input
@@ -734,45 +812,48 @@ export default function AdminStaffPage() {
                     value={formData.unit}
                     onChange={(e) => setFormData({ ...formData, unit: e.target.value })}
                     placeholder="FTI / Rektorat"
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2 text-xs text-slate-900 focus:bg-white focus:outline-none focus:border-sky-500"
+                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
                   />
                 </div>
               </div>
 
-              <div className="pt-2">
-                <label className="flex items-start gap-3 p-3 rounded-xl bg-sky-50/60 border border-sky-100 cursor-pointer hover:bg-sky-50 transition-colors">
+              <div className="pt-1">
+                <label className="flex items-start gap-3 p-3 rounded-xl bg-blue-50/60 border border-blue-100 cursor-pointer hover:bg-blue-50 transition-colors">
                   <input
                     type="checkbox"
                     checked={formData.is_active}
                     onChange={(e) => setFormData({ ...formData, is_active: e.target.checked })}
-                    className="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500 w-4 h-4"
+                    className="mt-0.5 rounded border-slate-300 text-brand-blue focus:ring-brand-blue w-4 h-4"
                   />
                   <div>
-                    <span className="text-xs font-bold text-slate-900 block">
+                    <span className="text-xs font-bold text-ink block">
                       Aktif Menerima Voucher
                     </span>
-                    <span className="text-[11px] text-slate-500 block mt-0.5">
-                      Jika dicentang, staf ini otomatis mendapatkan voucher Rp5.000 setiap hari kerja.
+                    <span className="text-[11px] text-ink-secondary block mt-0.5">
+                      Staf otomatis mendapatkan voucher Rp5.000 setiap hari kerja.
                     </span>
                   </div>
                 </label>
               </div>
 
-              {/* Modal Actions */}
               <div className="flex items-center justify-end gap-2.5 pt-4 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={handleCloseModal}
-                  className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 transition-colors"
+                  className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold text-ink-secondary hover:text-ink bg-subtle hover:bg-slate-200/70 border border-line transition-colors cursor-pointer"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="px-5 py-2 rounded-xl text-xs font-bold text-white bg-sky-600 hover:bg-sky-700 shadow-sm shadow-sky-500/25 transition-all disabled:opacity-50"
+                  className="min-h-[40px] px-5 py-2 rounded-xl text-xs font-semibold text-white bg-brand-blue hover:bg-brand-blue-hover transition-colors disabled:opacity-50 cursor-pointer"
                 >
-                  {submitting ? 'Menyimpan...' : editingStaff ? 'Simpan Perubahan' : 'Tambahkan Staf'}
+                  {submitting
+                    ? 'Menyimpan...'
+                    : editingStaff
+                    ? 'Simpan Perubahan'
+                    : 'Tambahkan Staf'}
                 </button>
               </div>
             </form>
@@ -782,37 +863,39 @@ export default function AdminStaffPage() {
 
       {/* Info / Restriction Modal */}
       {infoModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm animate-in fade-in duration-150">
-          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-amber-200/60 overflow-hidden">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
+          <div className="bg-surface rounded-2xl max-w-md w-full shadow-2xl border border-line overflow-hidden">
             <div className="p-6">
-              <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200/80 flex items-center justify-center text-amber-600 mb-4 mx-auto">
-                <AlertCircle className="w-6 h-6" />
+              <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-600 mb-4 mx-auto">
+                <AlertCircle className="w-6 h-6" strokeWidth={1.5} />
               </div>
 
-              <h3 className="text-base font-bold text-slate-900 text-center mb-2">
-                {infoModal.title}
-              </h3>
+              <h3 className="text-base font-bold text-ink text-center mb-2">{infoModal.title}</h3>
 
-              <div className="bg-amber-50/70 border border-amber-200/60 rounded-xl p-3.5 mb-4">
+              <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 mb-4">
                 <p className="text-xs text-amber-900 leading-relaxed text-left whitespace-pre-line">
                   {infoModal.message}
                 </p>
               </div>
 
-              <div className="text-[11px] text-slate-500 space-y-1.5 mb-5 bg-slate-50 p-3 rounded-xl border border-slate-200/60">
-                <p className="font-semibold text-slate-700">💡 Mengapa ini terjadi?</p>
+              <div className="text-xs text-ink-secondary space-y-1.5 mb-5 bg-subtle p-3.5 rounded-xl border border-line">
+                <p className="font-semibold text-ink">Mengapa ini terjadi?</p>
                 <p>
-                  Sistem menjaga <b>integritas audit laporan keuangan</b>. Jika staf yang pernah memiliki riwayat voucher dihapus permanen, rekapitulasi dana dan kuitansi masa lalu akan kehilangan data pemilik transaksi.
+                  Sistem menjaga <strong>integritas audit laporan keuangan</strong>. Jika staf yang pernah memiliki riwayat voucher dihapus permanen, rekapitulasi dana akan kehilangan data pemilik transaksi.
                 </p>
                 <p className="pt-1">
-                  <b>Solusi:</b> Cukup klik tombol <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-bold text-[10px]">Power (Nonaktifkan)</span> agar staf tidak menerima voucher baru lagi.
+                  <strong>Solusi:</strong> Klik tombol{' '}
+                  <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-200 text-ink font-semibold text-[10px]">
+                    Power (Nonaktifkan)
+                  </span>{' '}
+                  agar staf tidak menerima voucher baru lagi.
                 </p>
               </div>
 
               <button
                 type="button"
                 onClick={() => setInfoModal(null)}
-                className="w-full py-2.5 px-4 rounded-xl text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 transition-colors shadow-sm"
+                className="w-full min-h-[42px] py-2.5 px-4 rounded-xl text-xs font-semibold text-white bg-ink hover:bg-slate-800 transition-colors cursor-pointer"
               >
                 Saya Mengerti
               </button>
@@ -824,10 +907,9 @@ export default function AdminStaffPage() {
       {/* Modal Kartu Voucher Dosen & Tendik (QR Code & Serial Number) */}
       {voucherModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-sm overflow-y-auto"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/50 backdrop-blur-sm overflow-y-auto"
           onClick={() => setVoucherModalOpen(false)}
         >
-          {/* Print Styles */}
           <style>{`
             @media print {
               body * { visibility: hidden !important; }
@@ -838,7 +920,7 @@ export default function AdminStaffPage() {
                 top: 50% !important;
                 transform: translate(-50%, -50%) !important;
                 width: 340px !important;
-                border: 2px dashed #0284c7 !important;
+                border: 2px dashed #2563EB !important;
                 padding: 16px !important;
                 background: white !important;
                 box-shadow: none !important;
@@ -847,57 +929,63 @@ export default function AdminStaffPage() {
           `}</style>
 
           <div
-            className="relative bg-white rounded-3xl max-w-sm w-full my-auto shadow-2xl border border-sky-200 flex flex-col max-h-[90vh] overflow-hidden animate-in zoom-in-95 duration-150"
+            className="relative bg-surface rounded-2xl max-w-sm w-full my-auto shadow-2xl border border-line flex flex-col max-h-[90vh] overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Visible Floating Close Button X - Menjamin selalu ada tombol X yang jelas */}
             <button
               type="button"
               onClick={() => setVoucherModalOpen(false)}
-              className="absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-slate-900/80 hover:bg-rose-600 text-white flex items-center justify-center shadow-lg transition-all z-50 cursor-pointer"
+              aria-label="Tutup kartu voucher"
+              className="absolute top-2.5 right-2.5 w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition-colors z-50 cursor-pointer"
               title="Tutup (Esc)"
             >
-              <X className="w-5 h-5 stroke-[2.5]" />
+              <X className="w-5 h-5" strokeWidth={1.5} />
             </button>
 
-            {/* Modal Header with Title & Big Visible Close Button X */}
-            <div className="bg-gradient-to-r from-sky-600 to-blue-700 px-5 py-3.5 pr-12 text-white flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-2">
-                <div className="w-7 h-7 rounded-lg bg-white/20 flex items-center justify-center font-black text-xs">
+            <div className="bg-brand-blue px-5 py-3.5 pr-12 text-white flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-white/20 flex items-center justify-center font-extrabold text-xs">
                   UP
                 </div>
                 <div>
-                  <h3 className="font-extrabold text-xs leading-tight">Voucher Dosen & Tendik</h3>
-                  <p className="text-[10px] text-sky-100">Universitas Pignatelli Triputra</p>
+                  <h3 className="font-bold text-xs leading-tight">Voucher Dosen & Tendik</h3>
+                  <p className="text-[11px] text-blue-100">Universitas Pignatelli Triputra</p>
                 </div>
               </div>
             </div>
 
-            {/* Modal Body */}
-            <div className="p-4 overflow-y-auto space-y-3 bg-slate-50/50">
+            <div className="p-4 overflow-y-auto space-y-3 bg-subtle">
               {loadingVoucherModal ? (
-                <div className="py-12 text-center text-slate-500">
-                  <Loader2 className="w-7 h-7 animate-spin mx-auto text-sky-600 mb-2" />
+                <div className="py-12 text-center text-ink-secondary">
+                  <Loader2 className="w-7 h-7 animate-spin mx-auto text-brand-blue mb-2" strokeWidth={1.5} />
                   <p className="text-xs font-semibold">Memuat kartu voucher & QR Code...</p>
                 </div>
               ) : selectedStaffVoucher ? (
                 <div className="space-y-3">
-                  {/* Kartu Voucher Digital (Bisa dicetak langsung) */}
-                  <div id="printable-voucher-card" className="bg-white border-2 border-dashed border-sky-400 rounded-2xl p-3.5 text-center shadow-xs">
-                    {/* Badge Nilai & Jam */}
-                    <div className="flex items-center justify-between border-b border-slate-100 pb-2 mb-2 text-xs">
+                  <div
+                    id="printable-voucher-card"
+                    className="bg-surface border-2 border-dashed border-blue-300 rounded-2xl p-4 text-center shadow-card"
+                  >
+                    <div className="flex items-center justify-between border-b border-slate-100 pb-2.5 mb-2.5 text-xs">
                       <div className="text-left">
-                        <span className="text-[9px] text-slate-400 font-bold block uppercase tracking-wider">Subsidi Kampus</span>
-                        <span className="font-black text-sky-600 text-sm">Rp {selectedStaffVoucher.amount.toLocaleString('id-ID')}</span>
+                        <span className="text-[10px] text-ink-muted font-semibold block uppercase tracking-wider">
+                          Subsidi Kampus
+                        </span>
+                        <span className="font-extrabold text-brand-blue text-sm">
+                          Rp {selectedStaffVoucher.amount.toLocaleString('id-ID')}
+                        </span>
                       </div>
                       <div className="text-right">
-                        <span className="text-[9px] text-slate-400 font-bold block uppercase tracking-wider">Jam Berlaku</span>
-                        <span className="font-bold text-slate-700 text-xs">{selectedStaffVoucher.valid_hours}</span>
+                        <span className="text-[10px] text-ink-muted font-semibold block uppercase tracking-wider">
+                          Jam Berlaku
+                        </span>
+                        <span className="font-bold text-ink text-xs">
+                          {selectedStaffVoucher.valid_hours}
+                        </span>
                       </div>
                     </div>
 
-                    {/* Gambar QR Code */}
-                    <div className="bg-white p-2 rounded-xl inline-block shadow-sm border border-sky-100 mb-1">
+                    <div className="bg-surface p-2 rounded-xl inline-block border border-line mb-1.5">
                       {selectedStaffVoucher.qr_png_base64 ? (
                         <img
                           src={`data:image/png;base64,${selectedStaffVoucher.qr_png_base64}`}
@@ -905,22 +993,21 @@ export default function AdminStaffPage() {
                           className="w-36 h-36 mx-auto rounded-lg"
                         />
                       ) : (
-                        <div className="w-36 h-36 flex items-center justify-center bg-slate-100 text-slate-400 text-xs rounded-lg">
+                        <div className="w-36 h-36 flex items-center justify-center bg-slate-100 text-ink-muted text-xs rounded-lg">
                           QR Code
                         </div>
                       )}
                     </div>
-                    <p className="text-[10px] font-bold text-sky-700 flex items-center justify-center gap-1 mb-2">
-                      <span>📷</span> Tunjukkan QR Code ke kamera kasir stan
+                    <p className="text-[11px] font-semibold text-brand-blue mb-2.5">
+                      Tunjukkan QR Code ke kamera kasir stan
                     </p>
 
-                    {/* Serial Number / Nomor Kode Cadangan */}
-                    <div className="bg-emerald-50 border border-emerald-300 rounded-xl p-2.5 text-center">
-                      <span className="text-[9px] text-emerald-800 font-bold block uppercase tracking-wider mb-0.5">
-                        NOMOR KODE VOUCHER (PILIHAN MANUAL):
+                    <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 text-center">
+                      <span className="text-[10px] text-emerald-800 font-semibold block uppercase tracking-wider mb-0.5">
+                        Nomor Kode Voucher (Manual)
                       </span>
                       <div className="flex items-center justify-center gap-2">
-                        <span className="font-mono text-lg font-black text-emerald-700 tracking-wider">
+                        <span className="font-mono text-lg font-extrabold text-emerald-700 tracking-wider">
                           {selectedStaffVoucher.short_code}
                         </span>
                         <button
@@ -930,89 +1017,94 @@ export default function AdminStaffPage() {
                             setVoucherCopied(true)
                             setTimeout(() => setVoucherCopied(false), 2000)
                           }}
-                          className="p-1 hover:bg-emerald-100 rounded text-emerald-700 transition-colors cursor-pointer"
+                          aria-label="Salin kode voucher"
+                          className="min-w-[32px] min-h-[32px] flex items-center justify-center hover:bg-emerald-100 rounded-lg text-emerald-700 transition-colors cursor-pointer"
                           title="Salin Nomor Kode"
                         >
-                          <Copy className="w-3.5 h-3.5" />
+                          <Copy className="w-3.5 h-3.5" strokeWidth={1.5} />
                         </button>
                       </div>
                       {voucherCopied && (
-                        <span className="text-[9px] text-emerald-600 font-bold block">
-                          ✓ Berhasil disalin!
+                        <span className="text-[10px] text-emerald-700 font-semibold block">
+                          Berhasil disalin
                         </span>
                       )}
-                      <span className="text-[9px] text-emerald-700/80 block mt-0.5">
+                      <span className="text-[10px] text-emerald-700/80 block mt-0.5">
                         Kasir dapat menginput kode di atas jika kamera bermasalah
                       </span>
                     </div>
 
-                    {/* Dosen Info di dalam cetakan */}
-                    <div className="mt-2 text-[10px] text-slate-600 border-t border-slate-100 pt-1.5 flex justify-between">
-                      <span className="font-bold text-slate-800">{selectedStaffVoucher.staff_name}</span>
-                      <span className="text-slate-500">{selectedStaffVoucher.unit || 'UPITRA'}</span>
+                    <div className="mt-2.5 text-[11px] text-ink-secondary border-t border-slate-100 pt-2 flex justify-between">
+                      <span className="font-bold text-ink">{selectedStaffVoucher.staff_name}</span>
+                      <span>{selectedStaffVoucher.unit || 'UPITRA'}</span>
                     </div>
                   </div>
 
-                  {/* Informasi Pemilik Voucher & Status Realtime */}
-                  <div className="bg-sky-50/70 border border-sky-100 rounded-xl p-2.5 text-[11px] space-y-1 text-slate-600">
+                  <div className="bg-surface border border-line rounded-xl p-3 text-[11px] space-y-1.5 text-ink-secondary">
                     <div className="flex justify-between">
-                      <span className="text-slate-400">Nama Penerima:</span>
-                      <span className="font-bold text-slate-800">{selectedStaffVoucher.staff_name}</span>
+                      <span className="text-ink-muted">Nama Penerima:</span>
+                      <span className="font-bold text-ink">{selectedStaffVoucher.staff_name}</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-slate-400">Email:</span>
-                      <span className="font-mono text-slate-700 text-[10px]">{selectedStaffVoucher.staff_email}</span>
+                      <span className="text-ink-muted">Email:</span>
+                      <span className="font-mono text-ink text-[10px]">
+                        {selectedStaffVoucher.staff_email}
+                      </span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-slate-400">Unit / Fakultas:</span>
-                      <span className="font-medium text-slate-700">{selectedStaffVoucher.unit || 'Umum'}</span>
+                      <span className="text-ink-muted">Unit / Fakultas:</span>
+                      <span className="font-medium text-ink">
+                        {selectedStaffVoucher.unit || 'Umum'}
+                      </span>
                     </div>
-                    <div className="flex justify-between border-t border-sky-200/50 pt-1 mt-1">
-                      <span className="text-slate-400">Status Voucher:</span>
+                    <div className="flex justify-between border-t border-slate-100 pt-1.5 mt-1.5">
+                      <span className="text-ink-muted">Status Voucher:</span>
                       <span className="font-bold text-emerald-700">
                         {selectedStaffVoucher.status === 'used'
-                          ? `Sudah Terpakai ${selectedStaffVoucher.tenant_name ? `di ${selectedStaffVoucher.tenant_name}` : 'di Stan'}`
+                          ? `Sudah Terpakai ${
+                              selectedStaffVoucher.tenant_name
+                                ? `di ${selectedStaffVoucher.tenant_name}`
+                                : 'di Stan'
+                            }`
                           : 'Aktif / Siap Pakai'}
                       </span>
                     </div>
                     {selectedStaffVoucher.status === 'used' && selectedStaffVoucher.used_at && (
                       <div className="flex justify-between text-[10px]">
-                        <span className="text-slate-400">Waktu Scan:</span>
-                        <span className="font-mono text-slate-600">
+                        <span className="text-ink-muted">Waktu Scan:</span>
+                        <span className="font-mono text-ink-secondary">
                           {new Date(selectedStaffVoucher.used_at).toLocaleTimeString('id-ID', {
                             hour: '2-digit',
                             minute: '2-digit',
                             timeZone: 'Asia/Jakarta',
-                          })} WIB
+                          })}{' '}
+                          WIB
                         </span>
                       </div>
                     )}
                   </div>
 
-                  {/* Anti-Manipulasi Badge */}
-                  <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl p-2 text-[10px] text-emerald-800 text-center flex items-center justify-center gap-1.5">
-                    <span className="font-bold">🔒 Keamanan Kriptografis:</span>
-                    <span>Kode & QR berbeda setiap hari & diverifikasi real-time server.</span>
+                  <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 text-[11px] text-emerald-800 text-center">
+                    <span className="font-semibold">Keamanan Kriptografis:</span> Kode & QR berbeda setiap hari & diverifikasi real-time server.
                   </div>
                 </div>
               ) : null}
             </div>
 
-            {/* Modal Footer with Print and Close Buttons */}
-            <div className="p-3 bg-slate-50 border-t border-slate-100 shrink-0 flex items-center gap-2">
+            <div className="p-3.5 bg-surface border-t border-line shrink-0 flex items-center gap-2.5">
               <button
                 type="button"
                 onClick={() => window.print()}
-                className="flex-1 py-2 px-3 rounded-xl text-xs font-bold text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 transition-colors shadow-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                className="flex-1 min-h-[40px] py-2 px-3 rounded-xl text-xs font-semibold text-brand-blue bg-blue-50 hover:bg-blue-100 border border-blue-200 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
                 title="Cetak kartu voucher fisik untuk staf"
               >
-                <Printer className="w-4 h-4 text-sky-600" />
+                <Printer className="w-4 h-4" strokeWidth={1.5} />
                 <span>Cetak / Print Kartu</span>
               </button>
               <button
                 type="button"
                 onClick={() => setVoucherModalOpen(false)}
-                className="flex-1 py-2 px-3 rounded-xl text-xs font-bold text-white bg-slate-800 hover:bg-slate-900 transition-colors shadow-sm cursor-pointer"
+                className="flex-1 min-h-[40px] py-2 px-3 rounded-xl text-xs font-semibold text-white bg-ink hover:bg-slate-800 transition-colors cursor-pointer"
               >
                 Tutup
               </button>

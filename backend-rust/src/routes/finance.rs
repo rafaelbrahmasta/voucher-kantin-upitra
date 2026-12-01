@@ -51,6 +51,7 @@ pub async fn handle_finance_summary(
     let budget_used = nominal;
     let budget_expired = expired * 5000_i64;
     let budget_void = void * 5000_i64;
+    let budget_remaining = unused.max(0) * 5000_i64;
 
     let per_tenant_sql = r#"
         SELECT t.name, count(v.id) AS count, COALESCE(sum(v.amount), 0)::bigint AS amount
@@ -97,14 +98,22 @@ pub async fn handle_finance_summary(
         .unwrap_or_default();
 
     let recent: Vec<serde_json::Value> = recent_rows.iter().map(|r| {
-        let at_utc: chrono::DateTime<chrono::Utc> = r.get("used_at");
-        let at_wib = at_utc.with_timezone(&wib);
+        let at_utc_opt: Option<chrono::DateTime<chrono::Utc>> = r.get("used_at");
+        let (at_iso, time_str) = if let Some(utc) = at_utc_opt {
+            let at_wib = utc.with_timezone(&wib);
+            (at_wib.to_rfc3339(), at_wib.format("%H:%M").to_string())
+        } else {
+            ("".to_string(), "-".to_string())
+        };
+        let kantin = r.get::<String, _>("kantin");
         serde_json::json!({
             "Staff": r.get::<String, _>("staff"),
             "Unit": r.get::<String, _>("unit"),
-            "Kantin": r.get::<String, _>("kantin"),
+            "Kantin": kantin,
+            "Tenant": kantin,
             "Amount": r.get::<i64, _>("amount"),
-            "At": at_wib.format("%H:%M").to_string(),
+            "At": at_iso,
+            "TimeStr": time_str,
         })
     }).collect();
 
@@ -127,6 +136,7 @@ pub async fn handle_finance_summary(
         "budgetUsed": budget_used,
         "budgetExpired": budget_expired,
         "budgetVoid": budget_void,
+        "budgetRemaining": budget_remaining,
         "tenants": tenants,
         "recent": recent,
     })))
@@ -446,17 +456,22 @@ pub async fn handle_finance_payout_claim(
     headers: axum::http::HeaderMap,
     Json(payload): Json<PayoutClaimRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    // Dapatkan user_id dari sesi finance aktif secara ketat (T-3)
+    // Dapatkan user_id dari sesi finance atau admin aktif secara ketat
     let now_unix = chrono::Utc::now().timestamp();
     let current_user_id = jar
         .get("finance_sess")
         .and_then(|c| crate::crypto::decode_admin_session(&state.config.qr_key, c.value(), now_unix))
-        .filter(|s| s.role == "finance")
+        .filter(|s| s.role == "finance" || s.role == "admin")
+        .or_else(|| {
+            jar.get("admin_sess")
+                .and_then(|c| crate::crypto::decode_admin_session(&state.config.qr_key, c.value(), now_unix))
+                .filter(|s| s.role == "admin" || s.role == "finance")
+        })
         .map(|s| s.user_id)
         .ok_or_else(|| {
             (
                 StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "Sesi Biro Keuangan tidak sah atau kedaluwarsa. Silakan login kembali." })),
+                Json(serde_json::json!({ "error": "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali." })),
             )
         })?;
 

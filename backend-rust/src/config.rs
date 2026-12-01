@@ -1,6 +1,9 @@
 use std::env;
+use std::fmt;
 
-#[derive(Clone, Debug)]
+use crate::employee_normalization::is_valid_email;
+
+#[derive(Clone)]
 pub struct Config {
     pub env: String,
     pub addr: String,
@@ -9,16 +12,58 @@ pub struct Config {
     pub short_key: Vec<u8>,
     pub dev_tenant_id: i64,
     pub dev_user_id: i64,
-    pub mail_driver: String,
-    pub mail_from: String,
-    pub ms_tenant_id: Option<String>,
-    pub ms_client_id: Option<String>,
-    pub ms_client_secret: Option<String>,
-    pub ms_mail_from: Option<String>,
+
+    // Pengaman penjadwal otomatis
+    pub voucher_auto_issue_enabled: bool,
+
+    // Konfigurasi email outbox & provider (dry_run | graph | smtp)
+    pub mail_provider: String,
+    pub mail_sender: Option<String>,
+    pub mail_sender_name: String,
+    pub graph_tenant_id: Option<String>,
+    pub graph_client_id: Option<String>,
+    pub graph_client_secret: Option<String>,
+    pub mail_rate_per_minute: u32,
+    pub mail_max_attempts: i32,
+    pub mail_dry_run_log: bool,
+    pub mail_helpdesk_contact: Option<String>,
+    pub mail_test_allowed_domains: Vec<String>,
+    pub mail_outbox_retention_days: i32,
+    pub mail_save_to_sent_items: bool,
+
+    // SMTP lokal (hanya localhost / 127.0.0.1 yang diizinkan)
     pub smtp_host: Option<String>,
     pub smtp_port: u16,
     pub smtp_user: Option<String>,
     pub smtp_pass: Option<String>,
+
+    // Entra ID SSO Login (dipertahankan untuk auth.rs)
+    pub ms_tenant_id: Option<String>,
+    pub ms_client_id: Option<String>,
+    pub ms_client_secret: Option<String>,
+    pub ms_mail_from: Option<String>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("env", &self.env)
+            .field("addr", &self.addr)
+            .field("mail_provider", &self.mail_provider)
+            .field("mail_sender", &self.mail_sender)
+            .field("mail_sender_name", &self.mail_sender_name)
+            .field("graph_tenant_id", &self.graph_tenant_id)
+            .field("graph_client_id", &self.graph_client_id)
+            .field(
+                "graph_client_secret",
+                &self.graph_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("mail_rate_per_minute", &self.mail_rate_per_minute)
+            .field("mail_max_attempts", &self.mail_max_attempts)
+            .field("mail_outbox_retention_days", &self.mail_outbox_retention_days)
+            .field("voucher_auto_issue_enabled", &self.voucher_auto_issue_enabled)
+            .finish()
+    }
 }
 
 pub fn get_env_val(key: &str) -> Option<String> {
@@ -49,6 +94,19 @@ pub fn get_env_val(key: &str) -> Option<String> {
     None
 }
 
+fn parse_bool_env(val: Option<String>, default: bool) -> bool {
+    match val.map(|s| s.to_lowercase()).as_deref() {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => default,
+    }
+}
+
+pub fn is_local_smtp_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
 /// Ambil daftar origin yang diizinkan dari ALLOWED_ORIGINS di .env
 /// Format: comma-separated URL, contoh: https://myapp.trycloudflare.com,https://voucher.upitra.ac.id
 pub fn get_allowed_origins() -> Option<String> {
@@ -56,6 +114,64 @@ pub fn get_allowed_origins() -> Option<String> {
 }
 
 impl Config {
+    pub fn validate_mail_config(&self) -> Result<(), String> {
+        match self.mail_provider.as_str() {
+            "dry_run" => Ok(()),
+            "graph" => {
+                let mut missing = Vec::new();
+                if self.graph_tenant_id.as_deref().unwrap_or("").trim().is_empty() {
+                    missing.push("GRAPH_TENANT_ID");
+                }
+                if self.graph_client_id.as_deref().unwrap_or("").trim().is_empty() {
+                    missing.push("GRAPH_CLIENT_ID");
+                }
+                if self.graph_client_secret.as_deref().unwrap_or("").trim().is_empty() {
+                    missing.push("GRAPH_CLIENT_SECRET");
+                }
+                match self.mail_sender.as_deref().map(str::trim) {
+                    Some(sender) if !sender.is_empty() => {
+                        if !is_valid_email(sender) {
+                            return Err(format!(
+                                "Konfigurasi MAIL_PROVIDER=graph tidak valid: MAIL_SENDER ('{}') bukan alamat email yang valid.",
+                                sender
+                            ));
+                        }
+                    }
+                    _ => missing.push("MAIL_SENDER"),
+                }
+
+                if !missing.is_empty() {
+                    return Err(format!(
+                        "Konfigurasi MAIL_PROVIDER=graph tidak lengkap ({} belum diisi). Aplikasi menolak aktif dalam mode graph agar tidak diam-diam beralih ke mode lain.",
+                        missing.join(", ")
+                    ));
+                }
+                Ok(())
+            }
+            "smtp" => {
+                let host = self.smtp_host.as_deref().unwrap_or("localhost");
+                if !is_local_smtp_host(host) {
+                    return Err(format!(
+                        "KEAMANAN SMTP: Driver smtp (TCP mentah tanpa TLS) hanya diizinkan untuk host lokal (localhost / 127.0.0.1), ditolak untuk host '{}'. Gunakan MAIL_PROVIDER=graph untuk pengiriman produksi.",
+                        host
+                    ));
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "MAIL_PROVIDER='{}' tidak dikenali. Pilihan yang didukung: dry_run, graph, atau smtp (localhost).",
+                other
+            )),
+        }
+    }
+
+    pub fn is_graph_configured(&self) -> bool {
+        self.graph_tenant_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && self.graph_client_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && self.graph_client_secret.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && self.mail_sender.as_deref().is_some_and(|s| is_valid_email(s.trim()))
+    }
+
     pub fn from_env() -> Result<Self, String> {
         // Muat file .env dari folder saat ini atau folder parent
         let _ = dotenvy::from_filename(".env");
@@ -79,10 +195,13 @@ impl Config {
             return Err("QR_KEY dan SHORT_KEY harus minimal 32 karakter".to_string());
         }
 
-        if env_mode != "dev" {
-            if qr_str.contains("dev-only") || qr_str.contains("change-me") || short_str.contains("dev-only") || short_str.contains("change-me") {
-                return Err("KEAMANAN: Di mode produksi, QR_KEY dan SHORT_KEY TIDAK boleh menggunakan kunci rahasia default/contoh! Buat kunci baru acak (misal: openssl rand -hex 32).".to_string());
-            }
+        if env_mode != "dev"
+            && (qr_str.contains("dev-only")
+                || qr_str.contains("change-me")
+                || short_str.contains("dev-only")
+                || short_str.contains("change-me"))
+        {
+            return Err("KEAMANAN: Di mode produksi, QR_KEY dan SHORT_KEY TIDAK boleh menggunakan kunci rahasia default/contoh! Buat kunci baru acak (misal: openssl rand -hex 32).".to_string());
         }
 
         let dev_tenant_id = get_env_val("DEV_TENANT_ID")
@@ -93,13 +212,52 @@ impl Config {
             .and_then(|s| s.parse().ok())
             .unwrap_or(1);
 
-        let mail_driver = get_env_val("MAIL_DRIVER").unwrap_or_else(|| "log".to_string()).to_lowercase();
-        let mail_from = get_env_val("MAIL_FROM").unwrap_or_else(|| "Voucher Kantin UPITRA <voucher@upitra.ac.id>".to_string());
+        let voucher_auto_issue_enabled =
+            parse_bool_env(get_env_val("VOUCHER_AUTO_ISSUE_ENABLED"), false);
 
-        let ms_tenant_id = get_env_val("MS_TENANT_ID").filter(|s| s != "your-azure-tenant-id");
-        let ms_client_id = get_env_val("MS_CLIENT_ID").filter(|s| s != "your-azure-client-id");
-        let ms_client_secret = get_env_val("MS_CLIENT_SECRET").filter(|s| s != "your-azure-client-secret");
-        let ms_mail_from = get_env_val("MS_MAIL_FROM");
+        // Default HARUS dry_run
+        let mail_provider = get_env_val("MAIL_PROVIDER")
+            .unwrap_or_else(|| "dry_run".to_string())
+            .to_lowercase();
+
+        let filter_placeholder = |v: Option<String>| -> Option<String> {
+            v.map(|s| s.trim().to_string()).filter(|s| {
+                !s.is_empty()
+                    && !s.starts_with("your-azure-")
+                    && !s.eq_ignore_ascii_case("changeme")
+            })
+        };
+
+        let graph_tenant_id = filter_placeholder(get_env_val("GRAPH_TENANT_ID"));
+        let graph_client_id = filter_placeholder(get_env_val("GRAPH_CLIENT_ID"));
+        let graph_client_secret = filter_placeholder(get_env_val("GRAPH_CLIENT_SECRET"));
+        let mail_sender = get_env_val("MAIL_SENDER").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let mail_sender_name = get_env_val("MAIL_SENDER_NAME")
+            .unwrap_or_else(|| "Voucher Kantin UPITRA".to_string());
+
+        let mail_rate_per_minute = get_env_val("MAIL_RATE_PER_MINUTE")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(20)
+            .clamp(1, 600);
+        let mail_max_attempts = get_env_val("MAIL_MAX_ATTEMPTS")
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(5)
+            .clamp(1, 20);
+        let mail_dry_run_log = parse_bool_env(get_env_val("MAIL_DRY_RUN_LOG"), true);
+        let mail_helpdesk_contact = get_env_val("MAIL_HELPDESK_CONTACT")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mail_test_allowed_domains: Vec<String> = get_env_val("MAIL_TEST_ALLOWED_DOMAINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|d| d.trim().trim_start_matches('@').to_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let mail_outbox_retention_days = get_env_val("MAIL_OUTBOX_RETENTION_DAYS")
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(30)
+            .clamp(1, 3650);
+        let mail_save_to_sent_items = parse_bool_env(get_env_val("MAIL_SAVE_TO_SENT_ITEMS"), false);
 
         let smtp_host = get_env_val("SMTP_HOST");
         let smtp_port = get_env_val("SMTP_PORT")
@@ -108,7 +266,12 @@ impl Config {
         let smtp_user = get_env_val("SMTP_USER");
         let smtp_pass = get_env_val("SMTP_PASS");
 
-        Ok(Config {
+        let ms_tenant_id = filter_placeholder(get_env_val("MS_TENANT_ID"));
+        let ms_client_id = filter_placeholder(get_env_val("MS_CLIENT_ID"));
+        let ms_client_secret = filter_placeholder(get_env_val("MS_CLIENT_SECRET"));
+        let ms_mail_from = get_env_val("MS_MAIL_FROM");
+
+        let cfg = Config {
             env: env_mode,
             addr,
             database_url,
@@ -116,16 +279,110 @@ impl Config {
             short_key: short_str.into_bytes(),
             dev_tenant_id,
             dev_user_id,
-            mail_driver,
-            mail_from,
-            ms_tenant_id,
-            ms_client_id,
-            ms_client_secret,
-            ms_mail_from,
+            voucher_auto_issue_enabled,
+            mail_provider,
+            mail_sender,
+            mail_sender_name,
+            graph_tenant_id,
+            graph_client_id,
+            graph_client_secret,
+            mail_rate_per_minute,
+            mail_max_attempts,
+            mail_dry_run_log,
+            mail_helpdesk_contact,
+            mail_test_allowed_domains,
+            mail_outbox_retention_days,
+            mail_save_to_sent_items,
             smtp_host,
             smtp_port,
             smtp_user,
             smtp_pass,
-        })
+            ms_tenant_id,
+            ms_client_id,
+            ms_client_secret,
+            ms_mail_from,
+        };
+
+        cfg.validate_mail_config()?;
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_test_cfg() -> Config {
+        Config {
+            env: "dev".to_string(),
+            addr: "127.0.0.1:8080".to_string(),
+            database_url: "postgres://localhost/test".to_string(),
+            qr_key: vec![0; 32],
+            short_key: vec![0; 32],
+            dev_tenant_id: 1,
+            dev_user_id: 1,
+            voucher_auto_issue_enabled: false,
+            mail_provider: "dry_run".to_string(),
+            mail_sender: None,
+            mail_sender_name: "Voucher Kantin UPITRA".to_string(),
+            graph_tenant_id: None,
+            graph_client_id: None,
+            graph_client_secret: None,
+            mail_rate_per_minute: 20,
+            mail_max_attempts: 5,
+            mail_dry_run_log: true,
+            mail_helpdesk_contact: None,
+            mail_test_allowed_domains: vec![],
+            mail_outbox_retention_days: 30,
+            mail_save_to_sent_items: false,
+            smtp_host: Some("localhost".to_string()),
+            smtp_port: 1025,
+            smtp_user: None,
+            smtp_pass: None,
+            ms_tenant_id: None,
+            ms_client_id: None,
+            ms_client_secret: None,
+            ms_mail_from: None,
+        }
+    }
+
+    #[test]
+    fn test_validate_mail_config_graph_rejects_incomplete() {
+        let mut cfg = base_test_cfg();
+        cfg.mail_provider = "graph".to_string();
+        let err = cfg.validate_mail_config().unwrap_err();
+        assert!(err.contains("GRAPH_TENANT_ID"));
+        assert!(err.contains("MAIL_SENDER"));
+        assert!(err.contains("menolak"));
+
+        cfg.graph_tenant_id = Some("tid".to_string());
+        cfg.graph_client_id = Some("cid".to_string());
+        cfg.graph_client_secret = Some("secret".to_string());
+        cfg.mail_sender = Some("bukan-email".to_string());
+        assert!(cfg.validate_mail_config().is_err());
+
+        cfg.mail_sender = Some("voucher@upitra.ac.id".to_string());
+        assert!(cfg.validate_mail_config().is_ok());
+    }
+
+    #[test]
+    fn test_validate_mail_config_smtp_local_only() {
+        let mut cfg = base_test_cfg();
+        cfg.mail_provider = "smtp".to_string();
+        cfg.smtp_host = Some("127.0.0.1".to_string());
+        assert!(cfg.validate_mail_config().is_ok());
+
+        cfg.smtp_host = Some("smtp.office365.com".to_string());
+        let err = cfg.validate_mail_config().unwrap_err();
+        assert!(err.contains("host lokal"));
+    }
+
+    #[test]
+    fn test_config_debug_masks_secrets() {
+        let mut cfg = base_test_cfg();
+        cfg.graph_client_secret = Some("super-secret-value-123".to_string());
+        let dbg = format!("{:?}", cfg);
+        assert!(!dbg.contains("super-secret-value-123"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }
