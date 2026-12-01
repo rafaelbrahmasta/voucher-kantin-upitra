@@ -153,6 +153,67 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     let _ = sqlx::query("ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS employee_id bigint REFERENCES employees(id) ON DELETE SET NULL;").execute(pool).await;
 
     ensure_outbox_and_auto_issue_migrations(pool).await?;
+    ensure_payout_workflow_migrations(pool).await?;
+
+    Ok(())
+}
+
+/// 0008: alur payout pending -> confirmed / disputed / cancelled + counter kwitansi.
+/// Idempotent; aman dijalankan berulang pada database berisi data.
+pub async fn ensure_payout_workflow_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
+    // Nilai enum tambahan. ALTER TYPE ADD VALUE harus dijalankan di luar blok transaksi.
+    let _ = sqlx::query("ALTER TYPE payout_status ADD VALUE IF NOT EXISTS 'cancelled';")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TYPE payout_status ADD VALUE IF NOT EXISTS 'disputed';")
+        .execute(pool)
+        .await;
+
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS payouts_one_pending_idx ON payouts (tenant_id) WHERE status = 'pending';",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query("ALTER TABLE payouts ADD COLUMN IF NOT EXISTS dispute_reason text;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE payouts ADD COLUMN IF NOT EXISTS confirmed_at timestamptz;")
+        .execute(pool)
+        .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS payout_receipt_counters (
+            business_date date PRIMARY KEY,
+            last_value    integer NOT NULL DEFAULT 0 CHECK (last_value >= 0)
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE OR REPLACE FUNCTION next_payout_receipt_seq(p_date date)
+        RETURNS integer
+        LANGUAGE plpgsql
+        AS $$
+        DECLARE
+            v integer;
+        BEGIN
+            INSERT INTO payout_receipt_counters (business_date, last_value)
+            VALUES (p_date, 1)
+            ON CONFLICT (business_date)
+            DO UPDATE SET last_value = payout_receipt_counters.last_value + 1
+            RETURNING last_value INTO v;
+            RETURN v;
+        END;
+        $$;
+        "#,
+    )
+    .execute(pool)
+    .await?;
 
     Ok(())
 }
@@ -1011,8 +1072,15 @@ pub async fn get_tenant_today_stats(pool: &PgPool, tenant_id: i64) -> Result<Tod
 
 // ── Audit Log (T-3: Jejak Audit Kriptografis / Tamper-Evident) ────
 
-pub async fn write_audit_log(
-    pool: &PgPool,
+/// Kunci advisory untuk menyerialkan penulis hash chain audit_log.
+/// Dipakai sebagai pg_advisory_xact_lock sehingga lepas otomatis saat transaksi selesai.
+const AUDIT_CHAIN_ADVISORY_LOCK: i64 = 0x4155_4449_545F_4348; // "AUDIT_CH"
+
+/// Menulis entri audit_log di DALAM transaksi pemanggil.
+/// Hash chain diamankan dengan advisory lock transaksional agar dua penulis
+/// tidak membaca prev_hash yang sama (tidak memutus rantai).
+pub async fn write_audit_log_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Option<i64>,
     action: &str,
     voucher_id: Option<i64>,
@@ -1022,11 +1090,17 @@ pub async fn write_audit_log(
 ) -> Result<i64, sqlx::Error> {
     use sha2::{Digest, Sha256};
 
+    // Serialisasi penulisan hash chain selama transaksi ini berlangsung.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(AUDIT_CHAIN_ADVISORY_LOCK)
+        .execute(&mut **tx)
+        .await?;
+
     // Ambil row_hash terakhir untuk hash chaining
     let last_hash_opt: Option<(Vec<u8>,)> = sqlx::query_as(
         "SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1"
     )
-    .fetch_optional(pool)
+    .fetch_optional(&mut **tx)
     .await?;
 
     let prev_hash = match last_hash_opt {
@@ -1073,10 +1147,26 @@ pub async fn write_audit_log(
         .bind(valid_ip)
         .bind(prev_hash)
         .bind(row_hash)
-        .fetch_one(pool)
+        .fetch_one(&mut **tx)
         .await?;
 
     Ok(row.0)
+}
+
+/// Versi mandiri: membuka transaksi sendiri lalu memakai `write_audit_log_tx`.
+pub async fn write_audit_log(
+    pool: &PgPool,
+    user_id: Option<i64>,
+    action: &str,
+    voucher_id: Option<i64>,
+    detail: serde_json::Value,
+    reason: Option<&str>,
+    ip_str: Option<&str>,
+) -> Result<i64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let id = write_audit_log_tx(&mut tx, user_id, action, voucher_id, detail, reason, ip_str).await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 // ── Employees Queries (Tahap B) ───────────────────────────────────

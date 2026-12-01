@@ -23,6 +23,7 @@ services:
       - ./dev_menu_seed.sql:/docker-entrypoint-initdb.d/0007_dev_menu_seed.sql:ro
       - ../migrations/0006_email_outbox.sql:/docker-entrypoint-initdb.d/0008_email_outbox.sql:ro
       - ../migrations/0007_scheduler_and_bulk.sql:/docker-entrypoint-initdb.d/0009_scheduler_and_bulk.sql:ro
+      - ../migrations/0008_payout_workflow.sql:/docker-entrypoint-initdb.d/0010_payout_workflow.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U voucher -d voucher"]
       interval: 5s
