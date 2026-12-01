@@ -12,6 +12,7 @@ pub struct Config {
     pub short_key: Vec<u8>,
     pub dev_tenant_id: i64,
     pub dev_user_id: i64,
+    pub cookie_samesite: String,
 
     // Pengaman penjadwal otomatis
     pub voucher_auto_issue_enabled: bool,
@@ -49,6 +50,7 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("env", &self.env)
             .field("addr", &self.addr)
+            .field("cookie_samesite", &self.cookie_samesite)
             .field("mail_provider", &self.mail_provider)
             .field("mail_sender", &self.mail_sender)
             .field("mail_sender_name", &self.mail_sender_name)
@@ -114,6 +116,16 @@ pub fn get_allowed_origins() -> Option<String> {
 }
 
 impl Config {
+    pub fn validate_cookie_samesite(&self) -> Result<(), String> {
+        match self.cookie_samesite.as_str() {
+            "strict" | "lax" => Ok(()),
+            other => Err(format!(
+                "COOKIE_SAMESITE='{}' tidak valid. Pilihan yang didukung: strict atau lax.",
+                other
+            )),
+        }
+    }
+
     pub fn validate_mail_config(&self) -> Result<(), String> {
         match self.mail_provider.as_str() {
             "dry_run" => Ok(()),
@@ -212,6 +224,10 @@ impl Config {
             .and_then(|s| s.parse().ok())
             .unwrap_or(1);
 
+        let cookie_samesite = get_env_val("COOKIE_SAMESITE")
+            .unwrap_or_else(|| "strict".to_string())
+            .to_lowercase();
+
         let voucher_auto_issue_enabled =
             parse_bool_env(get_env_val("VOUCHER_AUTO_ISSUE_ENABLED"), false);
 
@@ -279,6 +295,7 @@ impl Config {
             short_key: short_str.into_bytes(),
             dev_tenant_id,
             dev_user_id,
+            cookie_samesite,
             voucher_auto_issue_enabled,
             mail_provider,
             mail_sender,
@@ -303,6 +320,7 @@ impl Config {
             ms_mail_from,
         };
 
+        cfg.validate_cookie_samesite()?;
         cfg.validate_mail_config()?;
         Ok(cfg)
     }
@@ -321,6 +339,7 @@ mod tests {
             short_key: vec![0; 32],
             dev_tenant_id: 1,
             dev_user_id: 1,
+            cookie_samesite: "strict".to_string(),
             voucher_auto_issue_enabled: false,
             mail_provider: "dry_run".to_string(),
             mail_sender: None,
@@ -384,5 +403,21 @@ mod tests {
         let dbg = format!("{:?}", cfg);
         assert!(!dbg.contains("super-secret-value-123"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_validate_cookie_samesite() {
+        let mut cfg = base_test_cfg();
+        assert_eq!(cfg.cookie_samesite, "strict");
+        assert!(cfg.validate_cookie_samesite().is_ok());
+
+        cfg.cookie_samesite = "lax".to_string();
+        assert!(cfg.validate_cookie_samesite().is_ok());
+
+        cfg.cookie_samesite = "none".to_string();
+        assert!(cfg.validate_cookie_samesite().is_err());
+
+        cfg.cookie_samesite = "invalid".to_string();
+        assert!(cfg.validate_cookie_samesite().is_err());
     }
 }

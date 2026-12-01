@@ -9,49 +9,57 @@ use time::Duration;
 
 use crate::crypto::{self, AdminSession};
 use crate::AppState;
-/// Helper: buat cookie yang kompatibel dengan HTTP (dev) dan HTTPS (prod)
-/// Di HTTP/dev: SameSite=Lax, Secure=false (agar cookie diterima browser)
-/// Di HTTPS/prod: SameSite=None, Secure=true (agar cross-origin request bisa kirim cookie)
+fn parse_same_site(val: &str) -> SameSite {
+    if val.eq_ignore_ascii_case("lax") {
+        SameSite::Lax
+    } else {
+        SameSite::Strict
+    }
+}
+
+/// Helper: buat cookie sesi admin/finance (HttpOnly, SameSite=Strict/Lax, Secure hanya non-dev)
 fn make_auth_cookie<'c>(
     name: &'c str,
     value: String,
     is_https: bool,
+    same_site: SameSite,
 ) -> Cookie<'c> {
-    if is_https {
-        Cookie::build((name, value))
-            .path("/")
-            .http_only(true)
-            .same_site(SameSite::None)
-            .secure(true)
-            .build()
-    } else {
-        Cookie::build((name, value))
-            .path("/")
-            .http_only(true)
-            .same_site(SameSite::Lax)
-            .secure(false)
-            .build()
-    }
+    Cookie::build((name, value))
+        .path("/")
+        .http_only(true)
+        .same_site(same_site)
+        .secure(is_https)
+        .build()
 }
 
-fn make_clear_cookie<'c>(name: &'c str, is_https: bool) -> Cookie<'c> {
-    if is_https {
-        Cookie::build((name, ""))
-            .path("/")
-            .http_only(true)
-            .max_age(Duration::seconds(-1))
-            .same_site(SameSite::None)
-            .secure(true)
-            .build()
-    } else {
-        Cookie::build((name, ""))
-            .path("/")
-            .http_only(true)
-            .max_age(Duration::seconds(-1))
-            .same_site(SameSite::Lax)
-            .secure(false)
-            .build()
-    }
+fn make_clear_cookie<'c>(name: &'c str, is_https: bool, same_site: SameSite) -> Cookie<'c> {
+    Cookie::build((name, ""))
+        .path("/")
+        .http_only(true)
+        .max_age(Duration::seconds(-1))
+        .same_site(same_site)
+        .secure(is_https)
+        .build()
+}
+
+fn make_oauth_state_cookie<'c>(value: String, is_https: bool) -> Cookie<'c> {
+    Cookie::build(("oauth_state", value))
+        .path("/")
+        .http_only(true)
+        .max_age(Duration::seconds(600))
+        .same_site(SameSite::Lax)
+        .secure(is_https)
+        .build()
+}
+
+fn make_clear_oauth_state_cookie<'c>(is_https: bool) -> Cookie<'c> {
+    Cookie::build(("oauth_state", ""))
+        .path("/")
+        .http_only(true)
+        .max_age(Duration::seconds(-1))
+        .same_site(SameSite::Lax)
+        .secure(is_https)
+        .build()
 }
 
 fn get_client_ip(headers: &axum::http::HeaderMap) -> String {
@@ -242,11 +250,11 @@ pub async fn handle_auth_login(
     };
     let token = crypto::encode_admin_session(&state.config.qr_key, &sess, exp_unix);
 
-    // Dev (HTTP): SameSite=Lax, Secure=false — Prod (HTTPS): SameSite=None, Secure=true
     let is_https = state.config.env != "dev";
+    let same_site = parse_same_site(&state.config.cookie_samesite);
     let updated_jar = jar
-        .add(make_auth_cookie(cookie_name, token, is_https))
-        .add(make_clear_cookie(opposing_cookie, is_https));
+        .add(make_auth_cookie(cookie_name, token, is_https, same_site))
+        .add(make_clear_cookie(opposing_cookie, is_https, same_site));
 
     Ok((
         updated_jar,
@@ -320,9 +328,10 @@ pub async fn handle_auth_logout(
     jar: CookieJar,
 ) -> (CookieJar, Json<serde_json::Value>) {
     let is_https = state.config.env != "dev";
+    let same_site = parse_same_site(&state.config.cookie_samesite);
     let updated_jar = jar
-        .add(make_clear_cookie(ADMIN_COOKIE, is_https))
-        .add(make_clear_cookie(FINANCE_COOKIE, is_https));
+        .add(make_clear_cookie(ADMIN_COOKIE, is_https, same_site))
+        .add(make_clear_cookie(FINANCE_COOKIE, is_https, same_site));
     (updated_jar, Json(serde_json::json!({ "ok": true })))
 }
 
@@ -386,24 +395,8 @@ pub async fn handle_microsoft_login(
         .append_pair("scope", "openid profile email User.Read")
         .append_pair("state", &state_param);
 
-    let is_https = proto == "https";
-    let state_cookie = if is_https {
-        Cookie::build(("oauth_state", state_param))
-            .path("/")
-            .http_only(true)
-            .max_age(Duration::seconds(600))
-            .same_site(SameSite::None)
-            .secure(true)
-            .build()
-    } else {
-        Cookie::build(("oauth_state", state_param))
-            .path("/")
-            .http_only(true)
-            .max_age(Duration::seconds(600))
-            .same_site(SameSite::Lax)
-            .secure(false)
-            .build()
-    };
+    let is_https = state.config.env != "dev";
+    let state_cookie = make_oauth_state_cookie(state_param, is_https);
 
     Ok((jar.add(state_cookie), axum::response::Redirect::temporary(auth_url.as_str())))
 }
@@ -641,14 +634,73 @@ pub async fn handle_microsoft_callback(
     };
     let token = crypto::encode_admin_session(&state.config.qr_key, &sess, exp_unix);
 
-    // Callback datang dari HTTPS (via Cloudflare Tunnel atau Azure), jadi selalu pakai Secure
-    // Tapi kita cek dari header proto juga
-    let is_https = proto == "https";
+    let is_https = state.config.env != "dev";
+    let same_site = parse_same_site(&state.config.cookie_samesite);
     let updated_jar = jar
-        .add(make_auth_cookie(cookie_name, token, is_https))
-        .add(make_clear_cookie(opposing_cookie, is_https))
-        .add(make_clear_cookie("oauth_state", is_https));
+        .add(make_auth_cookie(cookie_name, token, is_https, same_site))
+        .add(make_clear_cookie(opposing_cookie, is_https, same_site))
+        .add(make_clear_oauth_state_cookie(is_https));
 
     let target_page = if role == "admin" { "/admin" } else { "/finance" };
     Ok((updated_jar, axum::response::Redirect::temporary(target_page)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_auth_and_clear_cookie_attributes() {
+        assert_eq!(parse_same_site("strict"), SameSite::Strict);
+        assert_eq!(parse_same_site("LAX"), SameSite::Lax);
+
+        let dev_strict = make_auth_cookie(ADMIN_COOKIE, "tok".into(), false, SameSite::Strict).to_string();
+        assert!(dev_strict.contains("HttpOnly"));
+        assert!(dev_strict.contains("Path=/"));
+        assert!(dev_strict.contains("SameSite=Strict"));
+        assert!(!dev_strict.contains("Secure"));
+
+        let prod_strict = make_auth_cookie(FINANCE_COOKIE, "tok".into(), true, SameSite::Strict).to_string();
+        assert!(prod_strict.contains("HttpOnly"));
+        assert!(prod_strict.contains("Path=/"));
+        assert!(prod_strict.contains("SameSite=Strict"));
+        assert!(prod_strict.contains("Secure"));
+
+        let dev_lax_clear = make_clear_cookie(ADMIN_COOKIE, false, SameSite::Lax).to_string();
+        assert!(dev_lax_clear.contains("HttpOnly"));
+        assert!(dev_lax_clear.contains("SameSite=Lax"));
+        assert!(dev_lax_clear.contains("Max-Age=-1"));
+        assert!(!dev_lax_clear.contains("Secure"));
+
+        let prod_strict_clear = make_clear_cookie(FINANCE_COOKIE, true, SameSite::Strict).to_string();
+        assert!(prod_strict_clear.contains("HttpOnly"));
+        assert!(prod_strict_clear.contains("SameSite=Strict"));
+        assert!(prod_strict_clear.contains("Max-Age=-1"));
+        assert!(prod_strict_clear.contains("Secure"));
+    }
+
+    #[test]
+    fn test_oauth_state_cookie_always_lax_and_secure_only_non_dev() {
+        let dev_state = make_oauth_state_cookie("state-val".into(), false).to_string();
+        assert!(dev_state.contains("HttpOnly"));
+        assert!(dev_state.contains("Path=/"));
+        assert!(dev_state.contains("SameSite=Lax"));
+        assert!(!dev_state.contains("SameSite=Strict"));
+        assert!(!dev_state.contains("Secure"));
+
+        let prod_state = make_oauth_state_cookie("state-val".into(), true).to_string();
+        assert!(prod_state.contains("HttpOnly"));
+        assert!(prod_state.contains("SameSite=Lax"));
+        assert!(prod_state.contains("Secure"));
+
+        let dev_clear = make_clear_oauth_state_cookie(false).to_string();
+        assert!(dev_clear.contains("SameSite=Lax"));
+        assert!(dev_clear.contains("Max-Age=-1"));
+        assert!(!dev_clear.contains("Secure"));
+
+        let prod_clear = make_clear_oauth_state_cookie(true).to_string();
+        assert!(prod_clear.contains("SameSite=Lax"));
+        assert!(prod_clear.contains("Max-Age=-1"));
+        assert!(prod_clear.contains("Secure"));
+    }
 }

@@ -82,6 +82,7 @@ async fn get_test_pool_and_cfg() -> (PgPool, Config) {
         short_key: b"01234567890123456789012345678901".to_vec(),
         dev_tenant_id: 1,
         dev_user_id: 1,
+        cookie_samesite: "strict".to_string(),
         voucher_auto_issue_enabled: false,
         mail_provider: "dry_run".to_string(),
         mail_sender: Some("test@upitra.ac.id".to_string()),
@@ -3715,6 +3716,211 @@ async fn test_user_login_lockout_rules() -> Result<(), Box<dyn std::error::Error
     // Cleanup
     let _ = sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Fase 2 - Item 2: Atribut cookie sesi admin/finance (COOKIE_SAMESITE=strict|lax,
+// default strict), clear-cookie-nya, oauth_state tetap Lax, Secure hanya non-dev.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_auth_cookie_samesite_and_secure_attributes() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::routing::{get, post};
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::auth;
+    use voucher_kantin_backend::AppState;
+
+    let (pool, base_cfg) = get_test_pool_and_cfg().await;
+    db::ensure_user_lockout_migrations(&pool).await?;
+
+    let uid = unique_id();
+    let admin_username = format!("cookie_admin_{}", uid);
+    let finance_username = format!("cookie_finance_{}", uid);
+    let password_ok = "CookieTest#2026";
+    let password_hash = crypto::hash_password(password_ok)?;
+
+    let admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, $2, 'Cookie Admin', true) RETURNING id",
+    )
+    .bind(&admin_username)
+    .bind(&password_hash)
+    .fetch_one(&pool)
+    .await?;
+
+    let finance_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, $2, 'Cookie Finance', true) RETURNING id",
+    )
+    .bind(&finance_username)
+    .bind(&password_hash)
+    .fetch_one(&pool)
+    .await?;
+
+    let spawn_app = |env: &str, samesite: &str| {
+        let mut cfg = base_cfg.clone();
+        cfg.env = env.to_string();
+        cfg.cookie_samesite = samesite.to_string();
+        cfg.ms_client_id = Some("test-ms-client-id".to_string());
+        let state = Arc::new(AppState {
+            pool: pool.clone(),
+            config: cfg,
+            rate_limiter_code: RateLimiter::new(8, 60),
+            rate_limiter_pair: RateLimiter::new(8, 60),
+            rate_limiter_login: RateLimiter::new(50, 60),
+        });
+        axum::Router::new()
+            .route("/api/auth/login", post(auth::handle_auth_login))
+            .route("/api/auth/logout", post(auth::handle_auth_logout))
+            .route("/auth/microsoft", get(auth::handle_microsoft_login))
+            .with_state(state)
+    };
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    let find_cookie = |headers: &reqwest::header::HeaderMap, name: &str| -> String {
+        headers
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|s| s.starts_with(&format!("{}=", name)))
+            .unwrap_or_else(|| panic!("Set-Cookie '{}' tidak ditemukan di {:?}", name, headers))
+            .to_string()
+    };
+
+    // 1. Default strict + dev (HTTP): SameSite=Strict, HttpOnly, TIDAK ada Secure; oauth_state tetap Lax
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = spawn_app("dev", "strict");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let res_login = client
+            .post(format!("http://{}/api/auth/login", addr))
+            .json(&serde_json::json!({
+                "role": "admin",
+                "email": admin_username,
+                "password": password_ok,
+            }))
+            .send()
+            .await?;
+        assert_eq!(res_login.status(), reqwest::StatusCode::OK);
+        let admin_c = find_cookie(res_login.headers(), "admin_sess");
+        let fin_clear = find_cookie(res_login.headers(), "finance_sess");
+        assert!(admin_c.contains("HttpOnly"));
+        assert!(admin_c.contains("SameSite=Strict"));
+        assert!(!admin_c.contains("Secure"));
+        assert!(fin_clear.contains("HttpOnly"));
+        assert!(fin_clear.contains("SameSite=Strict"));
+        assert!(fin_clear.contains("Max-Age=-1"));
+        assert!(!fin_clear.contains("Secure"));
+
+        let res_logout = client
+            .post(format!("http://{}/api/auth/logout", addr))
+            .send()
+            .await?;
+        assert_eq!(res_logout.status(), reqwest::StatusCode::OK);
+        let adm_out = find_cookie(res_logout.headers(), "admin_sess");
+        let fin_out = find_cookie(res_logout.headers(), "finance_sess");
+        assert!(adm_out.contains("SameSite=Strict") && adm_out.contains("Max-Age=-1") && !adm_out.contains("Secure"));
+        assert!(fin_out.contains("SameSite=Strict") && fin_out.contains("Max-Age=-1") && !fin_out.contains("Secure"));
+
+        let res_ms = client
+            .get(format!("http://{}/auth/microsoft?role=admin", addr))
+            .send()
+            .await?;
+        assert_eq!(res_ms.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        let oauth_c = find_cookie(res_ms.headers(), "oauth_state");
+        assert!(oauth_c.contains("HttpOnly"));
+        assert!(oauth_c.contains("SameSite=Lax"));
+        assert!(!oauth_c.contains("SameSite=Strict"));
+        assert!(!oauth_c.contains("Secure"));
+
+        srv.abort();
+    }
+
+    // 2. Non-dev (prod) + strict: SameSite=Strict + Secure untuk sesi & clear-cookie; oauth_state tetap Lax + Secure
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = spawn_app("prod", "strict");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let res_login = client
+            .post(format!("http://{}/api/auth/login", addr))
+            .json(&serde_json::json!({
+                "role": "finance",
+                "email": finance_username,
+                "password": password_ok,
+            }))
+            .send()
+            .await?;
+        assert_eq!(res_login.status(), reqwest::StatusCode::OK);
+        let fin_c = find_cookie(res_login.headers(), "finance_sess");
+        let adm_clear = find_cookie(res_login.headers(), "admin_sess");
+        assert!(fin_c.contains("HttpOnly") && fin_c.contains("SameSite=Strict") && fin_c.contains("Secure"));
+        assert!(adm_clear.contains("HttpOnly") && adm_clear.contains("SameSite=Strict") && adm_clear.contains("Secure") && adm_clear.contains("Max-Age=-1"));
+
+        let res_logout = client
+            .post(format!("http://{}/api/auth/logout", addr))
+            .send()
+            .await?;
+        let adm_out = find_cookie(res_logout.headers(), "admin_sess");
+        let fin_out = find_cookie(res_logout.headers(), "finance_sess");
+        assert!(adm_out.contains("SameSite=Strict") && adm_out.contains("Secure") && adm_out.contains("Max-Age=-1"));
+        assert!(fin_out.contains("SameSite=Strict") && fin_out.contains("Secure") && fin_out.contains("Max-Age=-1"));
+
+        let res_ms = client
+            .get(format!("http://{}/auth/microsoft?role=finance", addr))
+            .send()
+            .await?;
+        assert_eq!(res_ms.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        let oauth_c = find_cookie(res_ms.headers(), "oauth_state");
+        assert!(oauth_c.contains("HttpOnly"));
+        assert!(oauth_c.contains("SameSite=Lax"));
+        assert!(!oauth_c.contains("SameSite=Strict"));
+        assert!(oauth_c.contains("Secure"));
+
+        srv.abort();
+    }
+
+    // 3. COOKIE_SAMESITE=lax + prod: cookie sesi & clear-cookie menjadi SameSite=Lax + Secure
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = spawn_app("prod", "lax");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let res_login = client
+            .post(format!("http://{}/api/auth/login", addr))
+            .json(&serde_json::json!({
+                "role": "admin",
+                "email": admin_username,
+                "password": password_ok,
+            }))
+            .send()
+            .await?;
+        assert_eq!(res_login.status(), reqwest::StatusCode::OK);
+        let admin_c = find_cookie(res_login.headers(), "admin_sess");
+        let fin_clear = find_cookie(res_login.headers(), "finance_sess");
+        assert!(admin_c.contains("HttpOnly") && admin_c.contains("SameSite=Lax") && admin_c.contains("Secure"));
+        assert!(fin_clear.contains("HttpOnly") && fin_clear.contains("SameSite=Lax") && fin_clear.contains("Secure") && fin_clear.contains("Max-Age=-1"));
+
+        srv.abort();
+    }
+
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(&[admin_id, finance_id])
         .execute(&pool)
         .await;
 
