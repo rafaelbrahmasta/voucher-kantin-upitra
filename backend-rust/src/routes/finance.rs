@@ -293,13 +293,25 @@ pub fn parse_strict_date(date_str: &str) -> Result<chrono::NaiveDate, ClaimError
     Ok(d)
 }
 
-/// C1: Logika klaim pencairan diekstrak menjadi fungsi mandiri yang bisa dipanggil tes
+/// C1: Logika klaim pencairan diekstrak menjadi fungsi mandiri yang bisa dipanggil tes.
 pub async fn claim_payout(
     pool: &sqlx::PgPool,
     tenant_id: i64,
     claim_date: chrono::NaiveDate,
     user_id: i64,
     now_wib: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<ClaimResult, ClaimError> {
+    claim_payout_with_ip(pool, tenant_id, claim_date, user_id, now_wib, None).await
+}
+
+/// Sama seperti `claim_payout`, tetapi mencatat IP pemanggil pada audit_log.
+pub async fn claim_payout_with_ip(
+    pool: &sqlx::PgPool,
+    tenant_id: i64,
+    claim_date: chrono::NaiveDate,
+    user_id: i64,
+    now_wib: chrono::DateTime<chrono::FixedOffset>,
+    client_ip: Option<&str>,
 ) -> Result<ClaimResult, ClaimError> {
     use sqlx::Row;
 
@@ -330,19 +342,24 @@ pub async fn claim_payout(
         return Err(ClaimError::TenantNotFound);
     }
 
-    // 2. Kunci baris settlement jika ada dan cek apakah sudah lunas (status = paid)
+    // 2. Kunci baris settlement jika ada dan cek status klaim (paid / sudah punya payout pending)
     // B3: Penanganan eksplisit, error DB dibubbling up dan transaksi dirollback!
-    let check_sql = "SELECT status::text AS status FROM settlements WHERE tenant_id = $1 AND business_date = $2 FOR UPDATE";
-    let settlement_opt: Option<(String,)> = sqlx::query_as(check_sql)
+    let check_sql = "SELECT status::text AS status, payout_id FROM settlements WHERE tenant_id = $1 AND business_date = $2 FOR UPDATE";
+    let settlement_opt: Option<(String, Option<i64>)> = sqlx::query_as(check_sql)
         .bind(tenant_id)
         .bind(claim_date)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| ClaimError::DbError(format!("Gagal memeriksa status settlement: {}", e)))?;
 
-    if let Some((status,)) = settlement_opt {
+    if let Some((status, payout_id)) = settlement_opt {
         if status == "paid" {
             return Err(ClaimError::AlreadyPaid);
+        }
+        if payout_id.is_some() {
+            return Err(ClaimError::Conflict(
+                "Pencairan untuk stan dan tanggal ini sudah dibuat dan masih menunggu konfirmasi.".to_string(),
+            ));
         }
     }
 
@@ -372,14 +389,21 @@ pub async fn claim_payout(
     let amount: i64 = voucher_rows.iter().map(|(_, a)| *a as i64).sum();
     let voucher_ids: Vec<i64> = voucher_rows.into_iter().map(|(id, _)| id).collect();
 
-    // 4. Buat catatan di tabel payouts
-    // B1: receipt_no dari parsed claim_date
-    let receipt_no = format!("PAY-{}-{}", claim_date.format("%Y%m%d"), tenant_id);
+    // 4. Buat catatan payout berstatus 'pending'.
+    //    Nomor kwitansi: KW-YYYYMMDD-XXX dengan tanggal HARI INI (WIB) dan counter
+    //    atomik per tanggal di dalam transaksi yang sama.
+    let receipt_date = now_wib.date_naive();
+    let receipt_seq: i32 = sqlx::query_scalar("SELECT next_payout_receipt_seq($1)")
+        .bind(receipt_date)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| ClaimError::DbError(format!("Gagal mengambil nomor urut kwitansi: {}", e)))?;
+    let receipt_no = format!("KW-{}-{:03}", receipt_date.format("%Y%m%d"), receipt_seq);
 
     // B2: Hapus ON CONFLICT DO UPDATE. Gunakan INSERT biasa; unique violation (23505) -> 409 Conflict.
     let ins_payout_sql = r#"
         INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by)
-        VALUES ($1, $2, $3, 'transferred'::payout_status, $4)
+        VALUES ($1, $2, $3, 'pending'::payout_status, $4)
         RETURNING id
     "#;
 
@@ -393,7 +417,12 @@ pub async fn claim_payout(
     {
         Ok(r) => r,
         Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
-            return Err(ClaimError::Conflict("Pencairan untuk stan dan tanggal ini sudah tercatat.".to_string()));
+            let msg = if db_err.constraint() == Some("payouts_one_pending_idx") {
+                "Masih ada payout pending untuk stan ini. Konfirmasi atau batalkan payout tersebut terlebih dahulu.".to_string()
+            } else {
+                "Pencairan untuk stan dan tanggal ini sudah tercatat.".to_string()
+            };
+            return Err(ClaimError::Conflict(msg));
         }
         Err(e) => {
             return Err(ClaimError::DbError(format!("Gagal mencatat payout: {}", e)));
@@ -402,26 +431,38 @@ pub async fn claim_payout(
 
     let payout_id: i64 = payout_row.get("id");
 
-    // 5. Upsert ke tabel settlements
+    // 5. Upsert settlement. Status tetap 'ready' sampai payout dikonfirmasi.
+    //    Update bersyarat + unique pending index mencegah dua klaim menggantung.
     let upsert_settlement_sql = r#"
         INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id, closed_at)
-        VALUES ($1, $2, $3, $4, 'paid'::settlement_status, $5, now())
+        VALUES ($1, $2, $3, $4, 'ready'::settlement_status, $5, now())
         ON CONFLICT (tenant_id, business_date)
-        DO UPDATE SET status = 'paid'::settlement_status, voucher_count = EXCLUDED.voucher_count, total_amount = EXCLUDED.total_amount, payout_id = EXCLUDED.payout_id, closed_at = now()
+        DO UPDATE SET voucher_count = EXCLUDED.voucher_count,
+                      total_amount = EXCLUDED.total_amount,
+                      payout_id = EXCLUDED.payout_id,
+                      status = 'ready'::settlement_status,
+                      closed_at = now()
+        WHERE settlements.status = 'ready' AND settlements.payout_id IS NULL
         RETURNING id
     "#;
 
-    let settlement_row = sqlx::query(upsert_settlement_sql)
+    let settlement_row: Option<(i64,)> = sqlx::query_as(upsert_settlement_sql)
         .bind(tenant_id)
         .bind(claim_date)
         .bind(count as i32)
         .bind(amount as i32)
         .bind(payout_id)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| ClaimError::DbError(format!("Gagal mencatat settlement: {}", e)))?;
 
-    let settlement_id: i64 = settlement_row.get("id");
+    let settlement_id: i64 = settlement_row
+        .map(|(id,)| id)
+        .ok_or_else(|| {
+            ClaimError::Conflict(
+                "Settlement untuk stan dan tanggal ini sudah terhubung ke payout lain.".to_string(),
+            )
+        })?;
 
     // 6. Hubungkan seluruh voucher yang dikunci tadi ke settlement_id ini
     let upd_vouchers_sql = r#"
@@ -435,6 +476,27 @@ pub async fn claim_payout(
         .execute(&mut *tx)
         .await
         .map_err(|e| ClaimError::DbError(format!("Gagal menghubungkan voucher ke settlement: {}", e)))?;
+
+    // 7. Audit sebagai langkah TERAKHIR sebelum commit (satu transaksi atomik).
+    crate::db::write_audit_log_tx(
+        &mut tx,
+        Some(user_id),
+        "PAYOUT_CLAIM",
+        None,
+        serde_json::json!({
+            "tenant_id": tenant_id,
+            "business_date": claim_date.to_string(),
+            "receipt_no": receipt_no,
+            "payout_id": payout_id,
+            "settlement_id": settlement_id,
+            "voucher_count": count,
+            "total_amount": amount,
+        }),
+        Some("Pencairan dana klaim kasir stan kantin (pending)"),
+        client_ip,
+    )
+    .await
+    .map_err(|e| ClaimError::DbError(format!("Gagal mencatat audit klaim: {}", e)))?;
 
     // Commit transaksi
     tx.commit().await.map_err(|e| {
@@ -488,30 +550,17 @@ pub async fn handle_finance_payout_claim(
     let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
     let now_wib = chrono::Utc::now().with_timezone(&wib);
 
-    // C1: Panggil fungsi inti klaim pencairan
-    let res = claim_payout(&state.pool, payload.tenant_id, claim_date, current_user_id, now_wib)
-        .await
-        .map_err(|e| e.to_status_and_json())?;
-
-    // Catat jejak audit finansial (T-3)
-    let _ = crate::db::write_audit_log(
+    // C1: Panggil fungsi inti klaim pencairan (audit ditulis di dalam transaksi yang sama)
+    let res = claim_payout_with_ip(
         &state.pool,
-        Some(current_user_id),
-        "PAYOUT_CLAIM",
-        None,
-        serde_json::json!({
-            "tenant_id": payload.tenant_id,
-            "business_date": claim_date.to_string(),
-            "receipt_no": res.receipt_no,
-            "payout_id": res.payout_id,
-            "settlement_id": res.settlement_id,
-            "voucher_count": res.count,
-            "total_amount": res.amount,
-        }),
-        Some("Pencairan dana klaim kasir stan kantin"),
+        payload.tenant_id,
+        claim_date,
+        current_user_id,
+        now_wib,
         Some(&client_ip),
     )
-    .await;
+    .await
+    .map_err(|e| e.to_status_and_json())?;
 
     Ok(Json(serde_json::json!({
         "ok": true,

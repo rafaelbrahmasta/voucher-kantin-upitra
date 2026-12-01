@@ -689,6 +689,15 @@ async fn test_c4_5_claim_payout_cutoff_rules() -> Result<(), Box<dyn std::error:
     let ok_yesterday = claim_payout(&pool, tenant_id, yesterday, finance_user_id, now_10_00).await;
     assert!(ok_yesterday.is_ok(), "Pencairan kemarin harus berhasil: {:?}", ok_yesterday.err());
 
+    // Model baru: hanya boleh ada satu payout pending per tenant. Batalkan payout
+    // pending kemarin agar klaim tanggal berikutnya bisa diuji.
+    sqlx::query(
+        "UPDATE payouts SET status = 'cancelled'::payout_status, cancelled_reason = 'uji cutoff' WHERE tenant_id = $1 AND status = 'pending'",
+    )
+    .bind(tenant_id)
+    .execute(&pool)
+    .await?;
+
     // 5d: Hari ini setelah 16:00 WIB (misal 17:00) -> BERHASIL
     let ok_today = claim_payout(&pool, tenant_id, today, finance_user_id, now_17_00).await;
     assert!(ok_today.is_ok(), "Pencairan hari ini setelah 16:00 harus berhasil: {:?}", ok_today.err());
@@ -795,7 +804,7 @@ async fn test_c4_6_concurrent_claim_race_condition() -> Result<(), Box<dyn std::
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// C4.7: receipt_no berformat PAY-YYYYMMDD-<tenant_id>; input "2026-1-5" ditolak.
+// C4.7: receipt_no berformat KW-YYYYMMDD-XXX (tanggal hari ini WIB); input "2026-1-5" ditolak.
 // ─────────────────────────────────────────────────────────────────────────────
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
@@ -817,7 +826,7 @@ async fn test_c4_7_receipt_no_format_and_strict_date_parsing() -> Result<(), Box
     let claim_date = parse_strict_date(valid_date_str)?;
     assert_eq!(claim_date, NaiveDate::from_ymd_opt(2026, 1, 5).unwrap());
 
-    // 3. Verifikasi receipt_no berformat PAY-YYYYMMDD-<tenant_id>
+    // 3. Verifikasi receipt_no berformat KW-YYYYMMDD-XXX (tanggal hari ini WIB)
     let tenant_id: i64 = sqlx::query_scalar(
         "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'K7', 'Owner 7', 'BCA', '777', true) RETURNING id"
     )
@@ -862,8 +871,39 @@ async fn test_c4_7_receipt_no_format_and_strict_date_parsing() -> Result<(), Box
     .await?;
 
     let claim_res = claim_payout(&pool, tenant_id, claim_date, finance_user_id, now_wib).await?;
-    let expected_receipt = format!("PAY-20260105-{}", tenant_id);
-    assert_eq!(claim_res.receipt_no, expected_receipt, "Format receipt_no harus PAY-YYYYMMDD-<tenant_id>");
+
+    let today_wib = now_wib.date_naive();
+    let expected_prefix = format!("KW-{}-", today_wib.format("%Y%m%d"));
+    assert!(
+        claim_res.receipt_no.starts_with(&expected_prefix),
+        "receipt_no harus berawalan {} tetapi: {}",
+        expected_prefix,
+        claim_res.receipt_no
+    );
+    let seq_str = claim_res
+        .receipt_no
+        .strip_prefix(&expected_prefix)
+        .expect("prefix receipt_no harus valid");
+    assert_eq!(seq_str.len(), 3, "Nomor urut harus 3 digit (XXX)");
+    let seq_num: u32 = seq_str.parse().expect("Nomor urut harus numerik");
+    assert!(seq_num >= 1, "Nomor urut dimulai dari 001");
+
+    let payout_status: String =
+        sqlx::query_scalar("SELECT status::text FROM payouts WHERE id = $1")
+            .bind(claim_res.payout_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(payout_status, "pending", "Payout hasil klaim harus berstatus pending");
+
+    let settlement_status: String =
+        sqlx::query_scalar("SELECT status::text FROM settlements WHERE id = $1")
+            .bind(claim_res.settlement_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        settlement_status, "ready",
+        "Settlement belum boleh paid sebelum payout dikonfirmasi"
+    );
 
     // Cleanup
     let _ = sqlx::query("DELETE FROM vouchers WHERE id = $1").bind(v_id).execute(&pool).await;
@@ -966,11 +1006,15 @@ async fn test_c4_8_vouchers_scanned_after_settlement_excluded() -> Result<(), Bo
     .fetch_one(&pool)
     .await?;
 
-    // Klaim kedua pada tanggal yang sama harus ditolak (AlreadyPaid) karena tanggal tersebut sudah lunas
+    // Klaim kedua pada tanggal yang sama harus ditolak karena settlement sudah
+    // terhubung ke payout pending (menunggu konfirmasi).
     let claim2 = claim_payout(&pool, tenant_id, yesterday, finance_user_id, now_wib).await;
     match claim2 {
-        Err(ClaimError::AlreadyPaid) => {}
-        other => panic!("Klaim susulan harus ditolak dengan AlreadyPaid, namun hasil: {:?}", other),
+        Err(ClaimError::AlreadyPaid) | Err(ClaimError::Conflict(_)) => {}
+        other => panic!(
+            "Klaim susulan harus ditolak (AlreadyPaid/Conflict), namun hasil: {:?}",
+            other
+        ),
     }
 
     // Pastikan voucher 2 tetap memiliki settlement_id NULL (tidak ikut termakan/tertimpa)
