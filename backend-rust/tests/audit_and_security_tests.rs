@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use voucher_kantin_backend::close_day::run_close_day;
 use voucher_kantin_backend::config::Config;
 use voucher_kantin_backend::crypto;
 use voucher_kantin_backend::db::{self, scan_by_token_hash};
@@ -2770,6 +2771,370 @@ async fn test_payout_confirm_dispute_pending_endpoints(
         .await;
     let _ = sqlx::query("DELETE FROM tenants WHERE id = ANY($1)")
         .bind(&[tenant_a, tenant_b, tenant_c, tenant_d])
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Close-day: settlement per tenant, idempotent, tidak menyentuh settlement
+// paid/punya payout, serta claim_payout tetap berhasil setelah close-day.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_close_day_settlements_idempotent_protected_and_claimable(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let business_date = NaiveDate::from_ymd_opt(2019, 7, 15).unwrap();
+
+    let finance_user_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO users (microsoft_oid, display_name, role)
+        VALUES (gen_random_uuid(), 'Finance Close Day', 'finance')
+        RETURNING id
+        "#,
+    )
+    .fetch_one(&pool)
+    .await?;
+
+    let tenant_a: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'CD-A', 'Owner A', 'BCA', '111', true) RETURNING id",
+    )
+    .bind(format!("Stan Close Day A {}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let tenant_b: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'CD-B', 'Owner B', 'BCA', '222', true) RETURNING id",
+    )
+    .bind(format!("Stan Close Day B {}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let tenant_paid: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'CD-P', 'Owner P', 'BCA', '333', true) RETURNING id",
+    )
+    .bind(format!("Stan Close Day Paid {}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let tenant_payout: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'CD-Q', 'Owner Q', 'BCA', '444', true) RETURNING id",
+    )
+    .bind(format!("Stan Close Day Payout {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_a1: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'CD A1', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("CD-A1-{}", uid))
+    .bind(format!("cd_a1_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+    let staff_a2: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'CD A2', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("CD-A2-{}", uid))
+    .bind(format!("cd_a2_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+    let staff_a3: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'CD A3', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("CD-A3-{}", uid))
+    .bind(format!("cd_a3_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+    let staff_b1: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'CD B1', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("CD-B1-{}", uid))
+    .bind(format!("cd_b1_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+    let staff_paid: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'CD P1', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("CD-P1-{}", uid))
+    .bind(format!("cd_p1_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+    let staff_payout: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'CD Q1', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("CD-Q1-{}", uid))
+    .bind(format!("cd_q1_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let insert_used = |staff_id: i64, tenant_id: i64, tag: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                r#"
+                INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status, used_by_tenant_id, scanned_by_user_id, used_at)
+                VALUES ($1, $2, 5000, $3, $4, now() - interval '2 days', now() - interval '1 day', 'used', $5, $6, now() - interval '1 day')
+                RETURNING id
+                "#,
+            )
+            .bind(staff_id)
+            .bind(business_date)
+            .bind(crypto::hash_token(&format!("{}_token", tag)))
+            .bind(crypto::hash_token(&format!("{}_short", tag)))
+            .bind(tenant_id)
+            .bind(finance_user_id)
+            .fetch_one(&pool)
+            .await
+        }
+    };
+
+    let v_a1 = insert_used(staff_a1, tenant_a, format!("cd_a1_{}", uid)).await?;
+    let v_a2 = insert_used(staff_a2, tenant_a, format!("cd_a2_{}", uid)).await?;
+    let v_b1 = insert_used(staff_b1, tenant_b, format!("cd_b1_{}", uid)).await?;
+    let v_paid = insert_used(staff_paid, tenant_paid, format!("cd_p1_{}", uid)).await?;
+    let v_payout = insert_used(staff_payout, tenant_payout, format!("cd_q1_{}", uid)).await?;
+
+    let v_issued: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status)
+        VALUES ($1, $2, 5000, $3, $4, now() - interval '1 hour', now() + interval '1 hour', 'issued')
+        RETURNING id
+        "#,
+    )
+    .bind(staff_a3)
+    .bind(business_date)
+    .bind(crypto::hash_token(&format!("cd_a3_{}_token", uid)))
+    .bind(crypto::hash_token(&format!("cd_a3_{}_short", uid)))
+    .fetch_one(&pool)
+    .await?;
+
+    let payout_paid: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by) VALUES (NULL, $1, 5000, 'pending'::payout_status, $2) RETURNING id",
+    )
+    .bind(tenant_paid)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+    let payout_ready: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by) VALUES (NULL, $1, 5000, 'pending'::payout_status, $2) RETURNING id",
+    )
+    .bind(tenant_payout)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let settlement_paid: i64 = sqlx::query_scalar(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, $2, 7, 9999, 'paid'::settlement_status, $3) RETURNING id",
+    )
+    .bind(tenant_paid)
+    .bind(business_date)
+    .bind(payout_paid)
+    .fetch_one(&pool)
+    .await?;
+    let settlement_ready_payout: i64 = sqlx::query_scalar(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, $2, 3, 1500, 'ready'::settlement_status, $3) RETURNING id",
+    )
+    .bind(tenant_payout)
+    .bind(business_date)
+    .bind(payout_ready)
+    .fetch_one(&pool)
+    .await?;
+
+    sqlx::query("UPDATE vouchers SET settlement_id = $1 WHERE id = $2")
+        .bind(settlement_paid)
+        .bind(v_paid)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE vouchers SET settlement_id = $1 WHERE id = $2")
+        .bind(settlement_ready_payout)
+        .bind(v_payout)
+        .execute(&pool)
+        .await?;
+
+    let first = run_close_day(&pool, Some(business_date)).await?;
+    assert!(first.expired_count >= 1, "Voucher issued harus menjadi expired");
+    assert!(first.settlement_count >= 2, "Harus ada settlement untuk tenant A dan B");
+
+    let issued_status: String =
+        sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+            .bind(v_issued)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(issued_status, "expired");
+
+    let settlement_a: i64 = sqlx::query_scalar(
+        "SELECT id FROM settlements WHERE tenant_id = $1 AND business_date = $2",
+    )
+    .bind(tenant_a)
+    .bind(business_date)
+    .fetch_one(&pool)
+    .await?;
+    let (status_a, payout_a, count_a, amount_a): (String, Option<i64>, i32, i32) =
+        sqlx::query_as("SELECT status::text, payout_id, voucher_count, total_amount FROM settlements WHERE id = $1")
+            .bind(settlement_a)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(status_a, "ready");
+    assert!(payout_a.is_none(), "Settlement hasil close-day belum punya payout");
+    assert_eq!(count_a, 2, "Tenant A punya 2 voucher used");
+    assert_eq!(amount_a, 10000);
+
+    let settlement_b: i64 = sqlx::query_scalar(
+        "SELECT id FROM settlements WHERE tenant_id = $1 AND business_date = $2",
+    )
+    .bind(tenant_b)
+    .bind(business_date)
+    .fetch_one(&pool)
+    .await?;
+    let (status_b, count_b, amount_b): (String, i32, i32) = sqlx::query_as(
+        "SELECT status::text, voucher_count, total_amount FROM settlements WHERE id = $1",
+    )
+    .bind(settlement_b)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(status_b, "ready");
+    assert_eq!(count_b, 1);
+    assert_eq!(amount_b, 5000);
+
+    let linked_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM vouchers WHERE id = ANY($1) AND settlement_id = $2",
+    )
+    .bind(&[v_a1, v_a2])
+    .bind(settlement_a)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(linked_a, 2, "Semua voucher used tenant A harus ter-link ke settlement A");
+    let linked_b: Option<i64> =
+        sqlx::query_scalar("SELECT settlement_id FROM vouchers WHERE id = $1")
+            .bind(v_b1)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(linked_b, Some(settlement_b), "Voucher tenant B harus ter-link ke settlement B");
+
+    let (paid_status, paid_payout, paid_count, paid_amount): (String, Option<i64>, i32, i32) =
+        sqlx::query_as("SELECT status::text, payout_id, voucher_count, total_amount FROM settlements WHERE id = $1")
+            .bind(settlement_paid)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(paid_status, "paid");
+    assert_eq!(paid_payout, Some(payout_paid));
+    assert_eq!(paid_count, 7, "Settlement paid tidak boleh diubah");
+    assert_eq!(paid_amount, 9999, "Settlement paid tidak boleh diubah");
+    let paid_voucher_settlement: Option<i64> =
+        sqlx::query_scalar("SELECT settlement_id FROM vouchers WHERE id = $1")
+            .bind(v_paid)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(paid_voucher_settlement, Some(settlement_paid));
+
+    let (ready_status, ready_payout, ready_count, ready_amount): (String, Option<i64>, i32, i32) =
+        sqlx::query_as("SELECT status::text, payout_id, voucher_count, total_amount FROM settlements WHERE id = $1")
+            .bind(settlement_ready_payout)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(ready_status, "ready");
+    assert_eq!(ready_payout, Some(payout_ready));
+    assert_eq!(ready_count, 3, "Settlement yang sudah punya payout tidak boleh diubah");
+    assert_eq!(ready_amount, 1500, "Settlement yang sudah punya payout tidak boleh diubah");
+    let payout_voucher_settlement: Option<i64> =
+        sqlx::query_scalar("SELECT settlement_id FROM vouchers WHERE id = $1")
+            .bind(v_payout)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(payout_voucher_settlement, Some(settlement_ready_payout));
+
+    // Idempotent: jalankan ulang pada tanggal yang sama.
+    let second = run_close_day(&pool, Some(business_date)).await?;
+    assert!(second.expired_count == 0, "Tidak ada lagi voucher issued untuk di-expire");
+
+    let count_settlement_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM settlements WHERE tenant_id = $1 AND business_date = $2",
+    )
+    .bind(tenant_a)
+    .bind(business_date)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(count_settlement_a, 1, "Close-day ulang tidak boleh menggandakan settlement");
+
+    let (status_a2, payout_a2, count_a2, amount_a2): (String, Option<i64>, i32, i32) =
+        sqlx::query_as("SELECT status::text, payout_id, voucher_count, total_amount FROM settlements WHERE id = $1")
+            .bind(settlement_a)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(status_a2, "ready");
+    assert!(payout_a2.is_none());
+    assert_eq!(count_a2, 2);
+    assert_eq!(amount_a2, 10000);
+
+    let (paid_status2, paid_payout2, paid_count2, paid_amount2): (String, Option<i64>, i32, i32) =
+        sqlx::query_as("SELECT status::text, payout_id, voucher_count, total_amount FROM settlements WHERE id = $1")
+            .bind(settlement_paid)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        (paid_status2.as_str(), paid_payout2, paid_count2, paid_amount2),
+        ("paid", Some(payout_paid), 7, 9999)
+    );
+
+    let (ready_status2, ready_payout2, ready_count2, ready_amount2): (String, Option<i64>, i32, i32) =
+        sqlx::query_as("SELECT status::text, payout_id, voucher_count, total_amount FROM settlements WHERE id = $1")
+            .bind(settlement_ready_payout)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        (ready_status2.as_str(), ready_payout2, ready_count2, ready_amount2),
+        ("ready", Some(payout_ready), 3, 1500)
+    );
+
+    // claim_payout harus menerima voucher yang sudah ter-link ke settlement ready tanpa payout.
+    let claim = claim_payout(
+        &pool,
+        tenant_a,
+        business_date,
+        finance_user_id,
+        chrono::Utc::now().with_timezone(&wib),
+    )
+    .await?;
+    assert_eq!(claim.settlement_id, settlement_a);
+    assert_eq!(claim.count, 2);
+    assert_eq!(claim.amount, 10000);
+
+    let (claimed_settlement_payout, claimed_settlement_status): (Option<i64>, String) =
+        sqlx::query_as("SELECT payout_id, status::text FROM settlements WHERE id = $1")
+            .bind(settlement_a)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(claimed_settlement_payout, Some(claim.payout_id));
+    assert_eq!(claimed_settlement_status, "ready");
+
+    // Cleanup
+    let all_vouchers = [v_a1, v_a2, v_issued, v_b1, v_paid, v_payout];
+    let all_staff = [staff_a1, staff_a2, staff_a3, staff_b1, staff_paid, staff_payout];
+    let all_tenants = [tenant_a, tenant_b, tenant_paid, tenant_payout];
+
+    let _ = sqlx::query("DELETE FROM vouchers WHERE id = ANY($1)")
+        .bind(&all_vouchers)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM settlements WHERE tenant_id = ANY($1)")
+        .bind(&all_tenants)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = ANY($1)")
+        .bind(&all_tenants)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(finance_user_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = ANY($1)")
+        .bind(&all_staff)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = ANY($1)")
+        .bind(&all_tenants)
         .execute(&pool)
         .await;
 

@@ -1034,6 +1034,26 @@ pub async fn auto_expire_vouchers(pool: &PgPool) -> Result<u64, sqlx::Error> {
     Ok(res.rows_affected())
 }
 
+/// Varian transaksional + berbasis tanggal WIB untuk job close-day.
+/// Menandai SEMUA voucher `issued` pada tanggal bisnis tersebut menjadi `expired`,
+/// dalam transaksi pemanggil agar atomik bersama pembuatan settlement.
+pub async fn auto_expire_vouchers_for_date_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    business_date: NaiveDate,
+) -> Result<u64, sqlx::Error> {
+    let sql = r#"
+        UPDATE vouchers
+        SET status = 'expired'
+        WHERE voucher_date = $1
+          AND status = 'issued'
+    "#;
+    let res = sqlx::query(sql)
+        .bind(business_date)
+        .execute(&mut **tx)
+        .await?;
+    Ok(res.rows_affected())
+}
+
 // ── Laporan Hari Ini (Kasir) ──────────────────────────────────────
 
 pub async fn get_tenant_today_stats(pool: &PgPool, tenant_id: i64) -> Result<TodayData, sqlx::Error> {

@@ -1,3 +1,4 @@
+pub mod close_day;
 pub mod config;
 pub mod crypto;
 pub mod db;

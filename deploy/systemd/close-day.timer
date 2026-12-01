@@ -1,0 +1,9 @@
+[Unit]
+Description=Jadwal penutupan harian (Senin-Jumat 16.05 WIB)
+
+[Timer]
+OnCalendar=Mon..Fri 16:05 Asia/Jakarta
+Persistent=true
+
+[Install]
+WantedBy=timers.target
