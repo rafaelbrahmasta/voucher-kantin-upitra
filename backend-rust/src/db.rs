@@ -154,7 +154,22 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
 
     ensure_outbox_and_auto_issue_migrations(pool).await?;
     ensure_payout_workflow_migrations(pool).await?;
+    ensure_user_lockout_migrations(pool).await?;
 
+    Ok(())
+}
+
+/// Pastikan kolom lockout akun pengguna (`failed_logins`, `locked_until`) tersedia.
+/// Idempotent; aman dijalankan berulang pada database berisi data.
+pub async fn ensure_user_lockout_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_logins smallint NOT NULL DEFAULT 0;",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS locked_until timestamptz;")
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -979,6 +994,20 @@ pub async fn verify_user_login(
     identifier: &str,
     password: &str,
 ) -> Result<User, String> {
+    const GENERIC_AUTH_ERR: &str = "Username atau password salah";
+    const SERVER_ERR: &str = "Terjadi kesalahan pada server. Silakan coba lagi.";
+
+    #[derive(sqlx::FromRow)]
+    struct LoginUserRow {
+        id: i64,
+        role: String,
+        username: Option<String>,
+        password_hash: Option<String>,
+        display_name: String,
+        is_active: bool,
+        is_locked: bool,
+    }
+
     let id_clean = identifier.trim();
 
     // Tolak username kosong — mencegah login tanpa identifier
@@ -991,7 +1020,8 @@ pub async fn verify_user_login(
 
     // Query TANPA fallback "OR $2 = ''" — identifier harus cocok persis
     let sql = r#"
-        SELECT id, role::text AS role, username, password_hash, display_name, is_active
+        SELECT id, role::text AS role, username, password_hash, display_name, is_active,
+               (locked_until IS NOT NULL AND locked_until > now()) AS is_locked
         FROM users
         WHERE role::text = $1
           AND (LOWER(username) = LOWER($2) OR LOWER(display_name) = LOWER($2))
@@ -999,26 +1029,81 @@ pub async fn verify_user_login(
         LIMIT 1
     "#;
 
-    let user: Option<User> = sqlx::query_as::<_, User>(sql)
+    let user: Option<LoginUserRow> = sqlx::query_as::<_, LoginUserRow>(sql)
         .bind(role)
         .bind(id_clean)
         .fetch_optional(pool)
         .await
-        .map_err(|_| "Terjadi kesalahan pada server. Silakan coba lagi.".to_string())?;
+        .map_err(|_| SERVER_ERR.to_string())?;
 
     let u = match user {
         Some(u) => u,
-        None => return Err("Username atau password salah".to_string()),
+        None => return Err(GENERIC_AUTH_ERR.to_string()),
     };
+
+    // Akun masih dalam masa kunci -> tolak dengan pesan generik tanpa menambah failed_logins
+    if u.is_locked {
+        return Err(GENERIC_AUTH_ERR.to_string());
+    }
 
     let hash = u.password_hash.as_deref().unwrap_or("");
 
     // Verifikasi password murni dengan Argon2id — tolak plaintext legacy (K-1)
     if !crate::crypto::verify_password(password, hash) {
-        return Err("Username atau password salah".to_string());
+        // Satu UPDATE atomik: reset ke 1 jika kunci sebelumnya sudah lewat,
+        // selain itu naikkan counter dan kunci 15 menit pada kegagalan ke-5.
+        let upd_fail_sql = r#"
+            UPDATE users
+            SET
+                failed_logins = CASE
+                    WHEN locked_until IS NOT NULL AND locked_until <= now() THEN 1::smallint
+                    ELSE LEAST(failed_logins + 1, 32767)::smallint
+                END,
+                locked_until = CASE
+                    WHEN locked_until IS NOT NULL AND locked_until <= now() THEN NULL
+                    WHEN failed_logins + 1 >= 5 THEN now() + interval '15 minutes'
+                    ELSE NULL
+                END
+            WHERE id = $1
+              AND (locked_until IS NULL OR locked_until <= now())
+        "#;
+        sqlx::query(upd_fail_sql)
+            .bind(u.id)
+            .execute(pool)
+            .await
+            .map_err(|_| SERVER_ERR.to_string())?;
+
+        return Err(GENERIC_AUTH_ERR.to_string());
     }
 
-    Ok(u)
+    // Login berhasil -> reset penghitung & lock secara atomik (tetap jaga race jika terkunci bersamaan)
+    let reset_sql = r#"
+        UPDATE users
+        SET failed_logins = 0,
+            locked_until = NULL
+        WHERE id = $1
+          AND is_active = true
+          AND (locked_until IS NULL OR locked_until <= now())
+        RETURNING id
+    "#;
+    let reset_row: Option<(i64,)> = sqlx::query_as(reset_sql)
+        .bind(u.id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| SERVER_ERR.to_string())?;
+
+    if reset_row.is_none() {
+        return Err(GENERIC_AUTH_ERR.to_string());
+    }
+
+    Ok(User {
+        id: u.id,
+        role: u.role,
+        username: u.username,
+        password_hash: u.password_hash,
+        display_name: u.display_name,
+        is_active: u.is_active,
+    })
 }
 
 // ── Auto Expire Job (Tandai Voucher Kedaluwarsa) ──────────────────

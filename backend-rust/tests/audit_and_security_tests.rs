@@ -3523,3 +3523,202 @@ async fn test_cancel_stale_payouts_race_with_confirm_single_winner(
     Ok(())
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Fase 2 - Item 1: Lockout akun login (5 gagal -> kunci 15 menit, reset saat
+// sukses, pesan tetap generik, counter tidak bertambah saat terkunci, reset ke
+// 1 saat salah setelah locked_until lewat).
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_user_login_lockout_rules() -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    db::ensure_user_lockout_migrations(&pool).await?;
+
+    let uid = unique_id();
+    let username = format!("lockout_admin_{}", uid);
+    let password_ok = "SandiBenar#2026";
+    let password_hash = crypto::hash_password(password_ok)?;
+
+    let user_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO users (role, username, password_hash, display_name, is_active)
+        VALUES ('admin'::user_role, $1, $2, $3, true)
+        RETURNING id
+        "#,
+    )
+    .bind(&username)
+    .bind(&password_hash)
+    .bind(format!("Lockout Admin {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    // Pesan error user tidak ada vs password salah harus sama-sama generik
+    let missing_err = db::verify_user_login(&pool, "admin", &format!("tidak_ada_{}", uid), "x")
+        .await
+        .unwrap_err();
+    assert_eq!(missing_err, "Username atau password salah");
+
+    // 1. Gagal 3x -> counter naik 1..3, belum terkunci -> login sukses mereset ke 0
+    for expected_fail in 1_i16..=3 {
+        let err = db::verify_user_login(&pool, "admin", &username, "salah")
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Username atau password salah");
+
+        let (fails, locked_until): (i16, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT failed_logins, locked_until FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(fails, expected_fail);
+        assert!(locked_until.is_none());
+    }
+
+    let ok_user = db::verify_user_login(&pool, "admin", &username, password_ok)
+        .await
+        .expect("Login sukses sebelum 5x gagal harus diizinkan");
+    assert_eq!(ok_user.id, user_id);
+
+    let (fails_after_ok, locked_after_ok): (i16, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT failed_logins, locked_until FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(fails_after_ok, 0);
+    assert!(locked_after_ok.is_none());
+
+    // 2. Gagal 5x berturut-turut -> pada ke-5 locked_until terisi ~15 menit ke depan
+    for expected_fail in 1_i16..=5 {
+        let err = db::verify_user_login(&pool, "admin", &username, "salah-lagi")
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Username atau password salah");
+
+        let (fails, locked_until): (i16, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT failed_logins, locked_until FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(fails, expected_fail);
+        if expected_fail < 5 {
+            assert!(locked_until.is_none());
+        } else {
+            let lu = locked_until.expect("Gagal ke-5 wajib mengisi locked_until");
+            let diff_secs = (lu - Utc::now()).num_seconds();
+            assert!(
+                (14 * 60..=16 * 60).contains(&diff_secs),
+                "locked_until harus sekitar 15 menit dari sekarang, dapat {} detik",
+                diff_secs
+            );
+        }
+    }
+
+    let (_, locked_at_5): (i16, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT failed_logins, locked_until FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await?;
+
+    // 3. Saat terkunci: password salah maupun BENAR ditolak generik, counter dan locked_until tidak berubah
+    let err_locked_wrong = db::verify_user_login(&pool, "admin", &username, "masih-salah")
+        .await
+        .unwrap_err();
+    assert_eq!(err_locked_wrong, "Username atau password salah");
+
+    let err_locked_right = db::verify_user_login(&pool, "admin", &username, password_ok)
+        .await
+        .unwrap_err();
+    assert_eq!(err_locked_right, "Username atau password salah");
+
+    let (fails_while_locked, locked_while_locked): (i16, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT failed_logins, locked_until FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(fails_while_locked, 5, "Counter tidak boleh bertambah saat akun terkunci");
+    assert_eq!(
+        locked_while_locked, locked_at_5,
+        "locked_until tidak boleh bergeser saat akun masih terkunci"
+    );
+
+    // 4. Setelah locked_until lewat: percobaan salah pertama mereset failed_logins ke 1 & locked_until NULL
+    sqlx::query("UPDATE users SET locked_until = now() - interval '1 second' WHERE id = $1")
+        .bind(user_id)
+        .execute(&pool)
+        .await?;
+
+    let err_after_expiry = db::verify_user_login(&pool, "admin", &username, "salah-setelah-lewat")
+        .await
+        .unwrap_err();
+    assert_eq!(err_after_expiry, "Username atau password salah");
+
+    let (fails_reset_1, locked_reset_1): (i16, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT failed_logins, locked_until FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(fails_reset_1, 1, "Setelah locked_until lewat, gagal berikutnya harus reset failed_logins ke 1");
+    assert!(locked_reset_1.is_none());
+
+    // Percobaan salah biasa berikutnya menaikkan hitungan ke 2..4, lalu login sukses mereset ke 0
+    for expected_fail in 2_i16..=4 {
+        let _ = db::verify_user_login(&pool, "admin", &username, "salah-biasa")
+            .await
+            .unwrap_err();
+        let (fails, locked_until): (i16, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT failed_logins, locked_until FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(fails, expected_fail);
+        assert!(locked_until.is_none());
+    }
+
+    // Uji atomisitas di batas ke-5: beberapa request gagal paralel saat failed_logins=4 tidak boleh melampaui 5
+    let (r1, r2, r3) = tokio::join!(
+        db::verify_user_login(&pool, "admin", &username, "salah-paralel-1"),
+        db::verify_user_login(&pool, "admin", &username, "salah-paralel-2"),
+        db::verify_user_login(&pool, "admin", &username, "salah-paralel-3"),
+    );
+    assert!(r1.is_err() && r2.is_err() && r3.is_err());
+
+    let (fails_concurrent, locked_concurrent): (i16, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT failed_logins, locked_until FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(fails_concurrent, 5, "Update atomik paralel tidak boleh membuat failed_logins > 5");
+    assert!(locked_concurrent.is_some());
+
+    // 5. Setelah locked_until lewat, login dengan password benar sukses & reset ke 0 / NULL
+    sqlx::query("UPDATE users SET locked_until = now() - interval '1 second' WHERE id = $1")
+        .bind(user_id)
+        .execute(&pool)
+        .await?;
+
+    let recovered = db::verify_user_login(&pool, "admin", &username, password_ok)
+        .await
+        .expect("Setelah locked_until lewat, password benar harus diizinkan");
+    assert_eq!(recovered.id, user_id);
+
+    let (fails_final, locked_final): (i16, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT failed_logins, locked_until FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(fails_final, 0);
+    assert!(locked_final.is_none());
+
+    // Cleanup
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+
