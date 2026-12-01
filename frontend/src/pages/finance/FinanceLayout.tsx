@@ -74,7 +74,7 @@ export default function FinanceLayout() {
 
   return (
     <PortalShell
-      brandFirst="Voucher Kantin"
+      brandFirst="Canteen"
       brandSecond="UPITRA"
       brandVersion="v1.0"
       brandSubtitle="Portal Audit & Pencairan Keuangan"

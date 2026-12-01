@@ -53,11 +53,11 @@ export default function AdminLoginPage() {
       <Card padding="lg" className="max-w-md w-full mx-auto my-8">
         <div className="text-center mb-6">
           <div className="flex justify-center mb-4">
-            <BrandLogo size="lg" />
+            <BrandLogo variant="full" size="lg" />
           </div>
           <h1 className="text-2xl font-extrabold text-ink tracking-tight">Portal Admin Super IT</h1>
           <p className="text-xs text-ink-secondary mt-1">
-            Voucher Kantin UPITRA · Akses Pengelola Sistem
+            Canteen UPITRA · Akses Pengelola Sistem
           </p>
         </div>
 

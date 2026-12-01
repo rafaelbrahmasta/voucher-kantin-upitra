@@ -443,7 +443,7 @@ export default function ScanPage() {
       <header className="sticky top-0 z-30 bg-surface border-b border-line px-4 py-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
-            <BrandLogo size="sm" />
+            <BrandLogo variant="compact" size="sm" />
             <div className="min-w-0">
               <div className="text-xs font-extrabold text-ink leading-tight truncate">
                 {stallName}

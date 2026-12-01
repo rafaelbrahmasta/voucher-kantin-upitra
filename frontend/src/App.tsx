@@ -30,11 +30,11 @@ function HomePage() {
       <header className="sticky top-0 z-30 h-16 bg-surface border-b border-line px-4 sm:px-6 flex items-center">
         <div className="max-w-6xl w-full mx-auto flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <BrandLogo size="sm" />
+            <BrandLogo variant="mark" size="sm" />
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="font-extrabold text-ink text-base leading-tight">
-                  Voucher Kantin <span className="text-brand-blue">UPITRA</span>
+                  Canteen <span className="text-brand-blue">UPITRA</span>
                 </h1>
                 <span className="text-[10px] bg-slate-100 text-ink-secondary border border-line px-1.5 py-0.5 rounded-md font-semibold">
                   v1.0
@@ -56,6 +56,9 @@ function HomePage() {
       {/* Main Hero */}
       <main className="max-w-5xl w-full mx-auto px-4 sm:px-6 py-12 sm:py-16 flex-1 flex flex-col justify-center">
         <div className="text-center max-w-2xl mx-auto mb-12">
+          <div className="mb-5 flex justify-center">
+            <BrandLogo variant="full" size="md" />
+          </div>
           <div className="mb-4 flex justify-center">
             <Badge tone="blue" dot>
               Subsidi Voucher Rp5.000 · Jam Berlaku 10:00 – 16:00 WIB

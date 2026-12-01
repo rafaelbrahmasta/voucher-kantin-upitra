@@ -117,7 +117,7 @@ export function PortalShell({
           </button>
 
           <Link to="/" className="flex items-center gap-3 group min-w-0">
-            <BrandLogo size="sm" src={brandLogoSrc} />
+            <BrandLogo variant="mark" size="sm" src={brandLogoSrc} />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <span className="font-extrabold text-[15px] text-ink leading-tight truncate">
@@ -191,7 +191,7 @@ export function PortalShell({
         >
           <div className="h-16 px-4 border-b border-line flex items-center justify-between shrink-0">
             <div className="flex items-center gap-2.5 min-w-0">
-              <BrandLogo size="sm" src={brandLogoSrc} />
+              <BrandLogo variant="mark" size="sm" src={brandLogoSrc} />
               <span className="font-extrabold text-sm text-ink truncate">
                 {brandFirst} <span className="text-brand-blue">{brandSecond}</span>
               </span>

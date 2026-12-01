@@ -1,5 +1,5 @@
 export { BrandLogo } from './BrandLogo'
-export type { BrandLogoProps, BrandLogoSize } from './BrandLogo'
+export type { BrandLogoProps, BrandLogoSize, BrandLogoVariant } from './BrandLogo'
 export { Card } from './Card'
 export type { CardProps } from './Card'
 export { Badge, StatusPill } from './Badge'

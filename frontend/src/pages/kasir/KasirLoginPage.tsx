@@ -119,10 +119,10 @@ export default function KasirLoginPage() {
       <Card padding="lg" className="w-full max-w-sm mx-auto my-8">
         <div className="text-center mb-6">
           <div className="flex justify-center mb-4">
-            <BrandLogo size="lg" />
+            <BrandLogo variant="full" size="lg" />
           </div>
           <h1 className="text-xl font-extrabold text-ink">Hubungkan Kasir Stan</h1>
-          <p className="text-xs text-ink-secondary mt-1">Voucher Kantin UPITRA</p>
+          <p className="text-xs text-ink-secondary mt-1">Canteen UPITRA</p>
         </div>
 
         {error && (

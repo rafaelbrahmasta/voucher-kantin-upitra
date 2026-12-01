@@ -1,52 +1,76 @@
 import React from 'react'
 
+export type BrandLogoVariant = 'full' | 'mark' | 'compact'
 export type BrandLogoSize = 'sm' | 'md' | 'lg'
 
 export interface BrandLogoProps {
+  variant?: BrandLogoVariant
   size?: BrandLogoSize
   className?: string
-  /** Optional official logo asset path once placed in frontend/public/ */
   src?: string
 }
 
-const sizeMap: Record<BrandLogoSize, { px: number; textClass: string; radiusClass: string }> = {
-  sm: { px: 40, textClass: 'text-base', radiusClass: 'rounded-xl' },
-  md: { px: 72, textClass: 'text-2xl', radiusClass: 'rounded-2xl' },
-  lg: { px: 88, textClass: 'text-3xl', radiusClass: 'rounded-2xl' },
+const variantConfig: Record<
+  BrandLogoVariant,
+  {
+    defaultSrc: string
+    loading: 'lazy' | 'eager'
+    sizes: Record<BrandLogoSize, { width: number; height: number; className: string }>
+  }
+> = {
+  full: {
+    defaultSrc: '/logo-canteen-upitra-full.png',
+    loading: 'lazy',
+    sizes: {
+      sm: { width: 112, height: 95, className: 'w-28 h-auto aspect-[436/370]' },
+      md: { width: 160, height: 136, className: 'w-40 h-auto aspect-[436/370]' },
+      lg: { width: 200, height: 170, className: 'w-44 sm:w-[200px] h-auto aspect-[436/370]' },
+    },
+  },
+  mark: {
+    defaultSrc: '/logo-canteen-upitra-mark.png',
+    loading: 'lazy',
+    sizes: {
+      sm: { width: 40, height: 40, className: 'w-10 h-10' },
+      md: { width: 56, height: 56, className: 'w-14 h-14' },
+      lg: { width: 72, height: 72, className: 'w-[72px] h-[72px]' },
+    },
+  },
+  compact: {
+    defaultSrc: '/logo-canteen-upitra-compact.png',
+    loading: 'eager',
+    sizes: {
+      sm: { width: 40, height: 40, className: 'w-10 h-10' },
+      md: { width: 48, height: 48, className: 'w-12 h-12' },
+      lg: { width: 64, height: 64, className: 'w-16 h-16' },
+    },
+  },
 }
 
 /**
- * Logo resmi UPITRA.
- * TODO: Letakkan file logo resmi (mis. frontend/public/logo-upitra.svg atau logo-upitra.png)
- * lalu teruskan via prop `src="/logo-upitra.png"` atau atur sebagai default src.
- * Saat ini menggunakan placeholder netral kotak biru rounded berinisial "U"
- * karena file logo resmi belum ditemukan di workspace.
+ * Komponen tunggal logo resmi Canteen UPITRA (Universitas Pignatelli Triputra).
+ * Varian:
+ * - "full": logo lengkap transparan (untuk halaman beranda & login)
+ * - "mark": hanya lambang transparan (untuk header & sidebar)
+ * - "compact": ringan <= 128px transparan eager-load (untuk halaman scan kasir)
  */
-export function BrandLogo({ size = 'sm', className = '', src }: BrandLogoProps) {
-  const { px, textClass, radiusClass } = sizeMap[size]
-
-  if (src) {
-    return (
-      <img
-        src={src}
-        alt="Logo UPITRA"
-        width={px}
-        height={px}
-        className={`object-contain shrink-0 ${className}`}
-        style={{ width: px, height: px }}
-      />
-    )
-  }
+export function BrandLogo({
+  variant = 'mark',
+  size = 'sm',
+  className = '',
+  src,
+}: BrandLogoProps) {
+  const cfg = variantConfig[variant]
+  const dim = cfg.sizes[size]
 
   return (
-    <div
-      role="img"
-      aria-label="Logo UPITRA"
-      title="Logo UPITRA (Placeholder)"
-      style={{ width: px, height: px }}
-      className={`bg-brand-blue text-white font-extrabold flex items-center justify-center shrink-0 shadow-card select-none ${radiusClass} ${textClass} ${className}`}
-    >
-      U
-    </div>
+    <img
+      src={src || cfg.defaultSrc}
+      alt="Canteen UPITRA"
+      width={dim.width}
+      height={dim.height}
+      loading={cfg.loading}
+      className={`object-contain shrink-0 max-w-full bg-transparent select-none ${dim.className} ${className}`}
+    />
   )
 }

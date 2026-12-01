@@ -93,7 +93,7 @@ export default function AdminLayout() {
 
   return (
     <PortalShell
-      brandFirst="Voucher Kantin"
+      brandFirst="Canteen"
       brandSecond="UPITRA"
       brandVersion="v1.0"
       brandSubtitle="Sistem Voucher Kantin Digital"
