@@ -1,0 +1,9 @@
+[Unit]
+Description=Jadwal batalkan payout pending (Senin-Jumat 16.00-17.55 WIB tiap 5 menit)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 16..17:00/5:00 Asia/Jakarta
+Persistent=true
+
+[Install]
+WantedBy=timers.target
