@@ -289,6 +289,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Logout kasir — hapus cookie tenant_sess
         .route("/keluar", post(routes::scan::handle_scan_logout))
         .route("/api/scan/logout", post(routes::scan::handle_scan_logout))
+        // Payout tenant (proteksi sesi tenant di dalam handler)
+        .route("/api/payout/pending", get(routes::finance::handle_payout_pending))
+        .route("/api/payout/:id/confirm", post(routes::finance::handle_payout_confirm))
+        .route("/api/payout/:id/dispute", post(routes::finance::handle_payout_dispute))
         // Pasang router admin, employees, dan finance yang terproteksi middleware
         .nest("/api/admin", admin_routes)
         .merge(employee_routes)

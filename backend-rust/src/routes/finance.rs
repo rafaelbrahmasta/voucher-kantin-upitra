@@ -1,4 +1,4 @@
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
@@ -271,6 +271,76 @@ impl ClaimError {
                 (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": self.to_string() })))
             }
         }
+    }
+}
+
+// ── Helper endpoint payout tenant ────────────────────────────────────
+
+const TENANT_COOKIE: &str = "tenant_sess";
+const PAYOUT_CONFIRM_WINDOW_MINUTES: i64 = 15;
+const MAX_DISPUTE_REASON_CHARS: usize = 500;
+
+#[derive(serde::Deserialize)]
+pub struct PayoutDisputeRequest {
+    pub reason: String,
+}
+
+fn unauthorized(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({ "error": msg })),
+    )
+}
+
+fn bad_request(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": msg })),
+    )
+}
+
+fn not_found(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": msg })),
+    )
+}
+
+fn conflict(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({ "error": msg })),
+    )
+}
+
+fn internal_error(e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": e.to_string() })),
+    )
+}
+
+fn extract_client_ip(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+/// Identitas tenant diambil HANYA dari cookie sesi tenant yang sah.
+async fn tenant_id_from_session(
+    state: &crate::AppState,
+    jar: &CookieJar,
+) -> Option<i64> {
+    let now_unix = chrono::Utc::now().timestamp();
+    let cookie = jar.get(TENANT_COOKIE)?;
+    let sess =
+        crate::crypto::decode_tenant_session(&state.config.qr_key, cookie.value(), now_unix)?;
+    match crate::db::is_session_valid(&state.pool, sess.tenant_id, sess.version).await {
+        Ok(true) => Some(sess.tenant_id),
+        _ => None,
     }
 }
 
@@ -577,6 +647,296 @@ pub async fn handle_finance_payout_claim(
         "amount": res.amount,
         "count": res.count,
     })))
+}
+
+// ── Endpoint Payout untuk Tenant (root /api/payout) ──────────────────
+
+/// POST /api/payout/:id/confirm — tenant pemilik mengonfirmasi penerimaan dana.
+/// Hanya payout pending dan belum lewat 15 menit (waktu database) yang boleh dikonfirmasi.
+pub async fn handle_payout_confirm(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    Path(payout_id): Path<i64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(tenant_id) = tenant_id_from_session(&state, &jar).await else {
+        return Err(unauthorized(
+            "Sesi tenant tidak sah atau kedaluwarsa. Silakan login ulang.",
+        ));
+    };
+    let client_ip = extract_client_ip(&headers);
+
+    let mut tx = state.pool.begin().await.map_err(internal_error)?;
+
+    let payout_row: Option<(i64, String, i32, String, bool)> = sqlx::query_as(
+        r#"
+        SELECT id,
+               status::text AS status,
+               amount,
+               COALESCE(receipt_no, '') AS receipt_no,
+               (created_at <= now() - interval '15 minutes') AS expired
+        FROM payouts
+        WHERE id = $1 AND tenant_id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(payout_id)
+    .bind(tenant_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+
+    let Some((_id, status, amount, receipt_no, expired)) = payout_row else {
+        return Err(not_found("Payout tidak ditemukan untuk tenant ini."));
+    };
+
+    if status != "pending" {
+        return Err(conflict(
+            "Payout ini sudah diproses dan tidak dapat dikonfirmasi lagi.",
+        ));
+    }
+    if expired {
+        return Err(conflict(
+            "Payout sudah melewati batas konfirmasi 15 menit dan tidak dapat dikonfirmasi.",
+        ));
+    }
+
+    // Update bersyarat berbasis waktu database; rows_affected wajib tepat 1.
+    let upd = sqlx::query(
+        r#"
+        UPDATE payouts
+        SET status = 'transferred'::payout_status,
+            confirmed_at = now()
+        WHERE id = $1
+          AND tenant_id = $2
+          AND status = 'pending'
+          AND created_at > now() - interval '15 minutes'
+        "#,
+    )
+    .bind(payout_id)
+    .bind(tenant_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+
+    if upd.rows_affected() != 1 {
+        return Err(conflict(
+            "Payout tidak dapat dikonfirmasi (sudah diproses atau melewati batas waktu).",
+        ));
+    }
+
+    let settlement_row: Option<(i64,)> = sqlx::query_as(
+        r#"
+        UPDATE settlements
+        SET status = 'paid'::settlement_status,
+            payout_id = $1,
+            closed_at = now()
+        WHERE payout_id = $1
+        RETURNING id
+        "#,
+    )
+    .bind(payout_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+
+    let Some((settlement_id,)) = settlement_row else {
+        return Err(conflict(
+            "Settlement terkait payout ini tidak ditemukan; konfirmasi dibatalkan.",
+        ));
+    };
+
+    crate::db::write_audit_log_tx(
+        &mut tx,
+        None,
+        "PAYOUT_CONFIRM",
+        None,
+        serde_json::json!({
+            "tenant_id": tenant_id,
+            "payout_id": payout_id,
+            "settlement_id": settlement_id,
+            "receipt_no": receipt_no,
+            "amount": amount,
+            "window_minutes": PAYOUT_CONFIRM_WINDOW_MINUTES,
+        }),
+        Some("Konfirmasi penerimaan dana payout oleh tenant"),
+        Some(&client_ip),
+    )
+    .await
+    .map_err(internal_error)?;
+
+    tx.commit().await.map_err(internal_error)?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "payoutId": payout_id,
+        "settlementId": settlement_id,
+        "status": "transferred",
+        "receiptNo": receipt_no,
+        "amount": amount,
+    })))
+}
+
+/// POST /api/payout/:id/dispute — tenant pemilik menyanggah payout pending.
+pub async fn handle_payout_dispute(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    Path(payout_id): Path<i64>,
+    Json(payload): Json<PayoutDisputeRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(tenant_id) = tenant_id_from_session(&state, &jar).await else {
+        return Err(unauthorized(
+            "Sesi tenant tidak sah atau kedaluwarsa. Silakan login ulang.",
+        ));
+    };
+    let client_ip = extract_client_ip(&headers);
+
+    let reason = payload.reason.trim().to_string();
+    if reason.is_empty() {
+        return Err(bad_request("Alasan dispute wajib diisi."));
+    }
+    if reason.chars().count() > MAX_DISPUTE_REASON_CHARS {
+        return Err(bad_request("Alasan dispute maksimal 500 karakter."));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(internal_error)?;
+
+    let payout_row: Option<(i64, String, String, i32)> = sqlx::query_as(
+        r#"
+        SELECT id,
+               status::text AS status,
+               COALESCE(receipt_no, '') AS receipt_no,
+               amount
+        FROM payouts
+        WHERE id = $1 AND tenant_id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(payout_id)
+    .bind(tenant_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+
+    let Some((_id, status, receipt_no, amount)) = payout_row else {
+        return Err(not_found("Payout tidak ditemukan untuk tenant ini."));
+    };
+
+    if status != "pending" {
+        return Err(conflict(
+            "Payout ini sudah diproses dan tidak dapat disanggah.",
+        ));
+    }
+
+    let upd = sqlx::query(
+        r#"
+        UPDATE payouts
+        SET status = 'disputed'::payout_status,
+            dispute_reason = $3
+        WHERE id = $1
+          AND tenant_id = $2
+          AND status = 'pending'
+        "#,
+    )
+    .bind(payout_id)
+    .bind(tenant_id)
+    .bind(&reason)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+
+    if upd.rows_affected() != 1 {
+        return Err(conflict(
+            "Payout tidak dapat disanggah (sudah diproses).",
+        ));
+    }
+
+    // Lepaskan settlement agar dana bisa diklaim ulang; voucher tetap ter-link.
+    let settlement_row: Option<(i64,)> = sqlx::query_as(
+        "UPDATE settlements SET payout_id = NULL WHERE payout_id = $1 RETURNING id",
+    )
+    .bind(payout_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+    let settlement_id = settlement_row.map(|(id,)| id);
+
+    crate::db::write_audit_log_tx(
+        &mut tx,
+        None,
+        "PAYOUT_DISPUTE",
+        None,
+        serde_json::json!({
+            "tenant_id": tenant_id,
+            "payout_id": payout_id,
+            "settlement_id": settlement_id,
+            "receipt_no": receipt_no,
+            "amount": amount,
+            "dispute_reason": reason,
+        }),
+        Some("Sanggahan payout oleh tenant"),
+        Some(&client_ip),
+    )
+    .await
+    .map_err(internal_error)?;
+
+    tx.commit().await.map_err(internal_error)?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "payoutId": payout_id,
+        "settlementId": settlement_id,
+        "status": "disputed",
+    })))
+}
+
+/// GET /api/payout/pending — payout pending milik tenant yang login.
+pub async fn handle_payout_pending(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(tenant_id) = tenant_id_from_session(&state, &jar).await else {
+        return Err(unauthorized(
+            "Sesi tenant tidak sah atau kedaluwarsa. Silakan login ulang.",
+        ));
+    };
+
+    let row: Option<(i64, String, i32, chrono::DateTime<chrono::Utc>, i64)> = sqlx::query_as(
+        r#"
+        SELECT id,
+               COALESCE(receipt_no, '') AS receipt_no,
+               amount,
+               created_at,
+               GREATEST(
+                   0,
+                   EXTRACT(EPOCH FROM (created_at + interval '15 minutes' - now()))
+               )::bigint AS remaining_seconds
+        FROM payouts
+        WHERE tenant_id = $1 AND status = 'pending'
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(tenant_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    match row {
+        Some((id, receipt_no, amount, created_at, remaining_seconds)) => {
+            Ok(Json(serde_json::json!({
+                "pending": {
+                    "id": id,
+                    "receipt_no": receipt_no,
+                    "amount": amount,
+                    "created_at": created_at,
+                    "remaining_seconds": remaining_seconds,
+                }
+            })))
+        }
+        None => Ok(Json(serde_json::json!({ "pending": null }))),
+    }
 }
 
 // ── Export Rekap Voucher ke CSV/Excel ────────────────────────────────
