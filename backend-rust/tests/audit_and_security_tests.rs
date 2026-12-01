@@ -2004,3 +2004,231 @@ async fn test_mail_admin_http_endpoints_and_test_email_guards() -> Result<(), Bo
 
     Ok(())
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 0008: Hash chain audit_log tetap valid setelah penulisan berurutan & paralel.
+// Jalankan dengan --test-threads=1 agar cleanup audit_log pada tes lain tidak
+// menghapus baris di tengah rantai selama pengujian ini berlangsung.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_0008_audit_hash_chain_sequential_and_parallel(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    // Titik awal rantai: hash baris terakhir sebelum tes menulis.
+    let start_id: Option<i64> = sqlx::query_scalar("SELECT max(id) FROM audit_log")
+        .fetch_one(&pool)
+        .await?;
+    let start_hash: Vec<u8> = match start_id {
+        Some(sid) => {
+            sqlx::query_scalar("SELECT row_hash FROM audit_log WHERE id = $1")
+                .bind(sid)
+                .fetch_one(&pool)
+                .await?
+        }
+        None => vec![0u8; 32],
+    };
+
+    // 5 penulisan berurutan dalam transaksi masing-masing.
+    for i in 0..5 {
+        let mut tx = pool.begin().await?;
+        db::write_audit_log_tx(
+            &mut tx,
+            None,
+            "TEST_0008_SEQ",
+            None,
+            serde_json::json!({ "tag": uid, "i": i }),
+            Some("uji rantai audit berurutan"),
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+    }
+
+    // 10 penulisan paralel, tiap penulis punya transaksi sendiri.
+    let mut handles = Vec::new();
+    for i in 0..10 {
+        let pool2 = pool.clone();
+        handles.push(tokio::spawn(async move {
+            let mut tx = pool2.begin().await.unwrap();
+            db::write_audit_log_tx(
+                &mut tx,
+                None,
+                "TEST_0008_PAR",
+                None,
+                serde_json::json!({ "tag": uid, "i": i }),
+                Some("uji rantai audit paralel"),
+                None,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }));
+    }
+    for h in handles {
+        h.await?;
+    }
+
+    // Validasi: setiap prev_hash harus sama dengan row_hash baris sebelumnya.
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, prev_hash, row_hash FROM audit_log WHERE id > $1 ORDER BY id ASC",
+    )
+    .bind(start_id.unwrap_or(0))
+    .fetch_all(&pool)
+    .await?;
+
+    assert!(
+        rows.len() >= 15,
+        "Harus ada minimal 15 baris audit baru, ditemukan {}",
+        rows.len()
+    );
+
+    let mut expected = start_hash;
+    for (id, prev_hash, row_hash) in rows {
+        assert_eq!(
+            prev_hash, expected,
+            "Rantai hash audit terputus pada audit_log.id={}",
+            id
+        );
+        expected = row_hash;
+    }
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 0008: next_payout_receipt_seq menghasilkan urutan unik tanpa duplikat
+// ketika dipanggil paralel untuk tanggal yang sama.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_0008_next_payout_receipt_seq_parallel_unique(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let business_date = NaiveDate::from_ymd_opt(2099, 12, 31).unwrap();
+
+    sqlx::query("DELETE FROM payout_receipt_counters WHERE business_date = $1")
+        .bind(business_date)
+        .execute(&pool)
+        .await?;
+
+    let mut handles = Vec::new();
+    for _ in 0..25 {
+        let pool2 = pool.clone();
+        handles.push(tokio::spawn(async move {
+            let seq: i32 = sqlx::query_scalar("SELECT next_payout_receipt_seq($1)")
+                .bind(business_date)
+                .fetch_one(&pool2)
+                .await
+                .unwrap();
+            seq
+        }));
+    }
+
+    let mut values = Vec::new();
+    for h in handles {
+        values.push(h.await?);
+    }
+    values.sort_unstable();
+
+    let expected: Vec<i32> = (1..=25).collect();
+    assert_eq!(
+        values, expected,
+        "Counter kwitansi harus unik dan berurutan 1..=25"
+    );
+
+    let persisted: i32 =
+        sqlx::query_scalar("SELECT last_value FROM payout_receipt_counters WHERE business_date = $1")
+            .bind(business_date)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(persisted, 25, "last_value harus sama dengan jumlah pemanggilan");
+
+    let _ = sqlx::query("DELETE FROM payout_receipt_counters WHERE business_date = $1")
+        .bind(business_date)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 0008: unique partial index menolak dua payout pending untuk tenant yang sama.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_0008_unique_pending_payout_per_tenant(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'K8U', 'Owner 8U', 'BCA', '888', true) RETURNING id",
+    )
+    .bind(format!("Stan Tes 8U {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let user_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO users (microsoft_oid, display_name, role)
+        VALUES (gen_random_uuid(), 'Finance 8U', 'finance')
+        RETURNING id
+        "#,
+    )
+    .fetch_one(&pool)
+    .await?;
+
+    // Payout pending pertama harus berhasil.
+    sqlx::query(
+        r#"
+        INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by)
+        VALUES (NULL, $1, 1000, 'pending'::payout_status, $2)
+        "#,
+    )
+    .bind(tenant_id)
+    .bind(user_id)
+    .execute(&pool)
+    .await?;
+
+    // Payout pending kedua untuk tenant yang sama harus ditolak unique index.
+    let err = sqlx::query(
+        r#"
+        INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by)
+        VALUES (NULL, $1, 2000, 'pending'::payout_status, $2)
+        "#,
+    )
+    .bind(tenant_id)
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .expect_err("Payout pending kedua untuk tenant yang sama harus ditolak");
+
+    match err {
+        sqlx::Error::Database(db_err) => assert_eq!(
+            db_err.code().as_deref(),
+            Some("23505"),
+            "Pelanggaran harus berupa unique violation (23505), bukan: {}",
+            db_err
+        ),
+        other => panic!("Kesalahan harus dari database (unique violation), tapi: {:?}", other),
+    }
+
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+

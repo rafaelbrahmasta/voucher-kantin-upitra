@@ -162,12 +162,18 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
 /// Idempotent; aman dijalankan berulang pada database berisi data.
 pub async fn ensure_payout_workflow_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     // Nilai enum tambahan. ALTER TYPE ADD VALUE harus dijalankan di luar blok transaksi.
-    let _ = sqlx::query("ALTER TYPE payout_status ADD VALUE IF NOT EXISTS 'cancelled';")
+    if let Err(e) = sqlx::query("ALTER TYPE payout_status ADD VALUE IF NOT EXISTS 'cancelled';")
         .execute(pool)
-        .await;
-    let _ = sqlx::query("ALTER TYPE payout_status ADD VALUE IF NOT EXISTS 'disputed';")
+        .await
+    {
+        tracing::warn!("Gagal menambah nilai enum payout_status 'cancelled': {}", e);
+    }
+    if let Err(e) = sqlx::query("ALTER TYPE payout_status ADD VALUE IF NOT EXISTS 'disputed';")
         .execute(pool)
-        .await;
+        .await
+    {
+        tracing::warn!("Gagal menambah nilai enum payout_status 'disputed': {}", e);
+    }
 
     sqlx::query(
         "CREATE UNIQUE INDEX IF NOT EXISTS payouts_one_pending_idx ON payouts (tenant_id) WHERE status = 'pending';",
