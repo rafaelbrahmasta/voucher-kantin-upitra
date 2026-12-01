@@ -1006,13 +1006,13 @@ async fn test_c4_8_vouchers_scanned_after_settlement_excluded() -> Result<(), Bo
     .fetch_one(&pool)
     .await?;
 
-    // Klaim kedua pada tanggal yang sama harus ditolak karena settlement sudah
-    // terhubung ke payout pending (menunggu konfirmasi).
+    // Klaim kedua pada tanggal yang sama harus ditolak dengan Conflict: settlement
+    // masih 'ready' tetapi sudah terhubung ke payout pending (belum paid).
     let claim2 = claim_payout(&pool, tenant_id, yesterday, finance_user_id, now_wib).await;
     match claim2 {
-        Err(ClaimError::AlreadyPaid) | Err(ClaimError::Conflict(_)) => {}
+        Err(ClaimError::Conflict(_)) => {}
         other => panic!(
-            "Klaim susulan harus ditolak (AlreadyPaid/Conflict), namun hasil: {:?}",
+            "Klaim susulan harus ditolak dengan Conflict, namun hasil: {:?}",
             other
         ),
     }
@@ -2266,6 +2266,167 @@ async fn test_0008_unique_pending_payout_per_tenant(
         .await;
     let _ = sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 0008: klaim ulang setelah payout dibatalkan/disanggah.
+// Voucher yang sudah ter-link ke settlement 'ready' dengan payout_id NULL harus
+// bisa diklaim lagi dan menghasilkan receipt baru dengan jumlah yang sama.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_0008_reclaim_after_payout_cancelled(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let yesterday = Utc::now().with_timezone(&wib).date_naive() - chrono::Duration::days(1);
+    let now_wib = Utc::now().with_timezone(&wib);
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'K8R', 'Owner 8R', 'BCA', '888', true) RETURNING id",
+    )
+    .bind(format!("Stan Tes 8R {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let cashier_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, display_name, password_hash, role, tenant_id) VALUES ($1, 'Kasir 8R', 'dummy', 'tenant', $2) RETURNING id",
+    )
+    .bind(format!("cashier_8r_{}", uid))
+    .bind(tenant_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let finance_user_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO users (microsoft_oid, display_name, role)
+        VALUES (gen_random_uuid(), 'Finance 8R', 'finance')
+        RETURNING id
+        "#,
+    )
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'Staff 8R', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("T8R-{}", uid))
+    .bind(format!("staff8r_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let token_hash = crypto::hash_token(&format!("t8r_{}", uid));
+    let short_hash = crypto::hash_token(&format!("t8r_sc_{}", uid));
+    let voucher_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status, used_by_tenant_id, scanned_by_user_id, used_at)
+        VALUES ($1, $2, 5000, $3, $4, now() - interval '2 days', now() - interval '1 day', 'used', $5, $6, now() - interval '1 day')
+        RETURNING id
+        "#,
+    )
+    .bind(staff_id)
+    .bind(yesterday)
+    .bind(&token_hash)
+    .bind(&short_hash)
+    .bind(tenant_id)
+    .bind(cashier_id)
+    .fetch_one(&pool)
+    .await?;
+
+    // Klaim pertama -> payout pending.
+    let first = claim_payout(&pool, tenant_id, yesterday, finance_user_id, now_wib).await?;
+    assert_eq!(first.count, 1);
+    assert_eq!(first.amount, 5000);
+
+    let first_status: String =
+        sqlx::query_scalar("SELECT status::text FROM payouts WHERE id = $1")
+            .bind(first.payout_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(first_status, "pending");
+
+    // Batalkan payout dan kosongkan payout_id settlement (meniru cancel/dispute).
+    sqlx::query(
+        "UPDATE payouts SET status = 'cancelled'::payout_status, cancelled_reason = 'uji klaim ulang' WHERE id = $1",
+    )
+    .bind(first.payout_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query("UPDATE settlements SET payout_id = NULL WHERE id = $1")
+        .bind(first.settlement_id)
+        .execute(&pool)
+        .await?;
+
+    // Klaim ulang harus berhasil untuk voucher yang masih ter-link ke settlement ready.
+    let second = claim_payout(&pool, tenant_id, yesterday, finance_user_id, now_wib).await?;
+    assert_ne!(
+        first.receipt_no, second.receipt_no,
+        "Klaim ulang harus menghasilkan receipt baru"
+    );
+    assert_eq!(second.count, first.count, "Jumlah voucher harus sama");
+    assert_eq!(second.amount, first.amount, "Nominal harus sama");
+    assert_eq!(
+        second.settlement_id, first.settlement_id,
+        "Settlement tenant+tanggal yang sama harus dipakai ulang"
+    );
+
+    let second_status: String =
+        sqlx::query_scalar("SELECT status::text FROM payouts WHERE id = $1")
+            .bind(second.payout_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(second_status, "pending");
+
+    let linked_payout: Option<i64> =
+        sqlx::query_scalar("SELECT payout_id FROM settlements WHERE id = $1")
+            .bind(first.settlement_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        linked_payout,
+        Some(second.payout_id),
+        "Settlement harus terhubung ke payout baru"
+    );
+
+    let voucher_settlement: Option<i64> =
+        sqlx::query_scalar("SELECT settlement_id FROM vouchers WHERE id = $1")
+            .bind(voucher_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        voucher_settlement,
+        Some(first.settlement_id),
+        "Voucher harus tetap ter-link ke settlement tenant+tanggal tersebut"
+    );
+
+    // Cleanup
+    let _ = sqlx::query("DELETE FROM vouchers WHERE id = $1")
+        .bind(voucher_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM settlements WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(&[cashier_id, finance_user_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = $1")
+        .bind(staff_id)
         .execute(&pool)
         .await;
     let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")

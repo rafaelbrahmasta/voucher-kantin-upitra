@@ -363,16 +363,23 @@ pub async fn claim_payout_with_ip(
         }
     }
 
-    // 3. Kunci seluruh baris voucher yang statusnya used dan belum memiliki settlement_id
+    // 3. Kunci voucher yang layak diklaim:
+    //    (a) belum punya settlement_id, atau
+    //    (b) sudah ter-link ke settlement tenant+tanggal ini yang payout_id-nya NULL
+    //        (mis. dibuat close_day, atau payout sebelumnya dibatalkan/disanggah).
     // B1: Pakai claim_date (NaiveDate) untuk bind SQL
     let lock_vouchers_sql = r#"
-        SELECT id, amount
-        FROM vouchers
-        WHERE used_by_tenant_id = $1
-          AND voucher_date = $2
-          AND status = 'used'
-          AND settlement_id IS NULL
-        FOR UPDATE
+        SELECT v.id, v.amount
+        FROM vouchers v
+        LEFT JOIN settlements s ON s.id = v.settlement_id
+        WHERE v.used_by_tenant_id = $1
+          AND v.voucher_date = $2
+          AND v.status = 'used'
+          AND (
+              v.settlement_id IS NULL
+              OR (s.tenant_id = $1 AND s.business_date = $2 AND s.payout_id IS NULL)
+          )
+        FOR UPDATE OF v
     "#;
     let voucher_rows: Vec<(i64, i32)> = sqlx::query_as(lock_vouchers_sql)
         .bind(tenant_id)
