@@ -454,6 +454,16 @@ pub fn hash_password(password: &str) -> Result<String, String> {
         .map_err(|e| format!("Argon2 hash error: {}", e))
 }
 
+pub fn dummy_password_hash() -> &'static str {
+    static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DUMMY
+        .get_or_init(|| {
+            hash_password("dummy-timing-equalization-password")
+                .unwrap_or_else(|_| String::new())
+        })
+        .as_str()
+}
+
 pub fn verify_password(password: &str, hash: &str) -> bool {
     use argon2::password_hash::{PasswordHash, PasswordVerifier};
     use argon2::Argon2;

@@ -3722,6 +3722,151 @@ async fn test_user_login_lockout_rules() -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_login_lockout_audit_once_and_generic_errors(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::routing::post;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::auth;
+    use voucher_kantin_backend::AppState;
+
+    let (pool, base_cfg) = get_test_pool_and_cfg().await;
+    db::ensure_user_lockout_migrations(&pool).await?;
+
+    let uid = unique_id();
+    let username = format!("audit_lockout_{}", uid);
+    let password_ok = "AuditLockout#2026";
+    let password_hash = crypto::hash_password(password_ok)?;
+
+    let user_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO users (role, username, password_hash, display_name, is_active)
+        VALUES ('admin'::user_role, $1, $2, 'Audit Lockout', true)
+        RETURNING id
+        "#,
+    )
+    .bind(&username)
+    .bind(&password_hash)
+    .fetch_one(&pool)
+    .await?;
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1 AND action = 'LOGIN_LOCKED'")
+        .bind(user_id)
+        .execute(&pool)
+        .await;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: base_cfg,
+        rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_pair: RateLimiter::new(8, 60),
+        rate_limiter_login: RateLimiter::new(50, 60),
+    });
+    let app = axum::Router::new()
+        .route("/api/auth/login", post(auth::handle_auth_login))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let login = |identifier: String, password: String| {
+        let client = client.clone();
+        async move {
+            let res = client
+                .post(format!("http://{}/api/auth/login", addr))
+                .header("x-forwarded-for", "203.0.113.77")
+                .json(&serde_json::json!({
+                    "role": "admin",
+                    "email": identifier,
+                    "password": password,
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = res.status();
+            let body: serde_json::Value = res.json().await.unwrap();
+            (status, body)
+        }
+    };
+
+    let generic = "Username atau password salah";
+
+    let (s_missing, b_missing) = login(format!("tidak_ada_{}", uid), "x".to_string()).await;
+    assert_eq!(s_missing, reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(b_missing["error"], generic);
+
+    let (s_wrong, b_wrong) = login(username.clone(), "salah".to_string()).await;
+    assert_eq!(s_wrong, reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(b_wrong["error"], generic);
+
+    for _ in 2_i16..=5 {
+        let (s, b) = login(username.clone(), "salah".to_string()).await;
+        assert_eq!(s, reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(b["error"], generic);
+    }
+
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE user_id = $1 AND action = 'LOGIN_LOCKED'",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        audit_count, 1,
+        "audit LOGIN_LOCKED harus tepat satu setelah kegagalan ke-5"
+    );
+
+    let audit_ip: String = sqlx::query_scalar(
+        "SELECT host(ip) FROM audit_log WHERE user_id = $1 AND action = 'LOGIN_LOCKED' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audit_ip, "203.0.113.77");
+
+    let (s_locked, b_locked) = login(username.clone(), password_ok.to_string()).await;
+    assert_eq!(s_locked, reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(b_locked["error"], generic);
+
+    let audit_count_locked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE user_id = $1 AND action = 'LOGIN_LOCKED'",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        audit_count_locked, 1,
+        "percobaan selagi terkunci tidak boleh menambah audit LOGIN_LOCKED"
+    );
+
+    let detail: String = sqlx::query_scalar(
+        "SELECT detail::text FROM audit_log WHERE user_id = $1 AND action = 'LOGIN_LOCKED' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(!detail.contains(&username), "detail audit tidak boleh memuat identifier mentah");
+    assert!(!detail.contains("salah"), "detail audit tidak boleh memuat password");
+    assert!(!detail.contains(password_ok), "detail audit tidak boleh memuat password");
+
+    srv.abort();
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Fase 2 - Item 2: Atribut cookie sesi admin/finance (COOKIE_SAMESITE=strict|lax,
 // default strict), clear-cookie-nya, oauth_state tetap Lax, Secure hanya non-dev.

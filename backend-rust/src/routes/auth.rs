@@ -285,15 +285,27 @@ pub async fn handle_auth_login(
             state.rate_limiter_login.reset(&rate_key).await;
             u
         }
-        Err(err_msg) => {
+        Err(err) => {
             state.rate_limiter_login.record_failure(&rate_key).await;
+            if let crate::db::LoginError::NewlyLocked { user_id } = &err {
+                let _ = crate::db::write_audit_log(
+                    &state.pool,
+                    Some(*user_id),
+                    "LOGIN_LOCKED",
+                    None,
+                    serde_json::json!({}),
+                    None,
+                    Some(&client_ip),
+                )
+                .await;
+            }
             return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(LoginResponse {
                     ok: false,
                     role: payload.role,
                     display_name: String::new(),
-                    error: Some(err_msg),
+                    error: Some(err.to_string()),
                 }),
             ));
         }

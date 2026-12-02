@@ -988,15 +988,48 @@ pub async fn record_order_items(
 
 // ── Verifikasi Login Pengguna (Auth) ──────────────────────────────
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginError {
+    UsernameRequired,
+    PasswordRequired,
+    InvalidCredentials,
+    NewlyLocked { user_id: i64 },
+    Server,
+}
+
+impl LoginError {
+    pub fn user_message(&self) -> &'static str {
+        match self {
+            LoginError::UsernameRequired => "Username wajib diisi",
+            LoginError::PasswordRequired => "Password wajib diisi",
+            LoginError::InvalidCredentials | LoginError::NewlyLocked { .. } => {
+                "Username atau password salah"
+            }
+            LoginError::Server => "Terjadi kesalahan pada server. Silakan coba lagi.",
+        }
+    }
+}
+
+impl std::fmt::Display for LoginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.user_message())
+    }
+}
+
+impl std::error::Error for LoginError {}
+
+impl PartialEq<&str> for LoginError {
+    fn eq(&self, other: &&str) -> bool {
+        self.user_message() == *other
+    }
+}
+
 pub async fn verify_user_login(
     pool: &PgPool,
     role: &str,
     identifier: &str,
     password: &str,
-) -> Result<User, String> {
-    const GENERIC_AUTH_ERR: &str = "Username atau password salah";
-    const SERVER_ERR: &str = "Terjadi kesalahan pada server. Silakan coba lagi.";
-
+) -> Result<User, LoginError> {
     #[derive(sqlx::FromRow)]
     struct LoginUserRow {
         id: i64,
@@ -1012,10 +1045,10 @@ pub async fn verify_user_login(
 
     // Tolak username kosong — mencegah login tanpa identifier
     if id_clean.is_empty() {
-        return Err("Username wajib diisi".to_string());
+        return Err(LoginError::UsernameRequired);
     }
     if password.trim().is_empty() {
-        return Err("Password wajib diisi".to_string());
+        return Err(LoginError::PasswordRequired);
     }
 
     // Query TANPA fallback "OR $2 = ''" — identifier harus cocok persis
@@ -1034,16 +1067,20 @@ pub async fn verify_user_login(
         .bind(id_clean)
         .fetch_optional(pool)
         .await
-        .map_err(|_| SERVER_ERR.to_string())?;
+        .map_err(|_| LoginError::Server)?;
 
     let u = match user {
         Some(u) => u,
-        None => return Err(GENERIC_AUTH_ERR.to_string()),
+        None => {
+            let _ = crate::crypto::verify_password(password, crate::crypto::dummy_password_hash());
+            return Err(LoginError::InvalidCredentials);
+        }
     };
 
     // Akun masih dalam masa kunci -> tolak dengan pesan generik tanpa menambah failed_logins
     if u.is_locked {
-        return Err(GENERIC_AUTH_ERR.to_string());
+        let _ = crate::crypto::verify_password(password, crate::crypto::dummy_password_hash());
+        return Err(LoginError::InvalidCredentials);
     }
 
     let hash = u.password_hash.as_deref().unwrap_or("");
@@ -1066,14 +1103,19 @@ pub async fn verify_user_login(
                 END
             WHERE id = $1
               AND (locked_until IS NULL OR locked_until <= now())
+            RETURNING failed_logins, locked_until
         "#;
-        sqlx::query(upd_fail_sql)
+        let upd_row: Option<(i16, Option<DateTime<Utc>>)> = sqlx::query_as(upd_fail_sql)
             .bind(u.id)
-            .execute(pool)
+            .fetch_optional(pool)
             .await
-            .map_err(|_| SERVER_ERR.to_string())?;
+            .map_err(|_| LoginError::Server)?;
 
-        return Err(GENERIC_AUTH_ERR.to_string());
+        if let Some((_, Some(_))) = upd_row {
+            return Err(LoginError::NewlyLocked { user_id: u.id });
+        }
+
+        return Err(LoginError::InvalidCredentials);
     }
 
     // Login berhasil -> reset penghitung & lock secara atomik (tetap jaga race jika terkunci bersamaan)
@@ -1090,10 +1132,10 @@ pub async fn verify_user_login(
         .bind(u.id)
         .fetch_optional(pool)
         .await
-        .map_err(|_| SERVER_ERR.to_string())?;
+        .map_err(|_| LoginError::Server)?;
 
     if reset_row.is_none() {
-        return Err(GENERIC_AUTH_ERR.to_string());
+        return Err(LoginError::InvalidCredentials);
     }
 
     Ok(User {
