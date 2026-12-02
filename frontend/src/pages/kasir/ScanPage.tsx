@@ -17,14 +17,23 @@ import {
   Camera,
   List,
   Banknote,
+  Wallet,
 } from 'lucide-react'
-import { api } from '../../services/api'
-import { MenuItemScan, ScanResult, TodayData } from '../../types'
+import { api, ApiError } from '../../services/api'
+import { MenuItemScan, ScanResult, TodayData, PayoutPending } from '../../types'
 import { BrandLogo, Card, Badge } from '../../components/ui'
 import jsQR from 'jsqr'
 
 // ─── Tipe tampilan utama ───────────────────────────────────────────────
-type View = 'scan' | 'result' | 'today'
+type View = 'scan' | 'result' | 'today' | 'payout'
+
+// ─── Format hitung mundur dari detik server ────────────────────────────
+function formatCountdown(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds))
+  const minutes = Math.floor(safe / 60)
+  const seconds = safe % 60
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+}
 
 // ─── Komponen kartu hasil scan ─────────────────────────────────────────
 function ResultCard({
@@ -239,6 +248,23 @@ export default function ScanPage() {
   // State hari ini
   const [todayData, setTodayData] = useState<TodayData | null>(null)
 
+  // State pencairan (payout)
+  const [payoutPending, setPayoutPending] = useState<PayoutPending | null>(null)
+  const [payoutLoaded, setPayoutLoaded] = useState(false)
+  const [payoutError, setPayoutError] = useState<string | null>(null)
+  const [payoutSubmitting, setPayoutSubmitting] = useState<'confirm' | 'dispute' | null>(null)
+  const [disputeMode, setDisputeMode] = useState(false)
+  const [disputeReason, setDisputeReason] = useState('')
+  const [payoutResult, setPayoutResult] = useState<{
+    status: 'confirmed' | 'disputed'
+    receiptNo: string
+    amount: number
+  } | null>(null)
+  const [remainingSeconds, setRemainingSeconds] = useState(0)
+
+  const payoutFetchingRef = useRef(false)
+  const countdownExpiredRef = useRef(false)
+
   // QR Scanner refs
   const videoRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -299,6 +325,173 @@ export default function ScanPage() {
       setTodayData(res)
     } catch {
       // Abaikan jika gagal
+    }
+  }
+
+  // ── Muat payout pending milik tenant (tanpa request bertumpuk) ───────
+  const fetchPendingPayout = useCallback(async () => {
+    if (payoutFetchingRef.current) return
+    payoutFetchingRef.current = true
+    try {
+      const res = await api.kasir.getPendingPayout()
+      const pending = res.pending ?? null
+      setPayoutPending(pending)
+      setRemainingSeconds(pending ? pending.remaining_seconds : 0)
+      if (pending) {
+        if (pending.remaining_seconds > 0) countdownExpiredRef.current = false
+        setPayoutResult(null)
+      }
+      setPayoutError(null)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        navigate('/scan/masuk')
+        return
+      }
+      if (err instanceof ApiError && err.status === 404) {
+        setPayoutError('Data pencairan tidak ditemukan. Memuat ulang...')
+      } else {
+        setPayoutError(
+          err instanceof Error ? err.message : 'Gagal memuat data pencairan.'
+        )
+      }
+    } finally {
+      payoutFetchingRef.current = false
+      setPayoutLoaded(true)
+    }
+  }, [navigate])
+
+  // ── Polling 3 detik hanya saat tab Pencairan aktif & terlihat ────────
+  useEffect(() => {
+    if (view !== 'payout' || authLoading) return
+
+    let stopped = false
+    let intervalId: number | undefined
+
+    const run = () => {
+      if (stopped || document.hidden || payoutSubmitting !== null) return
+      void fetchPendingPayout()
+    }
+
+    run()
+    intervalId = window.setInterval(run, 3000)
+
+    const handleVisibility = () => {
+      if (!document.hidden) run()
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+
+    return () => {
+      stopped = true
+      if (intervalId !== undefined) window.clearInterval(intervalId)
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
+  }, [view, authLoading, payoutSubmitting, fetchPendingPayout])
+
+  // ── Hitung mundur lokal, nilai server tetap sumber kebenaran ─────────
+  useEffect(() => {
+    if (view !== 'payout') return
+    if (!payoutPending || payoutResult || payoutSubmitting) return
+
+    if (remainingSeconds <= 0) {
+      if (!countdownExpiredRef.current) {
+        countdownExpiredRef.current = true
+        void fetchPendingPayout()
+      }
+      return
+    }
+
+    const timeout = window.setTimeout(() => {
+      setRemainingSeconds((prev) => Math.max(0, prev - 1))
+    }, 1000)
+
+    return () => window.clearTimeout(timeout)
+  }, [view, payoutPending, payoutResult, payoutSubmitting, remainingSeconds, fetchPendingPayout])
+
+  // ── Konfirmasi penerimaan dana ──────────────────────────────────────
+  const handleConfirmPayout = async () => {
+    if (!payoutPending || payoutSubmitting) return
+    const { id, receipt_no, amount } = payoutPending
+    setPayoutSubmitting('confirm')
+    setPayoutError(null)
+    try {
+      const res = await api.kasir.confirmPayout(id)
+      setPayoutResult({
+        status: 'confirmed',
+        receiptNo: res.receiptNo || receipt_no,
+        amount: res.amount ?? amount,
+      })
+      setPayoutPending(null)
+      setRemainingSeconds(0)
+      setDisputeMode(false)
+      setDisputeReason('')
+      countdownExpiredRef.current = false
+      await fetchPendingPayout()
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        navigate('/scan/masuk')
+        return
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        setPayoutError(
+          'Pencairan sudah tidak berstatus pending atau sudah kedaluwarsa. Data dimuat ulang.'
+        )
+      } else if (err instanceof ApiError && err.status === 404) {
+        setPayoutError('Pencairan tidak ditemukan untuk stan ini. Data dimuat ulang.')
+      } else {
+        setPayoutError(
+          err instanceof Error ? err.message : 'Gagal mengonfirmasi pencairan.'
+        )
+      }
+      await fetchPendingPayout()
+    } finally {
+      setPayoutSubmitting(null)
+    }
+  }
+
+  // ── Kirim sanggahan (dispute) ───────────────────────────────────────
+  const handleDisputePayout = async () => {
+    if (!payoutPending || payoutSubmitting) return
+    const reason = disputeReason.trim()
+    if (!reason) {
+      setPayoutError('Alasan sanggahan wajib diisi.')
+      return
+    }
+    if (reason.length > 500) {
+      setPayoutError('Alasan sanggahan maksimal 500 karakter.')
+      return
+    }
+
+    const { id, receipt_no, amount } = payoutPending
+    setPayoutSubmitting('dispute')
+    setPayoutError(null)
+    try {
+      await api.kasir.disputePayout(id, reason)
+      setPayoutResult({ status: 'disputed', receiptNo: receipt_no, amount })
+      setPayoutPending(null)
+      setRemainingSeconds(0)
+      setDisputeMode(false)
+      setDisputeReason('')
+      countdownExpiredRef.current = false
+      await fetchPendingPayout()
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        navigate('/scan/masuk')
+        return
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        setPayoutError(
+          'Pencairan sudah tidak berstatus pending atau sudah kedaluwarsa. Data dimuat ulang.'
+        )
+      } else if (err instanceof ApiError && err.status === 404) {
+        setPayoutError('Pencairan tidak ditemukan untuk stan ini. Data dimuat ulang.')
+      } else {
+        setPayoutError(
+          err instanceof Error ? err.message : 'Gagal mengirim sanggahan.'
+        )
+      }
+      await fetchPendingPayout()
+    } finally {
+      setPayoutSubmitting(null)
     }
   }
 
@@ -479,6 +672,7 @@ export default function ScanPage() {
           {[
             { id: 'scan', label: 'Scanner', icon: Camera },
             { id: 'today', label: 'Hari Ini', icon: List },
+            { id: 'payout', label: 'Pencairan', icon: Wallet },
           ].map(({ id, label, icon: Icon }) => (
             <button
               type="button"
@@ -743,6 +937,230 @@ export default function ScanPage() {
               type="button"
               onClick={loadToday}
               className="w-full min-h-[42px] flex items-center justify-center gap-2 bg-surface hover:bg-slate-50 border border-line rounded-xl py-2.5 text-xs font-semibold text-ink transition-colors shadow-card cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5 text-brand-blue" strokeWidth={1.5} />
+              <span>Refresh Data</span>
+            </button>
+          </div>
+        )}
+
+        {/* ======= VIEW: PENCAIRAN ======= */}
+        {view === 'payout' && (
+          <div className="space-y-4">
+            {payoutError && (
+              <div className="bg-rose-50 border border-rose-200 text-rose-700 text-[11px] p-3 rounded-xl flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" strokeWidth={1.5} />
+                <span>{payoutError}</span>
+              </div>
+            )}
+
+            {payoutResult && (
+              <Card
+                padding="sm"
+                className={
+                  payoutResult.status === 'confirmed'
+                    ? 'border-emerald-200 bg-emerald-50/70 space-y-2'
+                    : 'border-amber-200 bg-amber-50/70 space-y-2'
+                }
+              >
+                <div className="flex items-center gap-2">
+                  {payoutResult.status === 'confirmed' ? (
+                    <CheckCircle2 className="w-5 h-5 text-emerald-700" strokeWidth={1.5} />
+                  ) : (
+                    <AlertCircle className="w-5 h-5 text-amber-700" strokeWidth={1.5} />
+                  )}
+                  <span
+                    className={`text-xs font-bold ${
+                      payoutResult.status === 'confirmed' ? 'text-emerald-700' : 'text-amber-800'
+                    }`}
+                  >
+                    {payoutResult.status === 'confirmed'
+                      ? 'Penerimaan dana dikonfirmasi'
+                      : 'Sanggahan berhasil dikirim'}
+                  </span>
+                </div>
+                <div className="bg-surface rounded-xl border border-line p-3 text-xs space-y-1.5">
+                  <div className="flex justify-between gap-2">
+                    <span className="text-ink-secondary">Nomor Kuitansi</span>
+                    <span className="font-mono font-bold text-ink break-all text-right">
+                      {payoutResult.receiptNo || '-'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2 border-t border-slate-100 pt-1.5">
+                    <span className="text-ink-secondary">Nominal</span>
+                    <span className="font-bold text-ink tabular-nums">
+                      Rp{payoutResult.amount.toLocaleString('id')}
+                    </span>
+                  </div>
+                </div>
+              </Card>
+            )}
+
+            {!payoutLoaded && !payoutPending ? (
+              <Card padding="sm" className="flex items-center justify-center gap-2 py-8">
+                <Loader2 className="w-4 h-4 animate-spin text-brand-blue" strokeWidth={1.5} />
+                <span className="text-xs text-ink-secondary font-medium">
+                  Memuat data pencairan...
+                </span>
+              </Card>
+            ) : payoutPending ? (
+              <Card padding="sm" className="space-y-4">
+                <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                  <span className="text-xs font-bold text-ink">Pencairan Menunggu Konfirmasi</span>
+                  <Badge tone="amber" dot>
+                    Pending
+                  </Badge>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex justify-between gap-2 text-xs">
+                    <span className="text-ink-secondary">Nomor Kuitansi</span>
+                    <span className="font-mono font-bold text-ink break-all text-right">
+                      {payoutPending.receipt_no || '-'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="text-ink-secondary">Nominal</span>
+                    <span className="text-xl font-extrabold text-emerald-700 font-mono tabular-nums">
+                      Rp{payoutPending.amount.toLocaleString('id')}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-line bg-subtle p-3 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-ink-secondary">
+                    <Clock className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    <span>Sisa waktu konfirmasi</span>
+                  </div>
+                  <span
+                    className={`font-mono text-lg font-extrabold tabular-nums ${
+                      remainingSeconds <= 0 ? 'text-rose-600' : 'text-ink'
+                    }`}
+                  >
+                    {formatCountdown(remainingSeconds)}
+                  </span>
+                </div>
+                {remainingSeconds <= 0 && (
+                  <div className="text-[11px] text-rose-600 font-medium text-center">
+                    Waktu habis. Sedang menyegarkan data dari server...
+                  </div>
+                )}
+
+                <div className="bg-blue-50/70 border border-blue-100 rounded-xl p-3 text-[11px] text-blue-900">
+                  Periksa kembali: kuitansi{' '}
+                  <span className="font-mono font-bold">{payoutPending.receipt_no || '-'}</span>{' '}
+                  dengan nominal{' '}
+                  <span className="font-bold">Rp{payoutPending.amount.toLocaleString('id')}</span>.
+                </div>
+
+                {!disputeMode ? (
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={handleConfirmPayout}
+                      disabled={payoutSubmitting !== null || remainingSeconds <= 0}
+                      className="w-full min-h-[44px] flex items-center justify-center gap-2 bg-brand-blue hover:bg-brand-blue-hover disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold rounded-xl py-2.5 text-xs shadow-card transition-colors cursor-pointer"
+                    >
+                      {payoutSubmitting === 'confirm' ? (
+                        <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4" strokeWidth={1.5} />
+                      )}
+                      <span>
+                        {payoutSubmitting === 'confirm'
+                          ? 'Memproses...'
+                          : 'Terima, jumlah sesuai'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDisputeMode(true)
+                        setPayoutError(null)
+                      }}
+                      disabled={payoutSubmitting !== null || remainingSeconds <= 0}
+                      className="w-full min-h-[44px] flex items-center justify-center gap-2 bg-surface hover:bg-rose-50 border border-line hover:border-rose-200 disabled:opacity-40 disabled:cursor-not-allowed text-rose-600 font-semibold rounded-xl py-2.5 text-xs transition-colors cursor-pointer"
+                    >
+                      <XCircle className="w-4 h-4" strokeWidth={1.5} />
+                      <span>Jumlah tidak sesuai</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <label
+                      htmlFor="dispute-reason"
+                      className="block text-xs font-semibold text-ink"
+                    >
+                      Alasan tidak sesuai <span className="text-rose-600">*</span>
+                    </label>
+                    <textarea
+                      id="dispute-reason"
+                      value={disputeReason}
+                      onChange={(e) => setDisputeReason(e.target.value)}
+                      maxLength={500}
+                      rows={3}
+                      required
+                      autoFocus
+                      disabled={payoutSubmitting === 'dispute'}
+                      placeholder="Contoh: Nominal yang diterima tidak sesuai dengan kuitansi."
+                      className="w-full bg-subtle border border-line text-ink rounded-xl px-3 py-2.5 text-xs focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue resize-none disabled:opacity-60"
+                    />
+                    <div className="flex justify-between text-[10px] text-ink-secondary">
+                      <span>Wajib diisi, maksimal 500 karakter</span>
+                      <span className="tabular-nums">{disputeReason.length}/500</span>
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDisputeMode(false)
+                          setDisputeReason('')
+                        }}
+                        disabled={payoutSubmitting === 'dispute'}
+                        className="flex-1 min-h-[44px] flex items-center justify-center bg-surface hover:bg-slate-50 border border-line disabled:opacity-40 text-ink-secondary font-semibold rounded-xl py-2.5 text-xs transition-colors cursor-pointer"
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDisputePayout}
+                        disabled={
+                          payoutSubmitting !== null ||
+                          remainingSeconds <= 0 ||
+                          !disputeReason.trim()
+                        }
+                        className="flex-[2] min-h-[44px] flex items-center justify-center gap-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold rounded-xl py-2.5 text-xs shadow-card transition-colors cursor-pointer"
+                      >
+                        {payoutSubmitting === 'dispute' ? (
+                          <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.5} />
+                        ) : (
+                          <XCircle className="w-4 h-4" strokeWidth={1.5} />
+                        )}
+                        <span>
+                          {payoutSubmitting === 'dispute' ? 'Mengirim...' : 'Kirim Sanggahan'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </Card>
+            ) : (
+              <Card padding="sm" className="text-center space-y-2 py-10">
+                <Wallet className="w-8 h-8 text-ink-muted mx-auto" strokeWidth={1.5} />
+                <div className="text-xs font-semibold text-ink">
+                  Belum ada pencairan yang menunggu konfirmasi
+                </div>
+                <div className="text-[11px] text-ink-secondary">
+                  Data akan diperbarui otomatis selama tab ini terbuka.
+                </div>
+              </Card>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void fetchPendingPayout()}
+              disabled={payoutLoaded && payoutSubmitting !== null}
+              className="w-full min-h-[42px] flex items-center justify-center gap-2 bg-surface hover:bg-slate-50 border border-line rounded-xl py-2.5 text-xs font-semibold text-ink transition-colors shadow-card cursor-pointer disabled:opacity-40"
             >
               <RotateCcw className="w-3.5 h-3.5 text-brand-blue" strokeWidth={1.5} />
               <span>Refresh Data</span>

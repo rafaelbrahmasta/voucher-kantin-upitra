@@ -128,3 +128,32 @@ export interface TodayData {
   total: number
   recent?: RecentScanItem[]
 }
+
+// Pencairan (payout) tenant
+export interface PayoutPending {
+  id: number
+  receipt_no: string
+  amount: number
+  created_at: string
+  remaining_seconds: number
+}
+
+export interface PayoutPendingResponse {
+  pending: PayoutPending | null
+}
+
+export interface PayoutConfirmResult {
+  ok: boolean
+  payoutId: number
+  settlementId?: number
+  status: string
+  receiptNo: string
+  amount: number
+}
+
+export interface PayoutDisputeResult {
+  ok: boolean
+  payoutId: number
+  settlementId?: number | null
+  status: string
+}

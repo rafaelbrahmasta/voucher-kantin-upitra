@@ -1,7 +1,30 @@
-import { Staff, StaffVoucherData, Tenant, Transaction, AdminSummaryData, AuthSession, MenuItemScan, ScanResult, TodayData } from '../types'
+import {
+  Staff,
+  StaffVoucherData,
+  Tenant,
+  Transaction,
+  AdminSummaryData,
+  AuthSession,
+  MenuItemScan,
+  ScanResult,
+  TodayData,
+  PayoutPendingResponse,
+  PayoutConfirmResult,
+  PayoutDisputeResult,
+} from '../types'
 import { handleUnauthorizedResponse, resetSessionUnauthorized } from './authSession'
 
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '') + '/api'
+
+export class ApiError extends Error {
+  status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const cleanPath = path.startsWith('/api/') || path === '/api'
@@ -23,7 +46,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     }
     const errorData = await res.json().catch(() => null)
     const message = errorData?.error || errorData?.message || `Terjadi kesalahan (HTTP ${res.status})`
-    throw new Error(message)
+    throw new ApiError(message, res.status)
   }
 
   return res.json()
@@ -249,5 +272,15 @@ export const api = {
     getTenants: () =>
       request<{ tenants: Array<{ id: number; name: string; stall: string }> }>('/scan/tenants'),
     logout: () => request<{ ok: boolean }>('/scan/logout', { method: 'POST' }),
+
+    // Pencairan (payout) milik tenant yang sedang login
+    getPendingPayout: () => request<PayoutPendingResponse>('/payout/pending'),
+    confirmPayout: (id: number) =>
+      request<PayoutConfirmResult>(`/payout/${id}/confirm`, { method: 'POST' }),
+    disputePayout: (id: number, reason: string) =>
+      request<PayoutDisputeResult>(`/payout/${id}/dispute`, {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      }),
   },
 }
