@@ -19,6 +19,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub config: config::Config,
     pub rate_limiter_code: rate_limit::RateLimiter,
+    pub rate_limiter_short_code: rate_limit::RateLimiter,
     pub rate_limiter_pair: rate_limit::RateLimiter,
     pub rate_limiter_login: rate_limit::RateLimiter,
 }

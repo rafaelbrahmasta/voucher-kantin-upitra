@@ -57,6 +57,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.voucher_auto_issue_enabled,
         cfg.mail_rate_per_minute
     );
+    if mail_provider.provider_name() == "dry_run" && cfg.env != "dev" {
+        tracing::warn!(
+            "⚠️ MODE EMAIL MOCK AKTIF di luar dev (APP_ENV={}): email TIDAK benar-benar dikirim. Lengkapi GRAPH_CLIENT_ID/GRAPH_TENANT_ID/GRAPH_CLIENT_SECRET/MAIL_SENDER dan set MAIL_PROVIDER=graph untuk pengiriman nyata.",
+            cfg.env
+        );
+    }
 
     // Worker pengirim antrean email_outbox (FOR UPDATE SKIP LOCKED + rate limit + retensi body)
     mail_worker::spawn_mail_worker(pool.clone(), cfg.clone(), mail_provider);
@@ -168,7 +174,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(AppState {
         pool,
         config: cfg.clone(),
-        rate_limiter_code: RateLimiter::new(8, 60), // Maksimal 8 percobaan salah per menit
+        rate_limiter_code: RateLimiter::new(8, 60), // Maksimal 8 percobaan scan QR salah per menit
+        rate_limiter_short_code: RateLimiter::new(10, 60), // Maksimal 10 percobaan kode pendek salah per menit
         rate_limiter_pair: RateLimiter::new(8, 60), // Maksimal 8 percobaan pairing salah per menit
         rate_limiter_login: RateLimiter::new(5, 60), // Maksimal 5 percobaan login salah per menit
     });

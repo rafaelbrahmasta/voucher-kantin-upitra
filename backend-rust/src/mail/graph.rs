@@ -20,6 +20,7 @@ pub struct GraphConfig {
     pub client_secret: String,
     pub sender_email: String,
     pub sender_name: String,
+    pub save_to_sent_items: bool,
     pub token_url_override: Option<String>,
     pub graph_base_url_override: Option<String>,
 }
@@ -215,7 +216,7 @@ impl GraphMailProvider {
 
         serde_json::json!({
             "message": message,
-            "saveToSentItems": true
+            "saveToSentItems": self.cfg.save_to_sent_items
         })
     }
 
@@ -422,6 +423,7 @@ mod tests {
             client_secret: "sec".into(),
             sender_email: "voucher@upitra.ac.id".into(),
             sender_name: "Voucher UPITRA".into(),
+            save_to_sent_items: false,
             token_url_override: None,
             graph_base_url_override: None,
         })
@@ -438,7 +440,7 @@ mod tests {
         };
 
         let body = provider.build_send_mail_body(&payload);
-        assert_eq!(body["saveToSentItems"], serde_json::json!(true));
+        assert_eq!(body["saveToSentItems"], serde_json::json!(false));
         assert_eq!(body["message"]["subject"], "Subjek Tes");
         assert_eq!(body["message"]["body"]["contentType"], "HTML");
         assert_eq!(
@@ -541,6 +543,7 @@ mod tests {
             client_secret: "secret-abc".into(),
             sender_email: "voucher@upitra.ac.id".into(),
             sender_name: "Voucher UPITRA".into(),
+            save_to_sent_items: false,
             token_url_override: Some(format!("http://{}/token", addr)),
             graph_base_url_override: Some(format!("http://{}/v1.0", addr)),
         })
@@ -581,6 +584,7 @@ mod tests {
             client_secret: "secret-abc".into(),
             sender_email: "voucher@upitra.ac.id".into(),
             sender_name: "Voucher UPITRA".into(),
+            save_to_sent_items: false,
             token_url_override: Some(format!("http://{}/token", addr)),
             graph_base_url_override: Some(format!("http://{}/v1.0", addr)),
         })

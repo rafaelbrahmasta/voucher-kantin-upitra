@@ -295,6 +295,12 @@ impl MailProvider for SmtpLocalMailProvider {
 }
 
 pub fn build_mail_provider(cfg: &Config) -> Result<Arc<dyn MailProvider>, String> {
+    if cfg.is_mock_mail_mode() {
+        return Ok(Arc::new(DryRunMailProvider {
+            dry_run_log: cfg.mail_dry_run_log,
+        }));
+    }
+
     cfg.validate_mail_config()?;
 
     match cfg.mail_provider.as_str() {
@@ -308,6 +314,7 @@ pub fn build_mail_provider(cfg: &Config) -> Result<Arc<dyn MailProvider>, String
                 client_secret: cfg.graph_client_secret.clone().unwrap_or_default(),
                 sender_email: cfg.mail_sender.clone().unwrap_or_default(),
                 sender_name: cfg.mail_sender_name.clone(),
+                save_to_sent_items: cfg.mail_save_to_sent_items,
                 token_url_override: None,
                 graph_base_url_override: None,
             };

@@ -387,7 +387,7 @@ pub async fn handle_scan_code(
 
     let client_ip = get_client_ip(&headers);
     let rate_key = format!("{}:{}", client_ip, tenant_id);
-    if state.rate_limiter_code.is_blocked(&rate_key).await {
+    if state.rate_limiter_short_code.is_blocked(&rate_key).await {
         return Ok(Json(ScanResult {
             result: "invalid".to_string(),
             staff: None,
@@ -404,7 +404,7 @@ pub async fn handle_scan_code(
     let normalized = match crypto::normalize_short_code(&payload.code) {
         Some(c) => c,
         None => {
-            state.rate_limiter_code.record_failure(&rate_key).await;
+            state.rate_limiter_short_code.record_failure(&rate_key).await;
             return Ok(Json(ScanResult {
                 result: "invalid".to_string(),
                 staff: None,
@@ -429,9 +429,9 @@ pub async fn handle_scan_code(
     match res {
         Ok(r) => {
             if r.result == "ok" {
-                state.rate_limiter_code.reset(&rate_key).await;
+                state.rate_limiter_short_code.reset(&rate_key).await;
             } else if r.result == "invalid" {
-                state.rate_limiter_code.record_failure(&rate_key).await;
+                state.rate_limiter_short_code.record_failure(&rate_key).await;
             }
             Ok(Json(r))
         }

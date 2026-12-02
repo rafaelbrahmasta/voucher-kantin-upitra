@@ -1264,6 +1264,7 @@ async fn test_employee_http_endpoints_and_audit() -> Result<(), Box<dyn std::err
         pool: pool.clone(),
         config: cfg.clone(),
         rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_short_code: RateLimiter::new(10, 60),
         rate_limiter_pair: RateLimiter::new(8, 60),
         rate_limiter_login: RateLimiter::new(5, 60),
     });
@@ -1665,6 +1666,7 @@ async fn test_get_staff_endpoints_are_strictly_readonly() -> Result<(), Box<dyn 
         pool: pool.clone(),
         config: cfg.clone(),
         rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_short_code: RateLimiter::new(10, 60),
         rate_limiter_pair: RateLimiter::new(8, 60),
         rate_limiter_login: RateLimiter::new(5, 60),
     });
@@ -1914,6 +1916,7 @@ async fn test_mail_admin_http_endpoints_and_test_email_guards() -> Result<(), Bo
         pool: pool.clone(),
         config: cfg.clone(),
         rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_short_code: RateLimiter::new(10, 60),
         rate_limiter_pair: RateLimiter::new(8, 60),
         rate_limiter_login: RateLimiter::new(5, 60),
     });
@@ -2570,6 +2573,7 @@ async fn test_payout_confirm_dispute_pending_endpoints(
         pool: pool.clone(),
         config: cfg.clone(),
         rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_short_code: RateLimiter::new(10, 60),
         rate_limiter_pair: RateLimiter::new(8, 60),
         rate_limiter_login: RateLimiter::new(5, 60),
     });
@@ -3760,6 +3764,7 @@ async fn test_login_lockout_audit_once_and_generic_errors(
         pool: pool.clone(),
         config: base_cfg,
         rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_short_code: RateLimiter::new(10, 60),
         rate_limiter_pair: RateLimiter::new(8, 60),
         rate_limiter_login: RateLimiter::new(50, 60),
     });
@@ -3913,6 +3918,7 @@ async fn test_auth_cookie_samesite_and_secure_attributes() -> Result<(), Box<dyn
             pool: pool.clone(),
             config: cfg,
             rate_limiter_code: RateLimiter::new(8, 60),
+            rate_limiter_short_code: RateLimiter::new(10, 60),
             rate_limiter_pair: RateLimiter::new(8, 60),
             rate_limiter_login: RateLimiter::new(50, 60),
         });
@@ -4123,6 +4129,7 @@ async fn test_sliding_session_expiry_and_polling_exclusions(
         pool: pool.clone(),
         config: cfg,
         rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_short_code: RateLimiter::new(10, 60),
         rate_limiter_pair: RateLimiter::new(8, 60),
         rate_limiter_login: RateLimiter::new(50, 60),
     });

@@ -184,6 +184,19 @@ impl Config {
             && self.mail_sender.as_deref().is_some_and(|s| is_valid_email(s.trim()))
     }
 
+    pub fn is_mock_mail_mode(&self) -> bool {
+        if self.mail_provider == "graph" {
+            return false;
+        }
+        self.env == "dev"
+            || self
+                .graph_client_id
+                .as_deref()
+                .map(str::trim)
+                .map(str::is_empty)
+                .unwrap_or(true)
+    }
+
     pub fn from_env() -> Result<Self, String> {
         // Muat file .env dari folder saat ini atau folder parent
         let _ = dotenvy::from_filename(".env");
@@ -321,7 +334,9 @@ impl Config {
         };
 
         cfg.validate_cookie_samesite()?;
-        cfg.validate_mail_config()?;
+        if !cfg.is_mock_mail_mode() {
+            cfg.validate_mail_config()?;
+        }
         Ok(cfg)
     }
 }
@@ -403,6 +418,28 @@ mod tests {
         let dbg = format!("{:?}", cfg);
         assert!(!dbg.contains("super-secret-value-123"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_is_mock_mail_mode_rules() {
+        let mut cfg = base_test_cfg();
+        cfg.env = "dev".to_string();
+        cfg.graph_client_id = None;
+        assert!(cfg.is_mock_mail_mode());
+
+        cfg.env = "prod".to_string();
+        cfg.graph_client_id = None;
+        assert!(cfg.is_mock_mail_mode());
+
+        cfg.graph_client_id = Some("cid".to_string());
+        assert!(!cfg.is_mock_mail_mode());
+
+        cfg.mail_provider = "graph".to_string();
+        cfg.graph_client_id = None;
+        assert!(!cfg.is_mock_mail_mode());
+
+        cfg.env = "dev".to_string();
+        assert!(!cfg.is_mock_mail_mode());
     }
 
     #[test]

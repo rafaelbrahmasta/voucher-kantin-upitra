@@ -109,8 +109,9 @@ Server akan aktif di: **`http://localhost:8080`**
 
 ### ⏰ 1. Otomatisasi Terkontrol & Aman (`VOUCHER_AUTO_ISSUE_ENABLED` + `auto_issue`)
 Untuk mencegah pengiriman massal yang tidak disengaja ke data pegawai sebelum kesiapan produksi dikonfirmasi:
-- Penjadwal otomatis hari kerja (`10:00–16:00 WIB`) secara default **NONAKTIF** (`VOUCHER_AUTO_ISSUE_ENABLED=false`).
+- Penjadwal otomatis hari kerja mengirim email mulai `09:55 WIB` (voucher tetap berlaku `10:00–16:00 WIB`) secara default **NONAKTIF** (`VOUCHER_AUTO_ISSUE_ENABLED=false`).
 - Saat `VOUCHER_AUTO_ISSUE_ENABLED=true`, penjadwal otomatis **hanya** menerbitkan voucher untuk baris `staff` yang memiliki `is_active = true` dan `auto_issue = true` (kolom migrasi `0006_email_outbox.sql`).
+- Pengiriman dimulai `09:55 WIB` agar antrean email selesai sebelum jam berlaku voucher, dengan mempertimbangkan pembatasan kecepatan kirim Exchange Online (`MAIL_RATE_PER_MINUTE`).
 - Seluruh permintaan penerbitan/pengiriman ulang memasukkan tugas email ke tabel **`email_outbox`** dalam transaksi database yang sama dan diproses di latar belakang oleh worker ber-rate-limit (`MAIL_RATE_PER_MINUTE=20`).
 - Mode pengiriman email default adalah **`MAIL_PROVIDER=dry_run`** (tidak mengirim email sungguhan ke mana pun). Lihat panduan serah terima IT Microsoft 365 pada [docs/MAIL_GRAPH_SETUP.md](docs/MAIL_GRAPH_SETUP.md) saat izin Microsoft Graph `Mail.Send` sudah siap.
 
@@ -167,7 +168,7 @@ cargo run --bin issue_vouchers -- --date 2026-11-20 --force --resend
 3. **Pemberitahuan Kadaluwarsa & Konfirmasi Kirim Ulang:** Pada portal Admin Staf, tombol kirim ulang voucher akan menampilkan konfirmasi tegas *"QR lama akan tidak berlaku. Lanjutkan?"* jika voucher telah terkirim sebelumnya. Pembuatan ulang token otomatis ditolak jika staf nonaktif, voucher sudah berstatus `used`, atau telah melewati batas 16:00 WIB.
 4. **Isolasi Kegagalan Batch Penerbitan:** Kesalahan database pada satu staf tidak menghentikan penerbitan staf lainnya. Staf yang gagal dicatat ke daftar error rincian dan dilaporkan lewat metrik `failed_count`.
 5. **Pairing Kasir Anti-Spoofing:** Kasir hanya bisa terhubung dengan memasukkan kode aktivasi 10 karakter yang sah dari Admin IT. Mode bypass stan langsung telah dinonaktifkan.
-6. **Perlindungan Brute-Force (Rate Limiter):** Endpoint verifikasi kode voucher darurat dan kode pairing kasir dibatasi maksimal 8 percobaan salah per menit per IP (`HTTP 429 Too Many Requests`).
+6. **Perlindungan Brute-Force (Rate Limiter):** Endpoint scan QR dan pairing kasir dibatasi maksimal 8 percobaan salah per menit per IP, sedangkan verifikasi kode voucher pendek dibatasi maksimal 10 percobaan salah per menit per IP (`HTTP 429 Too Many Requests`).
 7. **Jejak Audit Finansial (Tamper-Evident):** Seluruh aktivitas krusial (penerbitan voucher, kirim ulang, pairing kasir, pembaruan rekening, dan pencairan kas) dicatat ke tabel `audit_log` dengan hash kriptografi berantai (prev_hash & row_hash).
 8. **Integritas Transaksi & Audit:** Staf dan stan yang memiliki riwayat voucher tidak dapat di-hard delete untuk menjaga akurasi laporan keuangan kampus (tersedia opsi Deaktivasi / Nonaktifkan).
 9. **Pencatatan Menu Pemesanan:** Rincian pesanan menu saat pemindaian voucher otomatis dicatat secara atomik ke tabel `voucher_items`.
