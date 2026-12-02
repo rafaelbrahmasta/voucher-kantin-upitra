@@ -8,6 +8,7 @@ import {
 } from 'lucide-react'
 import { useLocation } from 'react-router-dom'
 import { api } from '../../services/api'
+import { handleUnauthorizedResponse } from '../../services/authSession'
 import { Transaction } from '../../types'
 import { Card, Badge, PageHeader } from '../../components/ui'
 
@@ -68,6 +69,10 @@ export default function AdminTransactionsPage() {
       const params = new URLSearchParams({ dari, sampai })
       const url = `${apiBase}/api/finance/export?${params.toString()}`
       const res = await fetch(url, { credentials: 'include' })
+      if (res.status === 401) {
+        handleUnauthorizedResponse('/api/finance/export')
+        return
+      }
       if (!res.ok) throw new Error('Gagal mengunduh rekap')
       const blob = await res.blob()
       const link = document.createElement('a')

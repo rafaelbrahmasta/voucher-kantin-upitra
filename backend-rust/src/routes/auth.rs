@@ -9,6 +9,9 @@ use time::Duration;
 
 use crate::crypto::{self, AdminSession};
 use crate::AppState;
+const SLIDING_IDLE_SECS: i64 = 15 * 60;
+const ABSOLUTE_MAX_SECS: i64 = 8 * 3600;
+
 fn parse_same_site(val: &str) -> SameSite {
     if val.eq_ignore_ascii_case("lax") {
         SameSite::Lax
@@ -17,19 +20,79 @@ fn parse_same_site(val: &str) -> SameSite {
     }
 }
 
-/// Helper: buat cookie sesi admin/finance (HttpOnly, SameSite=Strict/Lax, Secure hanya non-dev)
+/// Helper: buat cookie sesi admin/finance (HttpOnly, SameSite=Strict/Lax, Secure hanya non-dev, Max-Age dibatasi sisa waktu)
 fn make_auth_cookie<'c>(
     name: &'c str,
     value: String,
     is_https: bool,
     same_site: SameSite,
+    max_age_secs: i64,
 ) -> Cookie<'c> {
     Cookie::build((name, value))
         .path("/")
         .http_only(true)
+        .max_age(Duration::seconds(max_age_secs.max(0)))
         .same_site(same_site)
         .secure(is_https)
         .build()
+}
+
+fn build_initial_session_cookie<'c>(
+    config: &crate::config::Config,
+    cookie_name: &'c str,
+    sess: &AdminSession,
+    now_unix: i64,
+) -> Cookie<'c> {
+    let abs_exp_unix = now_unix + ABSOLUTE_MAX_SECS;
+    let exp_unix = (now_unix + SLIDING_IDLE_SECS).min(abs_exp_unix);
+    let token = crypto::encode_admin_session_with_abs(&config.qr_key, sess, exp_unix, abs_exp_unix);
+    let is_https = config.env != "dev";
+    let same_site = parse_same_site(&config.cookie_samesite);
+    make_auth_cookie(cookie_name, token, is_https, same_site, exp_unix - now_unix)
+}
+
+fn is_polling_request(req: &axum::extract::Request) -> bool {
+    if req.method() != axum::http::Method::GET {
+        return false;
+    }
+    let raw_path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map(|u| u.0.path())
+        .unwrap_or_else(|| req.uri().path());
+    let path = raw_path.trim_end_matches('/');
+    matches!(
+        path,
+        "/api/admin/summary"
+            | "/api/employees/summary"
+            | "/api/admin/staff"
+            | "/api/finance/summary"
+            | "/api/finance/payouts"
+            | "/api/auth/me"
+    )
+}
+
+fn attach_sliding_cookie(
+    headers: &mut axum::http::HeaderMap,
+    config: &crate::config::Config,
+    cookie_name: &str,
+    decoded: &crypto::DecodedAdminSession,
+    now_unix: i64,
+) {
+    let new_exp_unix = (now_unix + SLIDING_IDLE_SECS).min(decoded.abs_exp_unix);
+    let max_age_secs = (new_exp_unix - now_unix).max(0);
+    let token = crypto::encode_admin_session_with_abs(
+        &config.qr_key,
+        &decoded.session,
+        new_exp_unix,
+        decoded.abs_exp_unix,
+    );
+    let is_https = config.env != "dev";
+    let same_site = parse_same_site(&config.cookie_samesite);
+    let cookie = make_auth_cookie(cookie_name, token, is_https, same_site, max_age_secs);
+    if let Ok(val) = axum::http::HeaderValue::from_str(&cookie.to_string()) {
+        headers.append(axum::http::header::SET_COOKIE, val);
+    }
 }
 
 fn make_clear_cookie<'c>(name: &'c str, is_https: bool, same_site: SameSite) -> Cookie<'c> {
@@ -236,10 +299,7 @@ pub async fn handle_auth_login(
         }
     };
 
-    let now = Utc::now();
-    let exp = now + chrono::Duration::hours(8);
-    let exp_unix = exp.timestamp();
-
+    let now_unix = Utc::now().timestamp();
     let cookie_name = if role == "admin" { ADMIN_COOKIE } else { FINANCE_COOKIE };
     let opposing_cookie = if role == "admin" { FINANCE_COOKIE } else { ADMIN_COOKIE };
 
@@ -248,12 +308,11 @@ pub async fn handle_auth_login(
         display_name: user.display_name.clone(),
         role: role.to_string(),
     };
-    let token = crypto::encode_admin_session(&state.config.qr_key, &sess, exp_unix);
 
     let is_https = state.config.env != "dev";
     let same_site = parse_same_site(&state.config.cookie_samesite);
     let updated_jar = jar
-        .add(make_auth_cookie(cookie_name, token, is_https, same_site))
+        .add(build_initial_session_cookie(&state.config, cookie_name, &sess, now_unix))
         .add(make_clear_cookie(opposing_cookie, is_https, same_site));
 
     Ok((
@@ -275,9 +334,23 @@ pub async fn admin_auth_middleware(
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     let now_unix = Utc::now().timestamp();
     if let Some(cookie) = jar.get(ADMIN_COOKIE) {
-        if let Some(sess) = crypto::decode_admin_session(&state.config.qr_key, cookie.value(), now_unix) {
-            if sess.role == "admin" {
-                return Ok(next.run(req).await);
+        if let Some(decoded) =
+            crypto::decode_admin_session_with_meta(&state.config.qr_key, cookie.value(), now_unix)
+        {
+            if decoded.session.role == "admin" {
+                let skip_renew = is_polling_request(&req);
+                let mut res = next.run(req).await;
+                if !skip_renew && res.status() != StatusCode::UNAUTHORIZED {
+                    let renew_now = Utc::now().timestamp();
+                    attach_sliding_cookie(
+                        res.headers_mut(),
+                        &state.config,
+                        ADMIN_COOKIE,
+                        &decoded,
+                        renew_now,
+                    );
+                }
+                return Ok(res);
             }
         }
     }
@@ -297,26 +370,50 @@ pub async fn finance_auth_middleware(
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     let now_unix = Utc::now().timestamp();
+    let mut authenticated: Option<(&'static str, crypto::DecodedAdminSession)> = None;
+
     // 1. Cek sesi finance
     if let Some(cookie) = jar.get(FINANCE_COOKIE) {
-        if let Some(sess) = crypto::decode_admin_session(&state.config.qr_key, cookie.value(), now_unix) {
-            if sess.role == "finance" || sess.role == "admin" {
-                return Ok(next.run(req).await);
+        if let Some(decoded) =
+            crypto::decode_admin_session_with_meta(&state.config.qr_key, cookie.value(), now_unix)
+        {
+            if decoded.session.role == "finance" || decoded.session.role == "admin" {
+                authenticated = Some((FINANCE_COOKIE, decoded));
             }
         }
     }
 
     // 2. Cek sesi admin (Admin Super IT juga memiliki izin audit keuangan kampus)
-    if let Some(cookie) = jar.get(ADMIN_COOKIE) {
-        if let Some(sess) = crypto::decode_admin_session(&state.config.qr_key, cookie.value(), now_unix) {
-            if sess.role == "admin" || sess.role == "finance" {
-                return Ok(next.run(req).await);
+    if authenticated.is_none() {
+        if let Some(cookie) = jar.get(ADMIN_COOKIE) {
+            if let Some(decoded) =
+                crypto::decode_admin_session_with_meta(&state.config.qr_key, cookie.value(), now_unix)
+            {
+                if decoded.session.role == "admin" || decoded.session.role == "finance" {
+                    authenticated = Some((ADMIN_COOKIE, decoded));
+                }
             }
         }
     }
 
+    if let Some((cookie_name, decoded)) = authenticated {
+        let skip_renew = is_polling_request(&req);
+        let mut res = next.run(req).await;
+        if !skip_renew && res.status() != StatusCode::UNAUTHORIZED {
+            let renew_now = Utc::now().timestamp();
+            attach_sliding_cookie(
+                res.headers_mut(),
+                &state.config,
+                cookie_name,
+                &decoded,
+                renew_now,
+            );
+        }
+        return Ok(res);
+    }
+
     Err((
-        StatusCode::FORBIDDEN,
+        StatusCode::UNAUTHORIZED,
         Json(serde_json::json!({
             "error": "Akses ditolak: Anda harus login sebagai Biro Keuangan atau Admin Super IT."
         })),
@@ -622,8 +719,7 @@ pub async fn handle_microsoft_callback(
     }
 
     // 4. Terbitkan Sesi Cookie
-    let now = Utc::now();
-    let exp_unix = (now + chrono::Duration::hours(8)).timestamp();
+    let now_unix = Utc::now().timestamp();
     let cookie_name = if role == "admin" { ADMIN_COOKIE } else { FINANCE_COOKIE };
     let opposing_cookie = if role == "admin" { FINANCE_COOKIE } else { ADMIN_COOKIE };
 
@@ -632,12 +728,11 @@ pub async fn handle_microsoft_callback(
         display_name: final_display_name,
         role: role.to_string(),
     };
-    let token = crypto::encode_admin_session(&state.config.qr_key, &sess, exp_unix);
 
     let is_https = state.config.env != "dev";
     let same_site = parse_same_site(&state.config.cookie_samesite);
     let updated_jar = jar
-        .add(make_auth_cookie(cookie_name, token, is_https, same_site))
+        .add(build_initial_session_cookie(&state.config, cookie_name, &sess, now_unix))
         .add(make_clear_cookie(opposing_cookie, is_https, same_site))
         .add(make_clear_oauth_state_cookie(is_https));
 
@@ -654,16 +749,18 @@ mod tests {
         assert_eq!(parse_same_site("strict"), SameSite::Strict);
         assert_eq!(parse_same_site("LAX"), SameSite::Lax);
 
-        let dev_strict = make_auth_cookie(ADMIN_COOKIE, "tok".into(), false, SameSite::Strict).to_string();
+        let dev_strict = make_auth_cookie(ADMIN_COOKIE, "tok".into(), false, SameSite::Strict, 900).to_string();
         assert!(dev_strict.contains("HttpOnly"));
         assert!(dev_strict.contains("Path=/"));
         assert!(dev_strict.contains("SameSite=Strict"));
+        assert!(dev_strict.contains("Max-Age=900"));
         assert!(!dev_strict.contains("Secure"));
 
-        let prod_strict = make_auth_cookie(FINANCE_COOKIE, "tok".into(), true, SameSite::Strict).to_string();
+        let prod_strict = make_auth_cookie(FINANCE_COOKIE, "tok".into(), true, SameSite::Strict, 300).to_string();
         assert!(prod_strict.contains("HttpOnly"));
         assert!(prod_strict.contains("Path=/"));
         assert!(prod_strict.contains("SameSite=Strict"));
+        assert!(prod_strict.contains("Max-Age=300"));
         assert!(prod_strict.contains("Secure"));
 
         let dev_lax_clear = make_clear_cookie(ADMIN_COOKIE, false, SameSite::Lax).to_string();
@@ -702,5 +799,77 @@ mod tests {
         assert!(prod_clear.contains("SameSite=Lax"));
         assert!(prod_clear.contains("Max-Age=-1"));
         assert!(prod_clear.contains("Secure"));
+    }
+
+    #[test]
+    fn test_is_polling_request_only_get_and_supports_original_uri() {
+        use axum::body::Body;
+        use axum::extract::OriginalUri;
+        use axum::http::{Method, Request, Uri};
+
+        let make_req = |method: Method, uri: &str, orig_uri: Option<&str>| {
+            let mut builder = Request::builder().method(method).uri(uri);
+            if let Some(orig) = orig_uri {
+                let parsed: Uri = orig.parse().unwrap();
+                builder = builder.extension(OriginalUri(parsed));
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+
+        // Router nested (/summary dengan OriginalUri=/api/admin/summary)
+        assert!(is_polling_request(&make_req(
+            Method::GET,
+            "/summary",
+            Some("/api/admin/summary"),
+        )));
+        assert!(is_polling_request(&make_req(
+            Method::GET,
+            "/api/employees/summary",
+            Some("/api/employees/summary"),
+        )));
+        assert!(is_polling_request(&make_req(
+            Method::GET,
+            "/staff",
+            Some("/api/admin/staff"),
+        )));
+        assert!(is_polling_request(&make_req(
+            Method::GET,
+            "/summary?date=2026-12-01",
+            Some("/api/finance/summary?date=2026-12-01"),
+        )));
+        assert!(is_polling_request(&make_req(
+            Method::GET,
+            "/payouts",
+            Some("/api/finance/payouts"),
+        )));
+        assert!(is_polling_request(&make_req(
+            Method::GET,
+            "/api/auth/me",
+            None,
+        )));
+
+        // Non-GET pada path polling tetap harus memperpanjang
+        assert!(!is_polling_request(&make_req(
+            Method::POST,
+            "/staff",
+            Some("/api/admin/staff"),
+        )));
+        assert!(!is_polling_request(&make_req(
+            Method::POST,
+            "/summary",
+            Some("/api/admin/summary"),
+        )));
+
+        // Endpoint biasa (GET) harus memperpanjang
+        assert!(!is_polling_request(&make_req(
+            Method::GET,
+            "/tenants",
+            Some("/api/admin/tenants"),
+        )));
+        assert!(!is_polling_request(&make_req(
+            Method::GET,
+            "/transactions",
+            Some("/api/finance/transactions"),
+        )));
     }
 }

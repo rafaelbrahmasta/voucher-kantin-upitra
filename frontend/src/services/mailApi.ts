@@ -1,4 +1,5 @@
 import { EmailOutboxItem, MailOutboxResponse, MailStatusResponse } from '../types/mail'
+import { handleUnauthorizedResponse } from './authSession'
 
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '') + '/api'
 
@@ -12,6 +13,9 @@ async function reqJson<T>(path: string, options?: RequestInit): Promise<T> {
     ...options,
   })
   if (!res.ok) {
+    if (res.status === 401) {
+      handleUnauthorizedResponse(path)
+    }
     const err = await res.json().catch(() => null)
     throw new Error(err?.error || err?.message || `Terjadi kesalahan (HTTP ${res.status})`)
   }

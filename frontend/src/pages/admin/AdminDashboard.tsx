@@ -25,6 +25,7 @@ import {
 import { Link } from 'react-router-dom'
 import { api } from '../../services/api'
 import { employeesApi } from '../../services/employeesApi'
+import { isSessionUnauthorized } from '../../services/authSession'
 import { AdminSummaryData } from '../../types'
 import { EmployeeSummaryResponse } from '../../types/employees'
 import {
@@ -124,6 +125,10 @@ export default function AdminDashboard() {
     if (date !== todayStr) return
 
     const interval = setInterval(() => {
+      if (isSessionUnauthorized()) {
+        clearInterval(interval)
+        return
+      }
       loadSummary(date, true)
     }, 5000)
 

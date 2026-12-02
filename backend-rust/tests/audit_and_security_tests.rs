@@ -3927,4 +3927,381 @@ async fn test_auth_cookie_samesite_and_secure_attributes() -> Result<(), Box<dyn
     Ok(())
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Fase 2 - Item 3: Sliding expiry (15 menit idle, batas absolut 8 jam),
+// pengecualian endpoint polling GET & /api/auth/me, dan kompatibilitas token 4 bagian.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_sliding_session_expiry_and_polling_exclusions(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::{get, post};
+    use axum::Json;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use base64::Engine;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::auth;
+    use voucher_kantin_backend::AppState;
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    db::ensure_user_lockout_migrations(&pool).await?;
+    cfg.env = "dev".to_string();
+    cfg.cookie_samesite = "strict".to_string();
+
+    let uid = unique_id();
+    let admin_username = format!("slide_admin_{}", uid);
+    let finance_username = format!("slide_finance_{}", uid);
+    let password_ok = "SlidingPass#2026";
+    let password_hash = crypto::hash_password(password_ok)?;
+
+    let admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, $2, 'Sliding Admin', true) RETURNING id",
+    )
+    .bind(&admin_username)
+    .bind(&password_hash)
+    .fetch_one(&pool)
+    .await?;
+
+    let finance_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, $2, 'Sliding Finance', true) RETURNING id",
+    )
+    .bind(&finance_username)
+    .bind(&password_hash)
+    .fetch_one(&pool)
+    .await?;
+
+    let qr_key = cfg.qr_key.clone();
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg,
+        rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_pair: RateLimiter::new(8, 60),
+        rate_limiter_login: RateLimiter::new(50, 60),
+    });
+
+    async fn ok_json() -> Json<serde_json::Value> {
+        Json(serde_json::json!({ "ok": true }))
+    }
+
+    let admin_routes = axum::Router::new()
+        .route("/summary", get(ok_json))
+        .route("/staff", get(ok_json).post(ok_json))
+        .route("/tenants", get(ok_json))
+        .route_layer(from_fn_with_state(state.clone(), auth::admin_auth_middleware));
+
+    let employee_routes = axum::Router::new()
+        .route("/api/employees/summary", get(ok_json))
+        .route_layer(from_fn_with_state(state.clone(), auth::admin_auth_middleware));
+
+    let finance_routes = axum::Router::new()
+        .route("/summary", get(ok_json))
+        .route("/payouts", get(ok_json))
+        .route("/transactions", get(ok_json))
+        .route_layer(from_fn_with_state(state.clone(), auth::finance_auth_middleware));
+
+    let app = axum::Router::new()
+        .route("/api/auth/login", post(auth::handle_auth_login))
+        .route("/api/auth/me", get(auth::handle_auth_me))
+        .nest("/api/admin", admin_routes)
+        .merge(employee_routes)
+        .nest("/api/finance", finance_routes)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    let extract_set_cookies = |headers: &reqwest::header::HeaderMap| -> Vec<String> {
+        headers
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+            .collect()
+    };
+
+    let parse_cookie_val = |set_cookie: &str, name: &str| -> String {
+        let prefix = format!("{}=", name);
+        set_cookie
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.split(';').next())
+            .unwrap_or_else(|| panic!("Cookie '{}' tidak valid: {}", name, set_cookie))
+            .to_string()
+    };
+
+    let parse_max_age = |set_cookie: &str| -> i64 {
+        set_cookie
+            .split(';')
+            .map(str::trim)
+            .find_map(|part| part.strip_prefix("Max-Age="))
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or_else(|| panic!("Max-Age tidak ditemukan di '{}'", set_cookie))
+    };
+
+    // 1. Login awal menerbitkan exp ~15 menit (Max-Age <= 900) dan abs_exp ~8 jam
+    let res_login = client
+        .post(format!("http://{}/api/auth/login", addr))
+        .json(&serde_json::json!({
+            "role": "admin",
+            "email": admin_username,
+            "password": password_ok,
+        }))
+        .send()
+        .await?;
+    assert_eq!(res_login.status(), reqwest::StatusCode::OK);
+    let login_cookies = extract_set_cookies(res_login.headers());
+    let login_admin_sc = login_cookies
+        .iter()
+        .find(|s| s.starts_with("admin_sess="))
+        .expect("admin_sess harus diterbitkan saat login");
+    assert!(login_admin_sc.contains("HttpOnly"));
+    assert!(login_admin_sc.contains("SameSite=Strict"));
+    assert!(!login_admin_sc.contains("Secure"));
+    let login_max_age = parse_max_age(login_admin_sc);
+    assert!((890..=900).contains(&login_max_age), "Max-Age login={}", login_max_age);
+
+    let login_token = parse_cookie_val(login_admin_sc, "admin_sess");
+    let now_check = Utc::now().timestamp();
+    let decoded_login = crypto::decode_admin_session_with_meta(&qr_key, &login_token, now_check)
+        .expect("Token login harus valid");
+    assert!((890..=905).contains(&(decoded_login.exp_unix - now_check)));
+    assert!((28_790..=28_805).contains(&(decoded_login.abs_exp_unix - now_check)));
+
+    let admin_sess = crypto::AdminSession {
+        user_id: admin_id,
+        display_name: "Sliding Admin".to_string(),
+        role: "admin".to_string(),
+    };
+    let finance_sess = crypto::AdminSession {
+        user_id: finance_id,
+        display_name: "Sliding Finance".to_string(),
+        role: "finance".to_string(),
+    };
+
+    // 2. Idle > 15 menit ditolak (401) pada endpoint admin, finance, dan auth/me=false
+    let now = Utc::now().timestamp();
+    let idle_expired_admin =
+        crypto::encode_admin_session_with_abs(&qr_key, &admin_sess, now - 60, now + 7 * 3600);
+    let idle_expired_finance =
+        crypto::encode_admin_session_with_abs(&qr_key, &finance_sess, now - 60, now + 7 * 3600);
+
+    let res_idle_admin = client
+        .get(format!("http://{}/api/admin/tenants", addr))
+        .header(reqwest::header::COOKIE, format!("admin_sess={}", idle_expired_admin))
+        .send()
+        .await?;
+    assert_eq!(res_idle_admin.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let res_idle_finance = client
+        .get(format!("http://{}/api/finance/transactions", addr))
+        .header(reqwest::header::COOKIE, format!("finance_sess={}", idle_expired_finance))
+        .send()
+        .await?;
+    assert_eq!(res_idle_finance.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let res_idle_me = client
+        .get(format!("http://{}/api/auth/me", addr))
+        .header(reqwest::header::COOKIE, format!("admin_sess={}", idle_expired_admin))
+        .send()
+        .await?;
+    assert_eq!(res_idle_me.status(), reqwest::StatusCode::OK);
+    assert!(extract_set_cookies(res_idle_me.headers()).is_empty());
+    let me_body: serde_json::Value = res_idle_me.json().await?;
+    assert_eq!(me_body["authenticated"], serde_json::json!(false));
+
+    // 3. Request biasa memperpanjang idle exp_unix (~15 menit) tanpa mengubah abs_exp_unix
+    let now = Utc::now().timestamp();
+    let fixed_abs_exp = now + 7 * 3600;
+    let short_idle_exp = now + 120;
+    let active_admin =
+        crypto::encode_admin_session_with_abs(&qr_key, &admin_sess, short_idle_exp, fixed_abs_exp);
+
+    let res_active = client
+        .get(format!("http://{}/api/admin/tenants", addr))
+        .header(reqwest::header::COOKIE, format!("admin_sess={}", active_admin))
+        .send()
+        .await?;
+    assert_eq!(res_active.status(), reqwest::StatusCode::OK);
+    let active_cookies = extract_set_cookies(res_active.headers());
+    let renewed_sc = active_cookies
+        .iter()
+        .find(|s| s.starts_with("admin_sess="))
+        .expect("Request biasa harus memperpanjang admin_sess");
+    assert!(renewed_sc.contains("HttpOnly"));
+    assert!(renewed_sc.contains("SameSite=Strict"));
+    assert!(!renewed_sc.contains("Secure"));
+    let renewed_max_age = parse_max_age(renewed_sc);
+    assert!((890..=900).contains(&renewed_max_age), "Renewed Max-Age={}", renewed_max_age);
+
+    let renewed_tok = parse_cookie_val(renewed_sc, "admin_sess");
+    let decoded_renewed =
+        crypto::decode_admin_session_with_meta(&qr_key, &renewed_tok, now).expect("Harus decode");
+    assert!(decoded_renewed.exp_unix > short_idle_exp + 700);
+    assert_eq!(decoded_renewed.abs_exp_unix, fixed_abs_exp);
+
+    // 4. Finance endpoint memperpanjang cookie yang benar-benar dipakai (finance_sess vs admin_sess)
+    let active_finance =
+        crypto::encode_admin_session_with_abs(&qr_key, &finance_sess, now + 120, now + 6 * 3600);
+    let res_fin = client
+        .get(format!("http://{}/api/finance/transactions", addr))
+        .header(reqwest::header::COOKIE, format!("finance_sess={}", active_finance))
+        .send()
+        .await?;
+    assert_eq!(res_fin.status(), reqwest::StatusCode::OK);
+    let fin_cookies = extract_set_cookies(res_fin.headers());
+    assert!(fin_cookies.iter().any(|s| s.starts_with("finance_sess=")));
+    assert!(!fin_cookies.iter().any(|s| s.starts_with("admin_sess=")));
+
+    let res_adm_on_fin = client
+        .get(format!("http://{}/api/finance/transactions", addr))
+        .header(reqwest::header::COOKIE, format!("admin_sess={}", active_admin))
+        .send()
+        .await?;
+    assert_eq!(res_adm_on_fin.status(), reqwest::StatusCode::OK);
+    let adm_on_fin_cookies = extract_set_cookies(res_adm_on_fin.headers());
+    assert!(adm_on_fin_cookies.iter().any(|s| s.starts_with("admin_sess=")));
+    assert!(!adm_on_fin_cookies.iter().any(|s| s.starts_with("finance_sess=")));
+
+    // 5. Kelima endpoint polling GET dan GET /api/auth/me TIDAK memperpanjang sesi; POST /api/admin/staff memperpanjang
+    for path in ["/api/admin/summary", "/api/employees/summary", "/api/admin/staff"] {
+        let res_poll = client
+            .get(format!("http://{}{}", addr, path))
+            .header(reqwest::header::COOKIE, format!("admin_sess={}", active_admin))
+            .send()
+            .await?;
+        assert_eq!(res_poll.status(), reqwest::StatusCode::OK, "GET {}", path);
+        assert!(
+            extract_set_cookies(res_poll.headers()).is_empty(),
+            "Polling GET {} tidak boleh menerbitkan Set-Cookie",
+            path
+        );
+    }
+
+    for path in ["/api/finance/summary", "/api/finance/payouts"] {
+        let res_poll = client
+            .get(format!("http://{}{}", addr, path))
+            .header(reqwest::header::COOKIE, format!("finance_sess={}", active_finance))
+            .send()
+            .await?;
+        assert_eq!(res_poll.status(), reqwest::StatusCode::OK, "GET {}", path);
+        assert!(
+            extract_set_cookies(res_poll.headers()).is_empty(),
+            "Polling GET {} tidak boleh menerbitkan Set-Cookie",
+            path
+        );
+    }
+
+    let res_me_ok = client
+        .get(format!("http://{}/api/auth/me", addr))
+        .header(reqwest::header::COOKIE, format!("admin_sess={}", active_admin))
+        .send()
+        .await?;
+    assert_eq!(res_me_ok.status(), reqwest::StatusCode::OK);
+    assert!(extract_set_cookies(res_me_ok.headers()).is_empty());
+
+    let res_post_staff = client
+        .post(format!("http://{}/api/admin/staff", addr))
+        .header(reqwest::header::COOKIE, format!("admin_sess={}", active_admin))
+        .send()
+        .await?;
+    assert_eq!(res_post_staff.status(), reqwest::StatusCode::OK);
+    assert!(
+        extract_set_cookies(res_post_staff.headers())
+            .iter()
+            .any(|s| s.starts_with("admin_sess=")),
+        "POST /api/admin/staff (non-GET) tetap harus memperpanjang sesi"
+    );
+
+    // 6. Mendekati batas 8 jam: renewal dibatasi abs_exp_unix; lewat 8 jam ditolak (401)
+    let now = Utc::now().timestamp();
+    let cap_soon = now + 300;
+    let near_cap_token =
+        crypto::encode_admin_session_with_abs(&qr_key, &admin_sess, now + 120, cap_soon);
+    let res_near_cap = client
+        .get(format!("http://{}/api/admin/tenants", addr))
+        .header(reqwest::header::COOKIE, format!("admin_sess={}", near_cap_token))
+        .send()
+        .await?;
+    assert_eq!(res_near_cap.status(), reqwest::StatusCode::OK);
+    let near_cap_sc = extract_set_cookies(res_near_cap.headers())
+        .into_iter()
+        .find(|s| s.starts_with("admin_sess="))
+        .expect("Harus memperpanjang sampai batas abs_exp_unix");
+    let near_cap_max_age = parse_max_age(&near_cap_sc);
+    assert!((290..=300).contains(&near_cap_max_age), "Max-Age near cap={}", near_cap_max_age);
+    let decoded_near_cap = crypto::decode_admin_session_with_meta(
+        &qr_key,
+        &parse_cookie_val(&near_cap_sc, "admin_sess"),
+        now,
+    )
+    .expect("Harus decode");
+    assert_eq!(decoded_near_cap.exp_unix, cap_soon);
+    assert_eq!(decoded_near_cap.abs_exp_unix, cap_soon);
+
+    let past_abs_cap =
+        crypto::encode_admin_session_with_abs(&qr_key, &admin_sess, now + 600, now - 1);
+    let res_past_cap = client
+        .get(format!("http://{}/api/admin/tenants", addr))
+        .header(reqwest::header::COOKIE, format!("admin_sess={}", past_abs_cap))
+        .send()
+        .await?;
+    assert_eq!(res_past_cap.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 7. Token 4 bagian lama tetap terbaca dan tidak bisa diperpanjang melewati exp aslinya
+    let now = Utc::now().timestamp();
+    let legacy_exp = now + 240;
+    let legacy_payload = format!("{}|Sliding Admin|admin|{}", admin_id, legacy_exp);
+    let mut mac = Hmac::<Sha256>::new_from_slice(&crypto::admin_session_key(&qr_key)).expect("HMAC");
+    mac.update(legacy_payload.as_bytes());
+    let legacy_sig = mac.finalize().into_bytes();
+    let legacy_token = format!("{}.{}", B64.encode(&legacy_payload), B64.encode(legacy_sig));
+
+    let res_legacy = client
+        .get(format!("http://{}/api/admin/tenants", addr))
+        .header(reqwest::header::COOKIE, format!("admin_sess={}", legacy_token))
+        .send()
+        .await?;
+    assert_eq!(res_legacy.status(), reqwest::StatusCode::OK);
+    let legacy_sc = extract_set_cookies(res_legacy.headers())
+        .into_iter()
+        .find(|s| s.starts_with("admin_sess="))
+        .expect("Token lama tetap membalas cookie");
+    let decoded_legacy_renew = crypto::decode_admin_session_with_meta(
+        &qr_key,
+        &parse_cookie_val(&legacy_sc, "admin_sess"),
+        now,
+    )
+    .expect("Harus decode");
+    assert_eq!(decoded_legacy_renew.exp_unix, legacy_exp);
+    assert_eq!(decoded_legacy_renew.abs_exp_unix, legacy_exp);
+
+    // 8. Token dengan abs_exp_unix dimodifikasi klien ditolak (401)
+    let dot = near_cap_token.find('.').unwrap();
+    let tampered_payload = format!("{}|Sliding Admin|admin|{}|{}", admin_id, now + 900, now + 99_999);
+    let tampered_token = format!("{}.{}", B64.encode(tampered_payload), &near_cap_token[dot + 1..]);
+    let res_tampered = client
+        .get(format!("http://{}/api/admin/tenants", addr))
+        .header(reqwest::header::COOKIE, format!("admin_sess={}", tampered_token))
+        .send()
+        .await?;
+    assert_eq!(res_tampered.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    srv.abort();
+
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(&[admin_id, finance_id])
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
 

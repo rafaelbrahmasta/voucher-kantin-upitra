@@ -12,6 +12,7 @@ import {
   Coins,
 } from 'lucide-react'
 import { api } from '../../services/api'
+import { isSessionUnauthorized } from '../../services/authSession'
 import { Card, Badge, StatCard, PageHeader } from '../../components/ui'
 
 // Helper tanggal & jam zona waktu WIB (Asia/Jakarta, UTC+7) (B4)
@@ -50,6 +51,10 @@ export default function FinancePayoutsPage() {
     if (!isToday) return
 
     const interval = setInterval(() => {
+      if (isSessionUnauthorized()) {
+        clearInterval(interval)
+        return
+      }
       loadPayouts(date, true)
     }, 5000)
 

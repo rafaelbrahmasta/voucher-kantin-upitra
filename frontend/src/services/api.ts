@@ -1,4 +1,5 @@
 import { Staff, StaffVoucherData, Tenant, Transaction, AdminSummaryData, AuthSession, MenuItemScan, ScanResult, TodayData } from '../types'
+import { handleUnauthorizedResponse, resetSessionUnauthorized } from './authSession'
 
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '') + '/api'
 
@@ -17,6 +18,9 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   })
 
   if (!res.ok) {
+    if (res.status === 401) {
+      handleUnauthorizedResponse(cleanPath)
+    }
     const errorData = await res.json().catch(() => null)
     const message = errorData?.error || errorData?.message || `Terjadi kesalahan (HTTP ${res.status})`
     throw new Error(message)
@@ -29,11 +33,14 @@ export const api = {
   // Auth
   auth: {
     me: () => request<AuthSession>('/auth/me'),
-    login: (role: 'admin' | 'finance', email?: string, password?: string) =>
-      request<{ ok: boolean; role: string; displayName: string }>('/auth/login', {
+    login: async (role: 'admin' | 'finance', email?: string, password?: string) => {
+      const res = await request<{ ok: boolean; role: string; displayName: string }>('/auth/login', {
         method: 'POST',
         body: JSON.stringify({ role, email, password }),
-      }),
+      })
+      resetSessionUnauthorized()
+      return res
+    },
     logout: () => request<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
   },
 

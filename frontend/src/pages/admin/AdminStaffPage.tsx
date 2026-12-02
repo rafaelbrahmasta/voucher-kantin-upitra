@@ -23,6 +23,7 @@ import {
   Clock,
 } from 'lucide-react'
 import { api } from '../../services/api'
+import { isSessionUnauthorized } from '../../services/authSession'
 import { Staff, StaffVoucherData } from '../../types'
 import { Card, Badge, StatCard, PageHeader } from '../../components/ui'
 
@@ -85,6 +86,10 @@ export default function AdminStaffPage() {
   // Auto-polling live setiap 6 detik agar status voucher staf real-time terupdate saat di-scan di kasir
   useEffect(() => {
     const interval = setInterval(() => {
+      if (isSessionUnauthorized()) {
+        clearInterval(interval)
+        return
+      }
       if (!search) {
         loadStaff('', true)
       }

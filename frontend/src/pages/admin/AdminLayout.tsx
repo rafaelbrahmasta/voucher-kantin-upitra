@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { api } from '../../services/api'
 import { employeesApi } from '../../services/employeesApi'
+import { AUTH_EXPIRED_EVENT, resetSessionUnauthorized } from '../../services/authSession'
 import { AuthSession } from '../../types'
 import { PortalShell } from '../../components/ui'
 
@@ -20,15 +21,27 @@ export default function AdminLayout() {
   const [reviewCount, setReviewCount] = useState<number>(0)
 
   useEffect(() => {
+    const onUnauthorized = () => {
+      setSession(null)
+      setReviewCount(0)
+      navigate('/admin/masuk', { replace: true })
+    }
+    window.addEventListener(AUTH_EXPIRED_EVENT, onUnauthorized)
     checkAuth()
-  }, [])
+    return () => {
+      window.removeEventListener(AUTH_EXPIRED_EVENT, onUnauthorized)
+    }
+  }, [navigate])
 
   const checkAuth = async () => {
     try {
       const data = await api.auth.me()
       if (!data.authenticated || data.role !== 'admin') {
-        navigate('/admin/masuk')
+        setSession(null)
+        setReviewCount(0)
+        navigate('/admin/masuk', { replace: true })
       } else {
+        resetSessionUnauthorized()
         setSession(data)
         employeesApi
           .summary()
@@ -36,7 +49,9 @@ export default function AdminLayout() {
           .catch(() => {})
       }
     } catch (err) {
-      navigate('/admin/masuk')
+      setSession(null)
+      setReviewCount(0)
+      navigate('/admin/masuk', { replace: true })
     } finally {
       setLoading(false)
     }
@@ -45,13 +60,15 @@ export default function AdminLayout() {
   const handleLogout = async () => {
     try {
       await api.auth.logout()
-      navigate('/admin/masuk')
+      setSession(null)
+      setReviewCount(0)
+      navigate('/admin/masuk', { replace: true })
     } catch (err) {
       console.error('Logout error', err)
     }
   }
 
-  if (loading) {
+  if (loading || !session) {
     return (
       <div className="min-h-screen bg-canvas flex items-center justify-center text-ink-secondary">
         <div className="flex flex-col items-center gap-3">

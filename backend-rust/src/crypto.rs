@@ -165,7 +165,9 @@ fn verify_cookie_payload(secret_key: &[u8], cookie_val: &str) -> Option<String> 
     }
 }
 
-// Admin / Finance Session: "user_id|display_name|role|exp_unix"
+// Admin / Finance Session:
+// Format 5 bagian (baru): "user_id|display_name|role|exp_unix|abs_exp_unix"
+// Format 4 bagian (lama, tetap didukung): "user_id|display_name|role|exp_unix" (abs_exp_unix = exp_unix)
 pub fn admin_session_key(qr_key: &[u8]) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(qr_key).expect("HMAC");
     mac.update(b"admin-session-v1");
@@ -179,33 +181,69 @@ pub struct AdminSession {
     pub role: String,
 }
 
-pub fn encode_admin_session(key: &[u8], sess: &AdminSession, exp_unix: i64) -> String {
+#[derive(Clone, Debug)]
+pub struct DecodedAdminSession {
+    pub session: AdminSession,
+    pub exp_unix: i64,
+    pub abs_exp_unix: i64,
+}
+
+pub fn encode_admin_session_with_abs(
+    key: &[u8],
+    sess: &AdminSession,
+    exp_unix: i64,
+    abs_exp_unix: i64,
+) -> String {
     let secret = admin_session_key(key);
-    let payload = format!("{}|{}|{}|{}", sess.user_id, sess.display_name, sess.role, exp_unix);
+    let payload = format!(
+        "{}|{}|{}|{}|{}",
+        sess.user_id, sess.display_name, sess.role, exp_unix, abs_exp_unix
+    );
     sign_cookie_payload(&secret, &payload)
 }
 
-pub fn decode_admin_session(key: &[u8], cookie_val: &str, now_unix: i64) -> Option<AdminSession> {
+pub fn encode_admin_session(key: &[u8], sess: &AdminSession, exp_unix: i64) -> String {
+    encode_admin_session_with_abs(key, sess, exp_unix, exp_unix)
+}
+
+pub fn decode_admin_session_with_meta(
+    key: &[u8],
+    cookie_val: &str,
+    now_unix: i64,
+) -> Option<DecodedAdminSession> {
     let secret = admin_session_key(key);
     let payload = verify_cookie_payload(&secret, cookie_val)?;
     let parts: Vec<&str> = payload.split('|').collect();
-    if parts.len() != 4 {
+    if parts.len() != 4 && parts.len() != 5 {
         return None;
     }
     let user_id: i64 = parts[0].parse().ok()?;
     let display_name = parts[1].to_string();
     let role = parts[2].to_string();
     let exp_unix: i64 = parts[3].parse().ok()?;
+    let abs_exp_unix: i64 = if parts.len() == 5 {
+        parts[4].parse().ok()?
+    } else {
+        exp_unix
+    };
 
-    if now_unix > exp_unix {
+    if now_unix > exp_unix || now_unix > abs_exp_unix {
         return None;
     }
 
-    Some(AdminSession {
-        user_id,
-        display_name,
-        role,
+    Some(DecodedAdminSession {
+        session: AdminSession {
+            user_id,
+            display_name,
+            role,
+        },
+        exp_unix,
+        abs_exp_unix,
     })
+}
+
+pub fn decode_admin_session(key: &[u8], cookie_val: &str, now_unix: i64) -> Option<AdminSession> {
+    decode_admin_session_with_meta(key, cookie_val, now_unix).map(|d| d.session)
 }
 
 // Tenant Session: "tenant_id:version:exp_unix"
@@ -315,6 +353,65 @@ mod tests {
         // Expired test
         let expired = decode_admin_session(key, &encoded, exp + 10);
         assert!(expired.is_none());
+    }
+
+    #[test]
+    fn test_admin_session_sliding_and_absolute_expiry() {
+        let key = b"dev-only-qr-key-change-me-0123456789abcdef";
+        let now = 1_700_000_000;
+        let idle_exp = now + 900;
+        let abs_exp = now + 28_800;
+
+        let sess = AdminSession {
+            user_id: 7,
+            display_name: "Finance Staff".to_string(),
+            role: "finance".to_string(),
+        };
+
+        let encoded = encode_admin_session_with_abs(key, &sess, idle_exp, abs_exp);
+        let decoded = decode_admin_session_with_meta(key, &encoded, now).expect("Must decode");
+        assert_eq!(decoded.session.user_id, 7);
+        assert_eq!(decoded.session.role, "finance");
+        assert_eq!(decoded.exp_unix, idle_exp);
+        assert_eq!(decoded.abs_exp_unix, abs_exp);
+
+        // Idle expiry (>15m) rejects even though abs_exp is hours away
+        assert!(decode_admin_session_with_meta(key, &encoded, idle_exp + 1).is_none());
+
+        // Absolute expiry rejects even if idle exp_unix is still in the future
+        let near_cap = encode_admin_session_with_abs(key, &sess, now + 900, now + 300);
+        assert!(decode_admin_session_with_meta(key, &near_cap, now + 300).is_some());
+        assert!(decode_admin_session_with_meta(key, &near_cap, now + 301).is_none());
+    }
+
+    #[test]
+    fn test_admin_session_legacy_4part_and_tampered_abs_exp() {
+        let key = b"dev-only-qr-key-change-me-0123456789abcdef";
+        let secret = admin_session_key(key);
+        let now = 1_700_000_000;
+        let legacy_exp = now + 600;
+
+        // Token 4 bagian lama harus tetap terbaca dan abs_exp_unix mengikuti exp_unix
+        let legacy_payload = format!("3|Admin IT|admin|{}", legacy_exp);
+        let legacy_cookie = sign_cookie_payload(&secret, &legacy_payload);
+        let decoded = decode_admin_session_with_meta(key, &legacy_cookie, now).expect("Legacy 4-part must decode");
+        assert_eq!(decoded.session.user_id, 3);
+        assert_eq!(decoded.exp_unix, legacy_exp);
+        assert_eq!(decoded.abs_exp_unix, legacy_exp);
+        assert!(decode_admin_session_with_meta(key, &legacy_cookie, legacy_exp + 1).is_none());
+
+        // Klien memodifikasi abs_exp_unix tanpa tanda tangan HMAC baru harus ditolak
+        let sess = AdminSession {
+            user_id: 3,
+            display_name: "Admin IT".to_string(),
+            role: "admin".to_string(),
+        };
+        let valid_5part = encode_admin_session_with_abs(key, &sess, now + 900, now + 300);
+        let dot = valid_5part.find('.').unwrap();
+        let sig_b64 = &valid_5part[dot + 1..];
+        let tampered_payload = format!("3|Admin IT|admin|{}|{}", now + 900, now + 99_999);
+        let tampered_cookie = format!("{}.{}", B64.encode(tampered_payload), sig_b64);
+        assert!(decode_admin_session_with_meta(key, &tampered_cookie, now).is_none());
     }
 
     #[test]

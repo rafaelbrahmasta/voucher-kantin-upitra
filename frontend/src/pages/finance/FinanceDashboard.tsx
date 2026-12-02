@@ -17,6 +17,7 @@ import {
 } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { api } from '../../services/api'
+import { handleUnauthorizedResponse, isSessionUnauthorized } from '../../services/authSession'
 import {
   Card,
   Badge,
@@ -101,6 +102,10 @@ export default function FinanceDashboard() {
     const isToday = date === getWibDateStr()
     if (!isToday) return
     const interval = setInterval(() => {
+      if (isSessionUnauthorized()) {
+        clearInterval(interval)
+        return
+      }
       loadSummary(date, true)
     }, 5000)
     return () => clearInterval(interval)
@@ -112,6 +117,10 @@ export default function FinanceDashboard() {
       const apiBase = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '')
       const url = `${apiBase}/api/finance/export?dari=${date}&sampai=${date}`
       const res = await fetch(url, { credentials: 'include' })
+      if (res.status === 401) {
+        handleUnauthorizedResponse('/api/finance/export')
+        return
+      }
       if (!res.ok) throw new Error('Gagal mengunduh rekap')
       const blob = await res.blob()
       const link = document.createElement('a')
