@@ -38,7 +38,12 @@ pub async fn handle_admin_staff_list(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let staff = crate::db::list_staff(&state.pool, query.q.as_deref())
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     let total = staff.len();
     let total_active = staff.iter().filter(|s| s.is_active).count();
@@ -57,8 +62,18 @@ pub async fn handle_admin_staff_get(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let staff = crate::db::get_staff(&state.pool, id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Staf tidak ditemukan" }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Staf tidak ditemukan" })),
+            )
+        })?;
 
     Ok(Json(serde_json::json!({ "staff": staff })))
 }
@@ -69,7 +84,12 @@ pub async fn handle_admin_staff_create(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let id = crate::db::create_staff(&state.pool, &payload)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
@@ -81,7 +101,12 @@ pub async fn handle_admin_staff_update(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     crate::db::update_staff(&state.pool, id, &payload)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -92,7 +117,12 @@ pub async fn handle_admin_staff_toggle(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     crate::db::toggle_staff(&state.pool, id)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -103,7 +133,12 @@ pub async fn handle_admin_staff_delete(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     crate::db::delete_staff(&state.pool, id)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -116,7 +151,12 @@ pub async fn handle_admin_staff_resend_voucher(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let msg = crate::issuer::resend_single_voucher(&state.pool, &state.config, id)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
 
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
     let ip = get_ip(&headers);
@@ -139,9 +179,12 @@ pub async fn handle_admin_staff_resend_voucher(
 pub async fn handle_admin_tenants_list(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let tenants = crate::db::list_tenants(&state.pool)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    let tenants = crate::db::list_tenants(&state.pool).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
 
     Ok(Json(serde_json::json!({ "tenants": tenants })))
 }
@@ -152,7 +195,12 @@ pub async fn handle_admin_tenant_create(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let id = crate::db::create_tenant(&state.pool, &payload)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
@@ -166,7 +214,12 @@ pub async fn handle_admin_tenant_update(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     crate::db::update_tenant(&state.pool, id, &payload)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     // T-3: Jejak audit saat admin mengubah data rekening / info stan
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
@@ -196,7 +249,12 @@ pub async fn handle_admin_tenant_delete(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     crate::db::delete_tenant(&state.pool, id)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -209,7 +267,12 @@ pub async fn handle_admin_tenant_issue_code(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let code = crate::db::issue_pairing_code(&state.pool, id)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     // T-3: Jejak audit saat kode pairing diterbitkan
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
@@ -237,7 +300,12 @@ pub async fn handle_admin_tenant_revoke(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     crate::db::revoke_devices(&state.pool, id)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     // T-3: Jejak audit saat seluruh perangkat kasir dicabut
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
@@ -267,7 +335,9 @@ pub async fn handle_admin_summary(
     State(state): State<Arc<AppState>>,
     Query(query): Query<DateQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let date_str = query.tanggal.unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
+    let date_str = query
+        .tanggal
+        .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
 
     let sum_sql = r#"
         SELECT count(*) AS issued,
@@ -281,7 +351,12 @@ pub async fn handle_admin_summary(
         .bind(&date_str)
         .fetch_one(&state.pool)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     use sqlx::Row;
     let issued: i64 = row.get("issued");
@@ -292,9 +367,18 @@ pub async fn handle_admin_summary(
     let active_staff_sql = "SELECT count(*) FROM staff WHERE is_active";
     let total_tenants_sql = "SELECT count(*) FROM tenants WHERE is_active";
 
-    let total_staff: i64 = sqlx::query_scalar(total_staff_sql).fetch_one(&state.pool).await.unwrap_or(0);
-    let active_staff: i64 = sqlx::query_scalar(active_staff_sql).fetch_one(&state.pool).await.unwrap_or(0);
-    let total_tenants: i64 = sqlx::query_scalar(total_tenants_sql).fetch_one(&state.pool).await.unwrap_or(0);
+    let total_staff: i64 = sqlx::query_scalar(total_staff_sql)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+    let active_staff: i64 = sqlx::query_scalar(active_staff_sql)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+    let total_tenants: i64 = sqlx::query_scalar(total_tenants_sql)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
 
     let per_tenant_sql = r#"
         SELECT t.name, count(v.id) AS count, COALESCE(sum(v.amount), 0) AS amount
@@ -359,8 +443,16 @@ pub async fn handle_transactions(
         .with_timezone(&chrono::FixedOffset::east_opt(7 * 3600).unwrap())
         .format("%Y-%m-%d")
         .to_string();
-    let dari = query.dari.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| today.clone());
-    let sampai = query.sampai.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| today.clone());
+    let dari = query
+        .dari
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| today.clone());
+    let sampai = query
+        .sampai
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| today.clone());
 
     // Pagination
     let per_page: i64 = 50;
@@ -447,13 +539,15 @@ pub async fn handle_transactions(
 
     // Ambil daftar unit untuk filter dropdown
     let unit_rows = sqlx::query_scalar::<_, String>(
-        "SELECT DISTINCT unit FROM staff WHERE unit IS NOT NULL AND unit != '' ORDER BY unit ASC"
+        "SELECT DISTINCT unit FROM staff WHERE unit IS NOT NULL AND unit != '' ORDER BY unit ASC",
     )
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default();
 
-    let tenants = crate::db::list_tenants(&state.pool).await.unwrap_or_default();
+    let tenants = crate::db::list_tenants(&state.pool)
+        .await
+        .unwrap_or_default();
     let tenant_options: Vec<serde_json::Value> = tenants
         .into_iter()
         .map(|t| serde_json::json!({ "ID": t.id, "Name": t.name }))
@@ -494,15 +588,15 @@ pub async fn handle_admin_issue_vouchers(
     let force = payload.as_ref().and_then(|p| p.force).unwrap_or(false);
     let resend = payload.as_ref().and_then(|p| p.resend).unwrap_or(false);
 
-    let summary = crate::issuer::run_issue_vouchers(
-        &state.pool,
-        &state.config,
-        target_date,
-        force,
-        resend,
-    )
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))))?;
+    let summary =
+        crate::issuer::run_issue_vouchers(&state.pool, &state.config, target_date, force, resend)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e })),
+                )
+            })?;
 
     // T-3: Jejak audit penerbitan voucher harian oleh Admin IT
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
@@ -538,8 +632,7 @@ pub async fn handle_admin_voucher_preview(
 
     let sample_code = "UP-2026-X89K2P";
     let sample_payload = format!("UPITRA:SAMPLE:{}", today.format("%Y%m%d"));
-    let qr_png_base64 = crate::mailer::generate_qr_png_base64(&sample_payload)
-        .unwrap_or_default();
+    let qr_png_base64 = crate::mailer::generate_qr_png_base64(&sample_payload).unwrap_or_default();
 
     Ok(Json(serde_json::json!({
         "staff_name": "Dr. Ir. Dosen UPITRA, M.Kom",
@@ -579,8 +672,18 @@ pub async fn handle_admin_staff_get_voucher(
         .bind(today)
         .fetch_optional(&state.pool)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Staf tidak ditemukan" }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Staf tidak ditemukan" })),
+            )
+        })?;
 
     let is_active: bool = row.get("is_active");
     let voucher_id_opt: Option<i64> = row.get("voucher_id");
@@ -590,20 +693,29 @@ pub async fn handle_admin_staff_get_voucher(
         None if !is_active => {
             return Err((
                 StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "Voucher hari ini belum diterbitkan (staf nonaktif)" })),
+                Json(
+                    serde_json::json!({ "error": "Voucher hari ini belum diterbitkan (staf nonaktif)" }),
+                ),
             ));
         }
         None => {
             return Err((
                 StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "Voucher hari ini belum diterbitkan untuk staf ini" })),
+                Json(
+                    serde_json::json!({ "error": "Voucher hari ini belum diterbitkan untuk staf ini" }),
+                ),
             ));
         }
     };
 
     let voucher_id: Option<i64> = final_row.get("voucher_id");
     let voucher_id = voucher_id.ok_or_else(|| {
-        (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Voucher hari ini belum diterbitkan untuk staf ini" })))
+        (
+            StatusCode::NOT_FOUND,
+            Json(
+                serde_json::json!({ "error": "Voucher hari ini belum diterbitkan untuk staf ini" }),
+            ),
+        )
     })?;
 
     let staff_name: String = final_row.get("staff_name");
@@ -648,7 +760,12 @@ pub async fn handle_admin_tenant_menu_list(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let items = crate::db::list_menu_items(&state.pool, tenant_id, false)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     Ok(Json(serde_json::json!({ "items": items })))
 }
@@ -660,7 +777,12 @@ pub async fn handle_admin_tenant_menu_create(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let id = crate::db::create_menu_item(&state.pool, tenant_id, &payload)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
@@ -672,7 +794,12 @@ pub async fn handle_admin_tenant_menu_update(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     crate::db::update_menu_item(&state.pool, id, tenant_id, &payload)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -683,7 +810,12 @@ pub async fn handle_admin_tenant_menu_delete(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     crate::db::delete_menu_item(&state.pool, id, tenant_id)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }

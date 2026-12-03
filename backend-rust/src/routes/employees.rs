@@ -32,10 +32,7 @@ fn get_ip(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
-fn api_err(
-    status: StatusCode,
-    msg: impl Into<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
+fn api_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
     (status, Json(serde_json::json!({ "error": msg.into() })))
 }
 
@@ -415,9 +412,8 @@ pub async fn handle_employees_patch(
             }
         })?;
 
-    let (before, after) = res.ok_or_else(|| {
-        api_err(StatusCode::NOT_FOUND, "Data pegawai tidak ditemukan.")
-    })?;
+    let (before, after) =
+        res.ok_or_else(|| api_err(StatusCode::NOT_FOUND, "Data pegawai tidak ditemukan."))?;
 
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
     let ip = get_ip(&headers);
@@ -583,8 +579,7 @@ pub async fn handle_employees_emails_import(
     let (tmp_path, original_filename, _) =
         extract_spreadsheet_upload(multipart, "vk_emails").await?;
 
-    let email_res =
-        crate::employee_importer::import_emails_from_file(&state.pool, &tmp_path).await;
+    let email_res = crate::employee_importer::import_emails_from_file(&state.pool, &tmp_path).await;
     let _ = std::fs::remove_file(&tmp_path);
 
     let report = email_res.map_err(|e| {
@@ -724,12 +719,23 @@ mod tests {
 
         let mut wb: Xlsx<_> = open_workbook(&tmp).expect("buka template");
         let sheets = wb.sheet_names().to_vec();
-        assert_eq!(sheets, vec!["Data Tendik".to_string(), "Contoh".to_string()]);
+        assert_eq!(
+            sheets,
+            vec!["Data Tendik".to_string(), "Contoh".to_string()]
+        );
         let data_sheet = wb.worksheet_range("Data Tendik").unwrap();
-        assert_eq!(data_sheet.rows().count(), 1, "Sheet Data Tendik hanya boleh berisi 1 baris header");
+        assert_eq!(
+            data_sheet.rows().count(),
+            1,
+            "Sheet Data Tendik hanya boleh berisi 1 baris header"
+        );
 
         let (records, _) = crate::employee_importer::read_excel(&tmp).expect("read_excel template");
         let _ = std::fs::remove_file(&tmp);
-        assert_eq!(records.len(), 0, "Sheet Contoh tidak boleh terbaca oleh importer");
+        assert_eq!(
+            records.len(),
+            0,
+            "Sheet Contoh tidak boleh terbaca oleh importer"
+        );
     }
 }

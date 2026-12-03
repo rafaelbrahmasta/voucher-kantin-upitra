@@ -30,11 +30,11 @@ fn get_ip(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
-fn api_err(
-    status: StatusCode,
-    msg: impl Into<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (status, Json(serde_json::json!({ "ok": false, "error": msg.into() })))
+fn api_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        status,
+        Json(serde_json::json!({ "ok": false, "error": msg.into() })),
+    )
 }
 
 async fn load_admin_own_email(pool: &sqlx::PgPool, user_id: Option<i64>) -> Option<String> {
@@ -284,10 +284,7 @@ pub async fn handle_mail_test(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let sess = get_admin_session_info(&jar, &state.config.qr_key);
     let user_id = sess.as_ref().map(|(id, _)| *id);
-    let admin_display = sess
-        .as_ref()
-        .map(|(_, d)| d.as_str())
-        .unwrap_or("Admin IT");
+    let admin_display = sess.as_ref().map(|(_, d)| d.as_str()).unwrap_or("Admin IT");
     let ip = get_ip(&headers);
 
     let provider = build_mail_provider(&state.config).map_err(|e| {
@@ -418,7 +415,10 @@ pub fn mail_admin_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/admin/mail/status", get(handle_mail_status))
         .route("/api/admin/mail/test", post(handle_mail_test))
         .route("/api/admin/mail/outbox", get(handle_mail_outbox_list))
-        .route("/api/admin/mail/outbox/:id/retry", post(handle_mail_outbox_retry))
+        .route(
+            "/api/admin/mail/outbox/:id/retry",
+            post(handle_mail_outbox_retry),
+        )
         .route_layer(middleware::from_fn_with_state(
             state,
             crate::routes::auth::admin_auth_middleware,

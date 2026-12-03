@@ -62,8 +62,14 @@ impl fmt::Debug for Config {
             )
             .field("mail_rate_per_minute", &self.mail_rate_per_minute)
             .field("mail_max_attempts", &self.mail_max_attempts)
-            .field("mail_outbox_retention_days", &self.mail_outbox_retention_days)
-            .field("voucher_auto_issue_enabled", &self.voucher_auto_issue_enabled)
+            .field(
+                "mail_outbox_retention_days",
+                &self.mail_outbox_retention_days,
+            )
+            .field(
+                "voucher_auto_issue_enabled",
+                &self.voucher_auto_issue_enabled,
+            )
             .finish()
     }
 }
@@ -178,10 +184,21 @@ impl Config {
     }
 
     pub fn is_graph_configured(&self) -> bool {
-        self.graph_tenant_id.as_deref().is_some_and(|s| !s.trim().is_empty())
-            && self.graph_client_id.as_deref().is_some_and(|s| !s.trim().is_empty())
-            && self.graph_client_secret.as_deref().is_some_and(|s| !s.trim().is_empty())
-            && self.mail_sender.as_deref().is_some_and(|s| is_valid_email(s.trim()))
+        self.graph_tenant_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && self
+                .graph_client_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && self
+                .graph_client_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && self
+                .mail_sender
+                .as_deref()
+                .is_some_and(|s| is_valid_email(s.trim()))
     }
 
     pub fn is_mock_mail_mode(&self) -> bool {
@@ -260,9 +277,11 @@ impl Config {
         let graph_tenant_id = filter_placeholder(get_env_val("GRAPH_TENANT_ID"));
         let graph_client_id = filter_placeholder(get_env_val("GRAPH_CLIENT_ID"));
         let graph_client_secret = filter_placeholder(get_env_val("GRAPH_CLIENT_SECRET"));
-        let mail_sender = get_env_val("MAIL_SENDER").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let mail_sender_name = get_env_val("MAIL_SENDER_NAME")
-            .unwrap_or_else(|| "Voucher Kantin UPITRA".to_string());
+        let mail_sender = get_env_val("MAIL_SENDER")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mail_sender_name =
+            get_env_val("MAIL_SENDER_NAME").unwrap_or_else(|| "Voucher Kantin UPITRA".to_string());
 
         let mail_rate_per_minute = get_env_val("MAIL_RATE_PER_MINUTE")
             .and_then(|s| s.parse::<u32>().ok())

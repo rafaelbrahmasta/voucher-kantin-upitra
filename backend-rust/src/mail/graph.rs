@@ -106,14 +106,12 @@ impl GraphMailProvider {
             ])
             .send()
             .await
-            .map_err(|e| {
-                MailSendError::Transient {
-                    message: sanitize_error_text(
-                        &format!("Koneksi ke Microsoft OAuth token endpoint gagal: {}", e),
-                        &[&self.cfg.client_secret],
-                    ),
-                    retry_after_secs: None,
-                }
+            .map_err(|e| MailSendError::Transient {
+                message: sanitize_error_text(
+                    &format!("Koneksi ke Microsoft OAuth token endpoint gagal: {}", e),
+                    &[&self.cfg.client_secret],
+                ),
+                retry_after_secs: None,
             })?;
 
         let status = resp.status();
@@ -143,12 +141,11 @@ impl GraphMailProvider {
             )));
         }
 
-        let json: serde_json::Value = serde_json::from_str(&body_text).map_err(|_| {
-            MailSendError::Transient {
+        let json: serde_json::Value =
+            serde_json::from_str(&body_text).map_err(|_| MailSendError::Transient {
                 message: "Respons JSON token OAuth2 Microsoft tidak valid".to_string(),
                 retry_after_secs: None,
-            }
-        })?;
+            })?;
 
         let access_token = json["access_token"]
             .as_str()
@@ -307,10 +304,7 @@ impl MailProvider for GraphMailProvider {
 }
 
 pub fn parse_retry_after_secs(raw: &str) -> Option<u64> {
-    raw.trim()
-        .parse::<u64>()
-        .ok()
-        .map(|s| s.clamp(1, 3600))
+    raw.trim().parse::<u64>().ok().map(|s| s.clamp(1, 3600))
 }
 
 pub fn sanitize_error_text(raw: &str, secrets: &[&str]) -> String {
@@ -528,7 +522,10 @@ mod tests {
 
         let app = AxRouter::new()
             .route("/token", ax_post(mock_token))
-            .route("/v1.0/users/voucher@upitra.ac.id/sendMail", ax_post(mock_send_mail))
+            .route(
+                "/v1.0/users/voucher@upitra.ac.id/sendMail",
+                ax_post(mock_send_mail),
+            )
             .with_state(state.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -560,7 +557,10 @@ mod tests {
         };
 
         // Kirim 1: kena 401 -> refresh ke tok-2 -> 202 Accepted
-        let res1 = provider.send(&p).await.expect("harus sukses setelah 401 refresh");
+        let res1 = provider
+            .send(&p)
+            .await
+            .expect("harus sukses setelah 401 refresh");
         assert_eq!(res1.graph_request_id.as_deref(), Some("req-mock-202-ok"));
         assert_eq!(state.token_hits.load(Ordering::SeqCst), 2);
         assert_eq!(state.mail_hits.load(Ordering::SeqCst), 2);

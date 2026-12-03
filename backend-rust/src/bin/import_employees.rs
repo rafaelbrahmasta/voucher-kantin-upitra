@@ -63,8 +63,10 @@ async fn main() {
                     report.review_rows.len(),
                     report.similar_names.len()
                 );
-                let mut by_kat: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-                let mut by_fak: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+                let mut by_kat: std::collections::BTreeMap<&str, usize> =
+                    std::collections::BTreeMap::new();
+                let mut by_fak: std::collections::BTreeMap<&str, usize> =
+                    std::collections::BTreeMap::new();
                 for r in &records {
                     *by_kat.entry(r.kategori.as_str()).or_insert(0) += 1;
                     *by_fak.entry(r.fakultas.as_str()).or_insert(0) += 1;
@@ -92,8 +94,7 @@ async fn main() {
         return;
     }
 
-    let database_url = std::env::var("DATABASE_URL")
-        .expect("DATABASE_URL wajib diisi di .env");
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL wajib diisi di .env");
 
     let pool = db::create_pool(&database_url)
         .await
@@ -135,16 +136,25 @@ async fn main() {
             }
 
             if !report.similar_names.is_empty() {
-                println!("\n🔎 Nama Mirip Tidak Digabung Otomatis ({}):", report.similar_names.len());
+                println!(
+                    "\n🔎 Nama Mirip Tidak Digabung Otomatis ({}):",
+                    report.similar_names.len()
+                );
                 for s in &report.similar_names {
                     println!("   '{}' <-> '{}' ({})", s.nama_a, s.nama_b, s.note);
                 }
             }
 
             if !report.vokasi_records.is_empty() {
-                println!("\n🏫 Fakultas Vokasi ({} pegawai, perlu konfirmasi kepegawaian):", report.vokasi_records.len());
+                println!(
+                    "\n🏫 Fakultas Vokasi ({} pegawai, perlu konfirmasi kepegawaian):",
+                    report.vokasi_records.len()
+                );
                 for v in &report.vokasi_records {
-                    println!("   {} | prodi: '{}' | sheet: '{}'", v.nama, v.prodi, v.sheet_sumber);
+                    println!(
+                        "   {} | prodi: '{}' | sheet: '{}'",
+                        v.nama, v.prodi, v.sheet_sumber
+                    );
                 }
             }
 
@@ -163,30 +173,54 @@ async fn main() {
                 println!("║           VERIFIKASI DATABASE                    ║");
                 println!("╚══════════════════════════════════════════════════╝");
 
-                let emp_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM employees").fetch_one(&pool).await.unwrap();
-                let staff_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM staff").fetch_one(&pool).await.unwrap();
-                let voucher_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM vouchers").fetch_one(&pool).await.unwrap();
-                println!("Total employees: {} | staff (utuh): {} | vouchers (utuh): {}", emp_cnt.0, staff_cnt.0, voucher_cnt.0);
+                let emp_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM employees")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                let staff_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM staff")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                let voucher_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM vouchers")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                println!(
+                    "Total employees: {} | staff (utuh): {} | vouchers (utuh): {}",
+                    emp_cnt.0, staff_cnt.0, voucher_cnt.0
+                );
 
                 println!("\n-- SELECT kategori, COUNT(*) FROM employees GROUP BY kategori --");
                 let kat_rows = sqlx::query("SELECT kategori::text AS kat, COUNT(*) AS cnt FROM employees GROUP BY kategori ORDER BY kat")
                     .fetch_all(&pool).await.unwrap();
                 for r in kat_rows {
-                    println!("  {:20} | {}", r.get::<String, _>("kat"), r.get::<i64, _>("cnt"));
+                    println!(
+                        "  {:20} | {}",
+                        r.get::<String, _>("kat"),
+                        r.get::<i64, _>("cnt")
+                    );
                 }
 
                 println!("\n-- SELECT fakultas, COUNT(*) FROM employees GROUP BY fakultas ORDER BY COUNT(*) DESC --");
                 let fak_rows = sqlx::query("SELECT fakultas, COUNT(*) AS cnt FROM employees GROUP BY fakultas ORDER BY cnt DESC")
                     .fetch_all(&pool).await.unwrap();
                 for r in fak_rows {
-                    println!("  {:35} | {}", r.get::<String, _>("fakultas"), r.get::<i64, _>("cnt"));
+                    println!(
+                        "  {:35} | {}",
+                        r.get::<String, _>("fakultas"),
+                        r.get::<i64, _>("cnt")
+                    );
                 }
 
                 println!("\n-- Distribusi Jabatan Fungsional --");
                 let jf_rows = sqlx::query("SELECT CASE WHEN jabatan_fungsional = '' THEN 'Belum Ada' ELSE jabatan_fungsional END AS jf, COUNT(*) AS cnt FROM employees GROUP BY 1 ORDER BY cnt DESC, 1 ASC")
                     .fetch_all(&pool).await.unwrap();
                 for r in jf_rows {
-                    println!("  {:25} | {}", r.get::<String, _>("jf"), r.get::<i64, _>("cnt"));
+                    println!(
+                        "  {:25} | {}",
+                        r.get::<String, _>("jf"),
+                        r.get::<i64, _>("cnt")
+                    );
                 }
 
                 println!("\n-- Semua employees dengan is_active = false --");

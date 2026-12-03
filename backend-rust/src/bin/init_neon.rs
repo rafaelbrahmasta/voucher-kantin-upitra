@@ -3,8 +3,7 @@ use std::fs;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let neon_url = std::env::var("DATABASE_URL")
-        .expect("DATABASE_URL wajib diatur");
+    let neon_url = std::env::var("DATABASE_URL").expect("DATABASE_URL wajib diatur");
 
     println!("Menghubungkan ke database Neon cloud...");
     let pool = PgPoolOptions::new()
@@ -37,14 +36,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Jalankan seed dev data jika diperlukan
     println!("Menjalankan deploy/dev_seed.sql...");
     if let Ok(seed_sql) = fs::read_to_string("../deploy/dev_seed.sql")
-        .or_else(|_| fs::read_to_string("deploy/dev_seed.sql")) {
+        .or_else(|_| fs::read_to_string("deploy/dev_seed.sql"))
+    {
         let _ = sqlx::raw_sql(&seed_sql).execute(&pool).await;
         println!("✅ deploy/dev_seed.sql selesai.");
     }
 
     println!("Menjalankan deploy/dev_menu_seed.sql...");
     if let Ok(menu_sql) = fs::read_to_string("../deploy/dev_menu_seed.sql")
-        .or_else(|_| fs::read_to_string("deploy/dev_menu_seed.sql")) {
+        .or_else(|_| fs::read_to_string("deploy/dev_menu_seed.sql"))
+    {
         let _ = sqlx::raw_sql(&menu_sql).execute(&pool).await;
         println!("✅ deploy/dev_menu_seed.sql selesai.");
     }

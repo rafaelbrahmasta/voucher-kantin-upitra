@@ -481,9 +481,9 @@ fn parse_dosen_sheet(
                 || prodi_raw.eq_ignore_ascii_case("PRODI")
                 || no_val.eq_ignore_ascii_case("NO.")
                 || no_val.eq_ignore_ascii_case("NO")
-                || row.iter().any(
-                    |c| matches!(c, Data::String(s) if s.to_uppercase().contains("SUMMARY")),
-                );
+                || row
+                    .iter()
+                    .any(|c| matches!(c, Data::String(s) if s.to_uppercase().contains("SUMMARY")));
             if hit_summary {
                 break;
             }
@@ -530,14 +530,8 @@ fn parse_dosen_sheet(
             .jabstruk
             .map(|i| cell_str(row, i))
             .unwrap_or_default();
-        let status_raw = col_map
-            .status
-            .map(|i| cell_str(row, i))
-            .unwrap_or_default();
-        let note_raw = col_map
-            .note
-            .map(|i| cell_str(row, i))
-            .unwrap_or_default();
+        let status_raw = col_map.status.map(|i| cell_str(row, i)).unwrap_or_default();
+        let note_raw = col_map.note.map(|i| cell_str(row, i)).unwrap_or_default();
         let email_raw = col_map.email.map(|i| cell_str(row, i));
 
         let (mut unit_kerja, mut fakultas) = if row_kategori == "tendik" {
@@ -804,7 +798,8 @@ fn merge_into(target: &mut EmployeeRecord, incoming: &EmployeeRecord, sheet_name
         if target.catatan_status.eq_ignore_ascii_case("FT") {
             target.catatan_status = incoming.catatan_status.clone();
         } else {
-            target.catatan_status = append_catatan(&target.catatan_status, &incoming.catatan_status);
+            target.catatan_status =
+                append_catatan(&target.catatan_status, &incoming.catatan_status);
         }
     }
     if target.jabatan_fungsional.is_empty() && !incoming.jabatan_fungsional.is_empty() {
@@ -1037,7 +1032,11 @@ pub fn read_excel(path: &Path) -> Result<(Vec<EmployeeRecord>, ImportReport), St
                 let already_in_2026 = used_keys.contains(&rec.source_key)
                     || indices_by_norm
                         .get(&rec.nama_ternormalisasi)
-                        .map(|cands| cands.iter().any(|&ci| should_auto_merge(&records[ci], &rec)))
+                        .map(|cands| {
+                            cands
+                                .iter()
+                                .any(|&ci| should_auto_merge(&records[ci], &rec))
+                        })
                         .unwrap_or(false);
 
                 if already_in_2026 {
@@ -1108,14 +1107,8 @@ pub fn read_excel(path: &Path) -> Result<(Vec<EmployeeRecord>, ImportReport), St
         if let Ok(range) = workbook.worksheet_range(SHEET_TENDIK) {
             let rows: Vec<Vec<Data>> = range.rows().map(|r| r.to_vec()).collect();
             let header_idx = find_header_row(&rows).unwrap_or(0);
-            let parsed = parse_dosen_sheet(
-                SHEET_TENDIK,
-                &rows,
-                "tendik",
-                header_idx,
-                true,
-                &mut report,
-            );
+            let parsed =
+                parse_dosen_sheet(SHEET_TENDIK, &rows, "tendik", header_idx, true, &mut report);
             for rec in parsed {
                 push_or_merge_record(
                     rec,
@@ -1133,14 +1126,8 @@ pub fn read_excel(path: &Path) -> Result<(Vec<EmployeeRecord>, ImportReport), St
             if let Ok(range) = workbook.worksheet_range(first_sheet) {
                 let rows: Vec<Vec<Data>> = range.rows().map(|r| r.to_vec()).collect();
                 let header_idx = find_header_row(&rows).unwrap_or(0);
-                let parsed = parse_dosen_sheet(
-                    first_sheet,
-                    &rows,
-                    "tendik",
-                    header_idx,
-                    true,
-                    &mut report,
-                );
+                let parsed =
+                    parse_dosen_sheet(first_sheet, &rows, "tendik", header_idx, true, &mut report);
                 for rec in parsed {
                     push_or_merge_record(
                         rec,
@@ -1205,12 +1192,11 @@ pub async fn preview_import(pool: &PgPool, path: &Path) -> Result<PreviewReport,
         .to_lowercase();
     let (records, rep) = read_excel(path)?;
 
-    let existing_rows = sqlx::query(
-        "SELECT source_key, nama_ternormalisasi, nidn, prodi FROM employees",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|e| format!("Gagal membaca data pegawai saat ini: {e}"))?;
+    let existing_rows =
+        sqlx::query("SELECT source_key, nama_ternormalisasi, nidn, prodi FROM employees")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| format!("Gagal membaca data pegawai saat ini: {e}"))?;
 
     let mut existing_keys: HashSet<String> = HashSet::new();
     let mut existing_by_norm: HashMap<String, Vec<(Option<String>, String)>> = HashMap::new();
@@ -1446,12 +1432,11 @@ pub async fn import_emails_from_file(
     }
 
     // Muat data pegawai yang ada di DB
-    let db_rows = sqlx::query(
-        "SELECT id, nama_lengkap, nama_ternormalisasi, nidn, email FROM employees",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|e| format!("Gagal memuat data pegawai: {e}"))?;
+    let db_rows =
+        sqlx::query("SELECT id, nama_lengkap, nama_ternormalisasi, nidn, email FROM employees")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| format!("Gagal memuat data pegawai: {e}"))?;
 
     struct DbEmp {
         id: i64,
@@ -1634,10 +1619,7 @@ pub async fn import_emails_from_file(
                     status: "duplicate".to_string(),
                     employee_id: Some(target.id),
                     nama_lengkap: Some(target.nama_lengkap.clone()),
-                    message: format!(
-                        "Email sudah terdaftar untuk pegawai lain (ID {})",
-                        owner_id
-                    ),
+                    message: format!("Email sudah terdaftar untuk pegawai lain (ID {})", owner_id),
                 });
                 continue;
             }
@@ -1776,7 +1758,8 @@ pub async fn upsert_employees(
                 // Gabungkan record duplikat lama bila nama_ternormalisasi sama DAN (NIDN sama ATAU prodi ternormalisasi sama)
                 // Tidak mensyaratkan fakultas harus sama sehingga konflik FKES vs FST otomatis tergabung.
                 if !rec.nama_ternormalisasi.is_empty() {
-                    let old_dups: Vec<(i64,)> = sqlx::query_as(r#"
+                    let old_dups: Vec<(i64,)> = sqlx::query_as(
+                        r#"
                         SELECT id FROM employees
                         WHERE id <> $1
                           AND nama_ternormalisasi = $2
@@ -1784,7 +1767,8 @@ pub async fn upsert_employees(
                             ($3::text IS NOT NULL AND nidn = $3)
                             OR ($4 <> '' AND LOWER(prodi) = LOWER($4))
                           )
-                    "#)
+                    "#,
+                    )
                     .bind(keep_id)
                     .bind(&rec.nama_ternormalisasi)
                     .bind(nidn_opt)
@@ -1972,7 +1956,8 @@ mod tests {
         s1.write_number(1, 0, 1.0).unwrap();
         s1.write_string(1, 1, "FST").unwrap();
         s1.write_string(1, 2, "S1 Informatika").unwrap();
-        s1.write_string(1, 3, "Budi Santoso, S.Kom., M.Kom.").unwrap();
+        s1.write_string(1, 3, "Budi Santoso, S.Kom., M.Kom.")
+            .unwrap();
         s1.write_string(1, 4, "FT").unwrap();
         s1.write_string(1, 5, "0601019001").unwrap();
         s1.write_string(1, 6, "").unwrap();
@@ -2013,14 +1998,17 @@ mod tests {
         // Rows 5-8: 4 kasus FKES (Angelina, Erlando, Ftr. Lily, Norma) tanpa NIDN
         s1.write_number(5, 0, 5.0).unwrap();
         s1.write_string(5, 1, "FKES").unwrap();
-        s1.write_string(5, 2, "S1 Keselamatan dan Kesehatan Kerja").unwrap();
-        s1.write_string(5, 3, "Angelina Candra Dewi, S.K.M., M.Sc").unwrap();
+        s1.write_string(5, 2, "S1 Keselamatan dan Kesehatan Kerja")
+            .unwrap();
+        s1.write_string(5, 3, "Angelina Candra Dewi, S.K.M., M.Sc")
+            .unwrap();
         s1.write_string(5, 4, "").unwrap();
 
         s1.write_number(6, 0, 6.0).unwrap();
         s1.write_string(6, 1, "").unwrap();
         s1.write_string(6, 2, "").unwrap();
-        s1.write_string(6, 3, "Erlando Syaiful, S.K.M., M.Kes.").unwrap();
+        s1.write_string(6, 3, "Erlando Syaiful, S.K.M., M.Kes.")
+            .unwrap();
 
         s1.write_number(7, 0, 7.0).unwrap();
         s1.write_string(7, 1, "").unwrap();
@@ -2030,7 +2018,8 @@ mod tests {
         s1.write_number(8, 0, 8.0).unwrap();
         s1.write_string(8, 1, "").unwrap();
         s1.write_string(8, 2, "").unwrap();
-        s1.write_string(8, 3, "Norma Wardhani, S.Pd., M.Pd.").unwrap();
+        s1.write_string(8, 3, "Norma Wardhani, S.Pd., M.Pd.")
+            .unwrap();
 
         // Sheet 2: DTT (menyertakan tabel kiri pengampu + tabel kanan Pinjam NIDN termasuk 4 kasus FKES ditulis FST!)
         let s2 = wb.add_worksheet();
@@ -2054,14 +2043,22 @@ mod tests {
 
         s2.write_string(2, 2, "FST").unwrap();
         s2.write_string(2, 3, "S1 Informatika").unwrap();
-        s2.write_string(2, 4, "Deni Lukmanul Hakim, S.Kom., M.Kom.").unwrap();
+        s2.write_string(2, 4, "Deni Lukmanul Hakim, S.Kom., M.Kom.")
+            .unwrap();
         s2.write_string(2, 5, "Dosen tetap (Pinjam NIDN)").unwrap();
-        s2.write_string(2, 7, "Masih diperlukan untuk prodi").unwrap();
+        s2.write_string(2, 7, "Masih diperlukan untuk prodi")
+            .unwrap();
 
         // 4 kasus konflik fakultas: di DTT ditulis FST padahal di Data Dosen 2026 = FKES (prodi sama!)
         for (idx, (prodi, nama)) in [
-            ("S1 Keselamatan dan Kesehatan Kerja", "Angelina Candra Dewi, S.K.M., M.Sc"),
-            ("S1 Keselamatan dan Kesehatan Kerja", "Erlando Syaiful, S.K.M., M.Kes."),
+            (
+                "S1 Keselamatan dan Kesehatan Kerja",
+                "Angelina Candra Dewi, S.K.M., M.Sc",
+            ),
+            (
+                "S1 Keselamatan dan Kesehatan Kerja",
+                "Erlando Syaiful, S.K.M., M.Kes.",
+            ),
             ("S1 Fisioterapi", "Ftr. Lily Suryani, M.Kes."),
             ("S1 Fisioterapi", "Norma Wardhani, S.Pd., M.Pd."),
         ]
@@ -2073,7 +2070,8 @@ mod tests {
             s2.write_string(r, 3, *prodi).unwrap();
             s2.write_string(r, 4, *nama).unwrap();
             s2.write_string(r, 5, "Dosen tetap (Pinjam NIDN)").unwrap();
-            s2.write_string(r, 7, "Masih diperlukan untuk prodi").unwrap();
+            s2.write_string(r, 7, "Masih diperlukan untuk prodi")
+                .unwrap();
         }
 
         // Sheet 3: Data Peminjaman NIDN & Proses P
@@ -2082,11 +2080,13 @@ mod tests {
         s3.write_string(0, 0, "No").unwrap();
         s3.write_string(0, 1, "NIDN yang dipinjam").unwrap();
         s3.write_string(0, 2, "Prodi").unwrap();
-        s3.write_string(0, 3, "Peminjaman NIDN sampai kapan").unwrap();
+        s3.write_string(0, 3, "Peminjaman NIDN sampai kapan")
+            .unwrap();
         s3.write_number(1, 0, 1.0).unwrap();
         s3.write_string(1, 1, "Imelda Gondo").unwrap();
         s3.write_string(1, 2, "Dosen Tidak Tetap D3 Akt").unwrap();
-        s3.write_string(1, 3, "diinfokan untuk diproses out").unwrap();
+        s3.write_string(1, 3, "diinfokan untuk diproses out")
+            .unwrap();
 
         wb.save(path).unwrap();
     }
@@ -2134,7 +2134,9 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
 
         // Tabel kiri DTT ("Dosen Luar Tidak Terpakai") diabaikan
-        assert!(!records.iter().any(|r| r.nama_lengkap.contains("Tidak Terpakai")));
+        assert!(!records
+            .iter()
+            .any(|r| r.nama_lengkap.contains("Tidak Terpakai")));
 
         let budis: Vec<&EmployeeRecord> = records
             .iter()
@@ -2206,7 +2208,11 @@ mod tests {
         let (records, report) = read_excel(&tmp).expect("read template");
         let _ = std::fs::remove_file(&tmp);
 
-        assert_eq!(records.len(), 0, "Sheet Contoh tidak boleh dibaca importer & Data Tendik hanya header");
+        assert_eq!(
+            records.len(),
+            0,
+            "Sheet Contoh tidak boleh dibaca importer & Data Tendik hanya header"
+        );
         assert_eq!(report.total_read, 0);
     }
 
@@ -2215,7 +2221,15 @@ mod tests {
         let mut wb = Workbook::new();
         let s = wb.add_worksheet();
         s.set_name("Data Tendik").unwrap();
-        let headers = ["nama_lengkap", "unit_kerja", "fakultas", "jabatan", "status_aktif", "nip_atau_id", "email"];
+        let headers = [
+            "nama_lengkap",
+            "unit_kerja",
+            "fakultas",
+            "jabatan",
+            "status_aktif",
+            "nip_atau_id",
+            "email",
+        ];
         for (c, h) in headers.iter().enumerate() {
             s.write_string(0, c as u16, *h).unwrap();
         }
@@ -2258,7 +2272,9 @@ mod tests {
         assert_eq!(records[0].kategori, "tendik");
 
         assert_eq!(report.rejected_rows.len(), 1);
-        assert!(report.rejected_rows[0].reason.contains("contoh template lama"));
+        assert!(report.rejected_rows[0]
+            .reason
+            .contains("contoh template lama"));
     }
 
     #[test]
@@ -2266,7 +2282,14 @@ mod tests {
         let mut wb = Workbook::new();
         let s = wb.add_worksheet();
         s.set_name("Data Dosen").unwrap();
-        let headers = ["NO", "FAKULTAS", "PRODI", "NAMA DOSEN", "Status", "NIDN/NIDK"];
+        let headers = [
+            "NO",
+            "FAKULTAS",
+            "PRODI",
+            "NAMA DOSEN",
+            "Status",
+            "NIDN/NIDK",
+        ];
         for (c, h) in headers.iter().enumerate() {
             s.write_string(0, c as u16, *h).unwrap();
         }
@@ -2286,7 +2309,9 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].fakultas, "Fakultas Vokasi");
         assert!(records[0].perlu_tinjauan);
-        assert!(records[0].catatan_status.contains("fakultas Vokasi vs prodi - konfirmasi kepegawaian"));
+        assert!(records[0]
+            .catatan_status
+            .contains("fakultas Vokasi vs prodi - konfirmasi kepegawaian"));
         assert_eq!(report.vokasi_records.len(), 1);
         assert_eq!(report.vokasi_records[0].sheet_sumber, "Data Dosen");
     }

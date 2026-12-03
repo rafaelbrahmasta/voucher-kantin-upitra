@@ -394,7 +394,8 @@ mod tests {
         // Token 4 bagian lama harus tetap terbaca dan abs_exp_unix mengikuti exp_unix
         let legacy_payload = format!("3|Admin IT|admin|{}", legacy_exp);
         let legacy_cookie = sign_cookie_payload(&secret, &legacy_payload);
-        let decoded = decode_admin_session_with_meta(key, &legacy_cookie, now).expect("Legacy 4-part must decode");
+        let decoded = decode_admin_session_with_meta(key, &legacy_cookie, now)
+            .expect("Legacy 4-part must decode");
         assert_eq!(decoded.session.user_id, 3);
         assert_eq!(decoded.exp_unix, legacy_exp);
         assert_eq!(decoded.abs_exp_unix, legacy_exp);
@@ -458,8 +459,7 @@ pub fn dummy_password_hash() -> &'static str {
     static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     DUMMY
         .get_or_init(|| {
-            hash_password("dummy-timing-equalization-password")
-                .unwrap_or_else(|_| String::new())
+            hash_password("dummy-timing-equalization-password").unwrap_or_else(|_| String::new())
         })
         .as_str()
 }
@@ -471,8 +471,9 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
         return false;
     }
     match PasswordHash::new(hash) {
-        Ok(parsed) => Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok(),
+        Ok(parsed) => Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok(),
         Err(_) => false,
     }
 }
-

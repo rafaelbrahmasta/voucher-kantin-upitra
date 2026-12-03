@@ -28,8 +28,8 @@ pub fn escape_html(input: &str) -> String {
 
 /// Menghasilkan gambar QR Code format PNG dalam bentuk base64 (untuk inline attachment cid:voucher-qr).
 pub fn generate_qr_png_base64(payload: &str) -> Result<String, String> {
-    let code = QrCode::new(payload.as_bytes())
-        .map_err(|e| format!("Gagal generate QR Code: {}", e))?;
+    let code =
+        QrCode::new(payload.as_bytes()).map_err(|e| format!("Gagal generate QR Code: {}", e))?;
 
     let image = code
         .render::<image::Luma<u8>>()
@@ -47,10 +47,7 @@ pub fn generate_qr_png_base64(payload: &str) -> Result<String, String> {
 }
 
 /// Template HTML bergaya SimPeg UPITRA menggunakan inline CID (`cid:voucher-qr`) + kode teks cadangan.
-pub fn build_voucher_email_html(
-    data: &VoucherEmailData,
-    helpdesk_contact: Option<&str>,
-) -> String {
+pub fn build_voucher_email_html(data: &VoucherEmailData, helpdesk_contact: Option<&str>) -> String {
     let safe_name = escape_html(data.staff_name);
     let safe_date = escape_html(data.date_str);
     let safe_code = escape_html(data.short_code);
@@ -140,10 +137,7 @@ pub fn build_voucher_email_html(
 }
 
 /// Template teks biasa (plaintext fallback) untuk email voucher.
-pub fn build_voucher_email_text(
-    data: &VoucherEmailData,
-    helpdesk_contact: Option<&str>,
-) -> String {
+pub fn build_voucher_email_text(data: &VoucherEmailData, helpdesk_contact: Option<&str>) -> String {
     let mut txt = format!(
         "Voucher Kantin UPITRA\n\
          =====================\n\n\

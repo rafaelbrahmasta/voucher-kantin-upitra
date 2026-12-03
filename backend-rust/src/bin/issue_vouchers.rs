@@ -9,9 +9,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("============================================================");
 
     let cfg = config::Config::from_env().map_err(|e| format!("Konfigurasi gagal: {}", e))?;
-    let pool = db::create_pool(&cfg.database_url).await.map_err(|e| {
-        format!("Gagal menghubungkan ke database PostgreSQL: {}", e)
-    })?;
+    let pool = db::create_pool(&cfg.database_url)
+        .await
+        .map_err(|e| format!("Gagal menghubungkan ke database PostgreSQL: {}", e))?;
 
     let args: Vec<String> = env::args().collect();
     let mut force = false;
@@ -33,7 +33,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Ok(d) = NaiveDate::parse_from_str(&args[i], "%Y-%m-%d") {
                         target_date = Some(d);
                     } else {
-                        eprintln!("Format tanggal salah: {}. Gunakan format YYYY-MM-DD", args[i]);
+                        eprintln!(
+                            "Format tanggal salah: {}. Gunakan format YYYY-MM-DD",
+                            args[i]
+                        );
                         std::process::exit(1);
                     }
                 }

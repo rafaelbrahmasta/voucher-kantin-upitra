@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 
 use crate::config::{is_local_smtp_host, Config};
 
-pub use graph::{GraphConfig, GraphMailProvider, sanitize_error_text};
+pub use graph::{sanitize_error_text, GraphConfig, GraphMailProvider};
 
 #[derive(Clone, Debug)]
 pub struct MailPayload {
@@ -56,7 +56,9 @@ impl MailSendError {
 
     pub fn retry_after_secs(&self) -> Option<u64> {
         match self {
-            MailSendError::Transient { retry_after_secs, .. } => *retry_after_secs,
+            MailSendError::Transient {
+                retry_after_secs, ..
+            } => *retry_after_secs,
             MailSendError::Permanent(_) => None,
         }
     }
@@ -104,8 +106,12 @@ impl MailProvider for DryRunMailProvider {
 
             Ok(MailSendOutcome {
                 provider: "dry_run".to_string(),
-                graph_request_id: Some(format!("dry-run-{}", chrono::Utc::now().timestamp_millis())),
-                accepted_note: "Simulasi dry-run tercatat (tidak mengirim email sungguhan)".to_string(),
+                graph_request_id: Some(format!(
+                    "dry-run-{}",
+                    chrono::Utc::now().timestamp_millis()
+                )),
+                accepted_note: "Simulasi dry-run tercatat (tidak mengirim email sungguhan)"
+                    .to_string(),
             })
         })
     }
@@ -138,18 +144,22 @@ impl MailProvider for SmtpLocalMailProvider {
             }
 
             let target = format!("{}:{}", self.host, self.port);
-            let mut stream = TcpStream::connect(&target).await.map_err(|e| {
-                MailSendError::Transient {
-                    message: format!("Gagal terhubung ke SMTP lokal {}: {}", target, e),
-                    retry_after_secs: None,
-                }
-            })?;
+            let mut stream =
+                TcpStream::connect(&target)
+                    .await
+                    .map_err(|e| MailSendError::Transient {
+                        message: format!("Gagal terhubung ke SMTP lokal {}: {}", target, e),
+                        retry_after_secs: None,
+                    })?;
 
             let mut buf = [0u8; 1024];
-            let n = stream.read(&mut buf).await.map_err(|e| MailSendError::Transient {
-                message: format!("Gagal membaca banner SMTP lokal: {}", e),
-                retry_after_secs: None,
-            })?;
+            let n = stream
+                .read(&mut buf)
+                .await
+                .map_err(|e| MailSendError::Transient {
+                    message: format!("Gagal membaca banner SMTP lokal: {}", e),
+                    retry_after_secs: None,
+                })?;
             let banner = String::from_utf8_lossy(&buf[..n]);
             if banner.starts_with('4') {
                 return Err(MailSendError::Transient {
@@ -173,10 +183,13 @@ impl MailProvider for SmtpLocalMailProvider {
                         retry_after_secs: None,
                     })?;
                 let mut b = [0u8; 1024];
-                let n = stream.read(&mut b).await.map_err(|e| MailSendError::Transient {
-                    message: e.to_string(),
-                    retry_after_secs: None,
-                })?;
+                let n = stream
+                    .read(&mut b)
+                    .await
+                    .map_err(|e| MailSendError::Transient {
+                        message: e.to_string(),
+                        retry_after_secs: None,
+                    })?;
                 let res = String::from_utf8_lossy(&b[..n]).to_string();
                 if res.starts_with('4') {
                     return Err(MailSendError::Transient {
@@ -198,21 +211,32 @@ impl MailProvider for SmtpLocalMailProvider {
             if let (Some(ref u), Some(ref p)) = (&self.user, &self.pass) {
                 if !u.is_empty() && !p.is_empty() {
                     send_cmd(&mut stream, "AUTH LOGIN\r\n").await?;
-                    send_cmd(&mut stream, &format!("{}\r\n", B64_STD.encode(u.as_bytes()))).await?;
-                    send_cmd(&mut stream, &format!("{}\r\n", B64_STD.encode(p.as_bytes()))).await?;
+                    send_cmd(
+                        &mut stream,
+                        &format!("{}\r\n", B64_STD.encode(u.as_bytes())),
+                    )
+                    .await?;
+                    send_cmd(
+                        &mut stream,
+                        &format!("{}\r\n", B64_STD.encode(p.as_bytes())),
+                    )
+                    .await?;
                 }
             }
 
-            send_cmd(&mut stream, &format!("MAIL FROM:<{}>\r\n", self.sender_header)).await?;
+            send_cmd(
+                &mut stream,
+                &format!("MAIL FROM:<{}>\r\n", self.sender_header),
+            )
+            .await?;
             send_cmd(&mut stream, &format!("RCPT TO:<{}>\r\n", payload.to_email)).await?;
             send_cmd(&mut stream, "DATA\r\n").await?;
 
-            let raw_email = if let (Some(b64), Some(cid)) =
-                (&payload.inline_png_b64, &payload.inline_cid)
-            {
-                let boundary = "----=_Part_UPITRA_VOUCHER_2026";
-                format!(
-                    "From: {from}\r\n\
+            let raw_email =
+                if let (Some(b64), Some(cid)) = (&payload.inline_png_b64, &payload.inline_cid) {
+                    let boundary = "----=_Part_UPITRA_VOUCHER_2026";
+                    format!(
+                        "From: {from}\r\n\
                      To: <{to}>\r\n\
                      Subject: {subj}\r\n\
                      MIME-Version: 1.0\r\n\
@@ -234,17 +258,17 @@ impl MailProvider for SmtpLocalMailProvider {
                      \r\n\
                      --{b}--\r\n\
                      .\r\n",
-                    from = self.sender_header,
-                    to = payload.to_email,
-                    subj = payload.subject,
-                    b = boundary,
-                    html = payload.html_body,
-                    cid = cid,
-                    png = b64,
-                )
-            } else {
-                format!(
-                    "From: {from}\r\n\
+                        from = self.sender_header,
+                        to = payload.to_email,
+                        subj = payload.subject,
+                        b = boundary,
+                        html = payload.html_body,
+                        cid = cid,
+                        png = b64,
+                    )
+                } else {
+                    format!(
+                        "From: {from}\r\n\
                      To: <{to}>\r\n\
                      Subject: {subj}\r\n\
                      MIME-Version: 1.0\r\n\
@@ -252,12 +276,12 @@ impl MailProvider for SmtpLocalMailProvider {
                      \r\n\
                      {txt}\r\n\
                      .\r\n",
-                    from = self.sender_header,
-                    to = payload.to_email,
-                    subj = payload.subject,
-                    txt = payload.text_body,
-                )
-            };
+                        from = self.sender_header,
+                        to = payload.to_email,
+                        subj = payload.subject,
+                        txt = payload.text_body,
+                    )
+                };
 
             stream
                 .write_all(raw_email.as_bytes())
@@ -266,10 +290,13 @@ impl MailProvider for SmtpLocalMailProvider {
                     message: e.to_string(),
                     retry_after_secs: None,
                 })?;
-            let n = stream.read(&mut buf).await.map_err(|e| MailSendError::Transient {
-                message: e.to_string(),
-                retry_after_secs: None,
-            })?;
+            let n = stream
+                .read(&mut buf)
+                .await
+                .map_err(|e| MailSendError::Transient {
+                    message: e.to_string(),
+                    retry_after_secs: None,
+                })?;
             let data_res = String::from_utf8_lossy(&buf[..n]);
             if data_res.starts_with('4') {
                 return Err(MailSendError::Transient {
@@ -322,7 +349,10 @@ pub fn build_mail_provider(cfg: &Config) -> Result<Arc<dyn MailProvider>, String
             Ok(Arc::new(provider))
         }
         "smtp" => Ok(Arc::new(SmtpLocalMailProvider {
-            host: cfg.smtp_host.clone().unwrap_or_else(|| "localhost".to_string()),
+            host: cfg
+                .smtp_host
+                .clone()
+                .unwrap_or_else(|| "localhost".to_string()),
             port: cfg.smtp_port,
             sender_header: cfg
                 .mail_sender

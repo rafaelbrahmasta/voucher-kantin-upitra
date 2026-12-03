@@ -87,7 +87,9 @@ pub async fn process_outbox_batch(
             Err(MailSendError::Permanent(msg)) => {
                 db::mark_outbox_failed(pool, item.id, &msg)
                     .await
-                    .map_err(|e| format!("Gagal mencatat status failed outbox #{}: {}", item.id, e))?;
+                    .map_err(|e| {
+                        format!("Gagal mencatat status failed outbox #{}: {}", item.id, e)
+                    })?;
                 stats.failed += 1;
             }
             Err(MailSendError::Transient {
@@ -101,13 +103,17 @@ pub async fn process_outbox_batch(
                     );
                     db::mark_outbox_failed(pool, item.id, &final_msg)
                         .await
-                        .map_err(|e| format!("Gagal mencatat failed final outbox #{}: {}", item.id, e))?;
+                        .map_err(|e| {
+                            format!("Gagal mencatat failed final outbox #{}: {}", item.id, e)
+                        })?;
                     stats.failed += 1;
                 } else {
                     let delay = compute_backoff_secs(item.attempts, retry_after_secs);
                     db::reschedule_outbox_pending(pool, item.id, &message, delay)
                         .await
-                        .map_err(|e| format!("Gagal menjadwalkan ulang outbox #{}: {}", item.id, e))?;
+                        .map_err(|e| {
+                            format!("Gagal menjadwalkan ulang outbox #{}: {}", item.id, e)
+                        })?;
                     stats.retried += 1;
                 }
             }

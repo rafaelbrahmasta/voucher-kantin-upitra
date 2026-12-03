@@ -166,7 +166,9 @@ pub async fn handle_auth_me(
 
     // 1. Cek Admin Sesi
     if let Some(cookie) = jar.get(ADMIN_COOKIE) {
-        if let Some(sess) = crypto::decode_admin_session(&state.config.qr_key, cookie.value(), now_unix) {
+        if let Some(sess) =
+            crypto::decode_admin_session(&state.config.qr_key, cookie.value(), now_unix)
+        {
             if sess.role == "admin" {
                 return Json(AuthMeResponse {
                     authenticated: true,
@@ -182,7 +184,9 @@ pub async fn handle_auth_me(
 
     // 2. Cek Finance Sesi
     if let Some(cookie) = jar.get(FINANCE_COOKIE) {
-        if let Some(sess) = crypto::decode_admin_session(&state.config.qr_key, cookie.value(), now_unix) {
+        if let Some(sess) =
+            crypto::decode_admin_session(&state.config.qr_key, cookie.value(), now_unix)
+        {
             if sess.role == "finance" {
                 return Json(AuthMeResponse {
                     authenticated: true,
@@ -198,8 +202,12 @@ pub async fn handle_auth_me(
 
     // 3. Cek Tenant Sesi
     if let Some(cookie) = jar.get(TENANT_COOKIE) {
-        if let Some(sess) = crypto::decode_tenant_session(&state.config.qr_key, cookie.value(), now_unix) {
-            if let Ok(true) = crate::db::is_session_valid(&state.pool, sess.tenant_id, sess.version).await {
+        if let Some(sess) =
+            crypto::decode_tenant_session(&state.config.qr_key, cookie.value(), now_unix)
+        {
+            if let Ok(true) =
+                crate::db::is_session_valid(&state.pool, sess.tenant_id, sess.version).await
+            {
                 let tenant_name = match crate::db::get_tenant(&state.pool, sess.tenant_id).await {
                     Ok(Some(t)) => t.name,
                     _ => "Stan Kantin".to_string(),
@@ -274,7 +282,9 @@ pub async fn handle_auth_login(
                 ok: false,
                 role: payload.role,
                 display_name: String::new(),
-                error: Some("Terlalu banyak percobaan login salah. Silakan tunggu 1 menit.".to_string()),
+                error: Some(
+                    "Terlalu banyak percobaan login salah. Silakan tunggu 1 menit.".to_string(),
+                ),
             }),
         ));
     }
@@ -312,8 +322,16 @@ pub async fn handle_auth_login(
     };
 
     let now_unix = Utc::now().timestamp();
-    let cookie_name = if role == "admin" { ADMIN_COOKIE } else { FINANCE_COOKIE };
-    let opposing_cookie = if role == "admin" { FINANCE_COOKIE } else { ADMIN_COOKIE };
+    let cookie_name = if role == "admin" {
+        ADMIN_COOKIE
+    } else {
+        FINANCE_COOKIE
+    };
+    let opposing_cookie = if role == "admin" {
+        FINANCE_COOKIE
+    } else {
+        ADMIN_COOKIE
+    };
 
     let sess = AdminSession {
         user_id: user.id,
@@ -324,7 +342,12 @@ pub async fn handle_auth_login(
     let is_https = state.config.env != "dev";
     let same_site = parse_same_site(&state.config.cookie_samesite);
     let updated_jar = jar
-        .add(build_initial_session_cookie(&state.config, cookie_name, &sess, now_unix))
+        .add(build_initial_session_cookie(
+            &state.config,
+            cookie_name,
+            &sess,
+            now_unix,
+        ))
         .add(make_clear_cookie(opposing_cookie, is_https, same_site));
 
     Ok((
@@ -398,9 +421,11 @@ pub async fn finance_auth_middleware(
     // 2. Cek sesi admin (Admin Super IT juga memiliki izin audit keuangan kampus)
     if authenticated.is_none() {
         if let Some(cookie) = jar.get(ADMIN_COOKIE) {
-            if let Some(decoded) =
-                crypto::decode_admin_session_with_meta(&state.config.qr_key, cookie.value(), now_unix)
-            {
+            if let Some(decoded) = crypto::decode_admin_session_with_meta(
+                &state.config.qr_key,
+                cookie.value(),
+                now_unix,
+            ) {
                 if decoded.session.role == "admin" || decoded.session.role == "finance" {
                     authenticated = Some((ADMIN_COOKIE, decoded));
                 }
@@ -496,19 +521,11 @@ pub async fn handle_microsoft_login(
     Query(query): Query<MicrosoftLoginQuery>,
     req: axum::extract::Request,
 ) -> Result<(CookieJar, axum::response::Redirect), (StatusCode, String)> {
-    let tenant_id = state
-        .config
-        .ms_tenant_id
-        .as_deref()
-        .unwrap_or("common");
-    let client_id = state
-        .config
-        .ms_client_id
-        .as_deref()
-        .ok_or((
-            StatusCode::BAD_REQUEST,
-            "MS_CLIENT_ID belum diatur di file konfigurasi .env".to_string(),
-        ))?;
+    let tenant_id = state.config.ms_tenant_id.as_deref().unwrap_or("common");
+    let client_id = state.config.ms_client_id.as_deref().ok_or((
+        StatusCode::BAD_REQUEST,
+        "MS_CLIENT_ID belum diatur di file konfigurasi .env".to_string(),
+    ))?;
 
     let role = parse_requested_ms_role(query.role.as_deref()).ok_or((
         StatusCode::BAD_REQUEST,
@@ -526,7 +543,11 @@ pub async fn handle_microsoft_login(
         .headers()
         .get("x-forwarded-proto")
         .and_then(|p| p.to_str().ok())
-        .unwrap_or(if host.contains("localhost") { "http" } else { "https" });
+        .unwrap_or(if host.contains("localhost") {
+            "http"
+        } else {
+            "https"
+        });
 
     let redirect_uri = format!("{}://{}/auth/microsoft/callback", proto, host);
 
@@ -538,7 +559,8 @@ pub async fn handle_microsoft_login(
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     };
 
-    auth_url.query_pairs_mut()
+    auth_url
+        .query_pairs_mut()
         .append_pair("client_id", client_id)
         .append_pair("response_type", "code")
         .append_pair("redirect_uri", &redirect_uri)
@@ -549,7 +571,10 @@ pub async fn handle_microsoft_login(
     let is_https = state.config.env != "dev";
     let state_cookie = make_oauth_state_cookie(state_param, is_https);
 
-    Ok((jar.add(state_cookie), axum::response::Redirect::temporary(auth_url.as_str())))
+    Ok((
+        jar.add(state_cookie),
+        axum::response::Redirect::temporary(auth_url.as_str()),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -585,7 +610,8 @@ pub async fn handle_microsoft_callback(
     if expected_state.is_empty() || query_state != expected_state {
         return Err((
             StatusCode::BAD_REQUEST,
-            "Sesi login Microsoft tidak valid atau CSRF token kedaluwarsa. Silakan ulangi login.".to_string(),
+            "Sesi login Microsoft tidak valid atau CSRF token kedaluwarsa. Silakan ulangi login."
+                .to_string(),
         ));
     }
 
@@ -594,27 +620,15 @@ pub async fn handle_microsoft_callback(
         "State peran login Microsoft tidak valid. Silakan ulangi login.".to_string(),
     ))?;
 
-    let tenant_id = state
-        .config
-        .ms_tenant_id
-        .as_deref()
-        .unwrap_or("common");
-    let client_id = state
-        .config
-        .ms_client_id
-        .as_deref()
-        .ok_or((
-            StatusCode::BAD_REQUEST,
-            "MS_CLIENT_ID belum diatur di file konfigurasi .env".to_string(),
-        ))?;
-    let client_secret = state
-        .config
-        .ms_client_secret
-        .as_deref()
-        .ok_or((
-            StatusCode::BAD_REQUEST,
-            "MS_CLIENT_SECRET belum diatur di file konfigurasi .env".to_string(),
-        ))?;
+    let tenant_id = state.config.ms_tenant_id.as_deref().unwrap_or("common");
+    let client_id = state.config.ms_client_id.as_deref().ok_or((
+        StatusCode::BAD_REQUEST,
+        "MS_CLIENT_ID belum diatur di file konfigurasi .env".to_string(),
+    ))?;
+    let client_secret = state.config.ms_client_secret.as_deref().ok_or((
+        StatusCode::BAD_REQUEST,
+        "MS_CLIENT_SECRET belum diatur di file konfigurasi .env".to_string(),
+    ))?;
 
     let host = req
         .headers()
@@ -625,11 +639,18 @@ pub async fn handle_microsoft_callback(
         .headers()
         .get("x-forwarded-proto")
         .and_then(|p| p.to_str().ok())
-        .unwrap_or(if host.contains("localhost") { "http" } else { "https" });
+        .unwrap_or(if host.contains("localhost") {
+            "http"
+        } else {
+            "https"
+        });
     let redirect_uri = format!("{}://{}/auth/microsoft/callback", proto, host);
 
     // 1. Dapatkan Access Token OAuth 2.0
-    let token_url = format!("https://login.microsoftonline.com/{}/oauth2/v2.0/token", tenant_id);
+    let token_url = format!(
+        "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
+        tenant_id
+    );
     let client = reqwest::Client::new();
     let token_res = client
         .post(&token_url)
@@ -642,7 +663,12 @@ pub async fn handle_microsoft_callback(
         ])
         .send()
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Koneksi token Microsoft gagal: {}", e)))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Koneksi token Microsoft gagal: {}", e),
+            )
+        })?;
 
     if !token_res.status().is_success() {
         let err_text = token_res.text().await.unwrap_or_default();
@@ -652,14 +678,17 @@ pub async fn handle_microsoft_callback(
         ));
     }
 
-    let token_json: serde_json::Value = token_res
-        .json()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Parse response token gagal: {}", e)))?;
+    let token_json: serde_json::Value = token_res.json().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Parse response token gagal: {}", e),
+        )
+    })?;
 
-    let access_token = token_json["access_token"]
-        .as_str()
-        .ok_or((StatusCode::UNAUTHORIZED, "Access token tidak ditemukan di response Microsoft".to_string()))?;
+    let access_token = token_json["access_token"].as_str().ok_or((
+        StatusCode::UNAUTHORIZED,
+        "Access token tidak ditemukan di response Microsoft".to_string(),
+    ))?;
 
     // 2. Ambil profil user dari Microsoft Graph /v1.0/me
     let user_info_res = client
@@ -667,12 +696,19 @@ pub async fn handle_microsoft_callback(
         .header("Authorization", format!("Bearer {}", access_token))
         .send()
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Gagal membaca profil Microsoft Graph: {}", e)))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Gagal membaca profil Microsoft Graph: {}", e),
+            )
+        })?;
 
-    let user_info: serde_json::Value = user_info_res
-        .json()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Parse JSON profil gagal: {}", e)))?;
+    let user_info: serde_json::Value = user_info_res.json().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Parse JSON profil gagal: {}", e),
+        )
+    })?;
 
     let _display_name = user_info["displayName"]
         .as_str()
@@ -688,7 +724,9 @@ pub async fn handle_microsoft_callback(
         .to_lowercase();
 
     let allowed_domains = ["upitra.ac.id", "student.upitra.ac.id"];
-    let email_ok = allowed_domains.iter().any(|d| ms_email.ends_with(&format!("@{}", d)));
+    let email_ok = allowed_domains
+        .iter()
+        .any(|d| ms_email.ends_with(&format!("@{}", d)));
     if !email_ok {
         return Err((
             StatusCode::FORBIDDEN,
@@ -701,21 +739,19 @@ pub async fn handle_microsoft_callback(
 
     // 2b. Validasi tenant ID — pastikan dari tenant UPITRA
     // id_token adalah JWT: header.payload.signature — decode payload (base64url)
-    let claimed_tid = token_json["id_token"]
-        .as_str()
-        .and_then(|id_tok| {
-            let parts: Vec<&str> = id_tok.split('.').collect();
-            if parts.len() >= 2 {
-                use base64::Engine as _;
-                base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(parts[1])
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                    .and_then(|v| v["tid"].as_str().map(|s| s.to_string()))
-            } else {
-                None
-            }
-        });
+    let claimed_tid = token_json["id_token"].as_str().and_then(|id_tok| {
+        let parts: Vec<&str> = id_tok.split('.').collect();
+        if parts.len() >= 2 {
+            use base64::Engine as _;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(parts[1])
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| v["tid"].as_str().map(|s| s.to_string()))
+        } else {
+            None
+        }
+    });
 
     if let Some(ref expected_tid) = state.config.ms_tenant_id {
         match &claimed_tid {
@@ -732,7 +768,8 @@ pub async fn handle_microsoft_callback(
                 // Tidak ada id_token — tolak untuk keamanan
                 return Err((
                     StatusCode::FORBIDDEN,
-                    "Akses ditolak: Tidak dapat memverifikasi tenant Microsoft dari token.".to_string(),
+                    "Akses ditolak: Tidak dapat memverifikasi tenant Microsoft dari token."
+                        .to_string(),
                 ));
             }
             _ => {} // tenant cocok, lanjut
@@ -755,7 +792,7 @@ pub async fn handle_microsoft_callback(
             CASE WHEN role::text = $2 THEN 0 ELSE 1 END,
             id ASC
         LIMIT 1
-        "#
+        "#,
     )
     .bind(&ms_email)
     .bind(requested_role)
@@ -781,8 +818,16 @@ pub async fn handle_microsoft_callback(
 
     // 4. Terbitkan Sesi Cookie
     let now_unix = Utc::now().timestamp();
-    let cookie_name = if role == "admin" { ADMIN_COOKIE } else { FINANCE_COOKIE };
-    let opposing_cookie = if role == "admin" { FINANCE_COOKIE } else { ADMIN_COOKIE };
+    let cookie_name = if role == "admin" {
+        ADMIN_COOKIE
+    } else {
+        FINANCE_COOKIE
+    };
+    let opposing_cookie = if role == "admin" {
+        FINANCE_COOKIE
+    } else {
+        ADMIN_COOKIE
+    };
 
     let sess = AdminSession {
         user_id,
@@ -793,11 +838,19 @@ pub async fn handle_microsoft_callback(
     let is_https = state.config.env != "dev";
     let same_site = parse_same_site(&state.config.cookie_samesite);
     let updated_jar = jar
-        .add(build_initial_session_cookie(&state.config, cookie_name, &sess, now_unix))
+        .add(build_initial_session_cookie(
+            &state.config,
+            cookie_name,
+            &sess,
+            now_unix,
+        ))
         .add(make_clear_cookie(opposing_cookie, is_https, same_site))
         .add(make_clear_oauth_state_cookie(is_https));
 
-    Ok((updated_jar, axum::response::Redirect::temporary(target_page)))
+    Ok((
+        updated_jar,
+        axum::response::Redirect::temporary(target_page),
+    ))
 }
 
 #[cfg(test)]
@@ -809,14 +862,16 @@ mod tests {
         assert_eq!(parse_same_site("strict"), SameSite::Strict);
         assert_eq!(parse_same_site("LAX"), SameSite::Lax);
 
-        let dev_strict = make_auth_cookie(ADMIN_COOKIE, "tok".into(), false, SameSite::Strict, 900).to_string();
+        let dev_strict =
+            make_auth_cookie(ADMIN_COOKIE, "tok".into(), false, SameSite::Strict, 900).to_string();
         assert!(dev_strict.contains("HttpOnly"));
         assert!(dev_strict.contains("Path=/"));
         assert!(dev_strict.contains("SameSite=Strict"));
         assert!(dev_strict.contains("Max-Age=900"));
         assert!(!dev_strict.contains("Secure"));
 
-        let prod_strict = make_auth_cookie(FINANCE_COOKIE, "tok".into(), true, SameSite::Strict, 300).to_string();
+        let prod_strict =
+            make_auth_cookie(FINANCE_COOKIE, "tok".into(), true, SameSite::Strict, 300).to_string();
         assert!(prod_strict.contains("HttpOnly"));
         assert!(prod_strict.contains("Path=/"));
         assert!(prod_strict.contains("SameSite=Strict"));
@@ -829,7 +884,8 @@ mod tests {
         assert!(dev_lax_clear.contains("Max-Age=-1"));
         assert!(!dev_lax_clear.contains("Secure"));
 
-        let prod_strict_clear = make_clear_cookie(FINANCE_COOKIE, true, SameSite::Strict).to_string();
+        let prod_strict_clear =
+            make_clear_cookie(FINANCE_COOKIE, true, SameSite::Strict).to_string();
         assert!(prod_strict_clear.contains("HttpOnly"));
         assert!(prod_strict_clear.contains("SameSite=Strict"));
         assert!(prod_strict_clear.contains("Max-Age=-1"));

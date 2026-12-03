@@ -8,13 +8,28 @@ use std::collections::HashMap;
 fn fakultas_map() -> HashMap<&'static str, &'static str> {
     let mut m = HashMap::new();
     // Kunci dalam UPPERCASE (kita uppercase input sebelum lookup)
-    for k in ["FST", "FAKULTAS SAINS DAN TEKNOLOGI", "SAINS DAN TEKNOLOGI", "SAINTEK"] {
+    for k in [
+        "FST",
+        "FAKULTAS SAINS DAN TEKNOLOGI",
+        "SAINS DAN TEKNOLOGI",
+        "SAINTEK",
+    ] {
         m.insert(k, "Fakultas Sains dan Teknologi");
     }
-    for k in ["FEB", "FAKULTAS EKONOMIKA DAN BISNIS", "EKONOMIKA DAN BISNIS", "EKONOMI DAN BISNIS"] {
+    for k in [
+        "FEB",
+        "FAKULTAS EKONOMIKA DAN BISNIS",
+        "EKONOMIKA DAN BISNIS",
+        "EKONOMI DAN BISNIS",
+    ] {
         m.insert(k, "Fakultas Ekonomika dan Bisnis");
     }
-    for k in ["FSH", "FAKULTAS SOSIAL HUMANIORA", "SOSIAL HUMANIORA", "HUMANIORA"] {
+    for k in [
+        "FSH",
+        "FAKULTAS SOSIAL HUMANIORA",
+        "SOSIAL HUMANIORA",
+        "HUMANIORA",
+    ] {
         m.insert(k, "Fakultas Sosial Humaniora");
     }
     for k in ["FKES", "FAKULTAS KESEHATAN", "KESEHATAN"] {
@@ -82,7 +97,11 @@ pub fn normalize_unit_kerja(raw: &str) -> String {
             if let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(&content) {
                 for (k, v) in parsed {
                     if !k.starts_with('_') {
-                        let key = k.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase();
+                        let key = k
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .to_uppercase();
                         mapping.insert(key, v);
                     }
                 }
@@ -97,41 +116,47 @@ pub fn normalize_unit_kerja(raw: &str) -> String {
 
 fn prodi_map() -> HashMap<&'static str, &'static str> {
     let mut m = HashMap::new();
-    m.insert("D3 M.KEUANGAN",                    "D3 Manajemen Keuangan");
-    m.insert("D3 MAN.KEUANGAN",                  "D3 Manajemen Keuangan");
-    m.insert("D3 MANAJEMEN KEUANGAN",            "D3 Manajemen Keuangan");
-    m.insert("S1 BK INGGRIS",                    "S1 Bahasa dan Kebudayaan Inggris");
-    m.insert("S1 B&K INGGRIS",                   "S1 Bahasa dan Kebudayaan Inggris");
-    m.insert("S1 BAHASA DAN KEBUDAYAAN INGGRIS", "S1 Bahasa dan Kebudayaan Inggris");
-    m.insert("D3 B. INGGRIS",                    "D3 Bahasa Inggris");
-    m.insert("D3 B.INGGRIS",                     "D3 Bahasa Inggris");
-    m.insert("D3 BAHASA INGGRIS",                "D3 Bahasa Inggris");
-    m.insert("S1 K3",                            "S1 Keselamatan dan Kesehatan Kerja");
-    m.insert("S1 K.3",                           "S1 Keselamatan dan Kesehatan Kerja");
-    m.insert("S1 KESELAMATAN DAN KESEHATAN KERJA", "S1 Keselamatan dan Kesehatan Kerja");
-    m.insert("S1 FISIO",                         "S1 Fisioterapi");
-    m.insert("S1 FISIOTERAPI",                   "S1 Fisioterapi");
-    m.insert("S1 INFORMATIKA",                   "S1 Informatika");
-    m.insert("S1 IF",                            "S1 Informatika");
-    m.insert("S1 TEKNIK INFORMATIKA",            "S1 Informatika");
-    m.insert("S1 SISTEM INFORMASI",              "S1 Sistem Informasi");
-    m.insert("SIST. INFORMASI",                  "S1 Sistem Informasi");
-    m.insert("S1 RPL",                           "S1 RPL");
-    m.insert("RPL",                              "S1 RPL");
-    m.insert("S1 PARIWISATA",                    "S1 Pariwisata");
-    m.insert("MKDU",                             "MKDU");
-    m.insert("S1 MANAJEMEN",                     "S1 Manajemen");
-    m.insert("S1 MAN",                           "S1 Manajemen");
-    m.insert("S1 AKUNTANSI",                     "S1 Akuntansi");
-    m.insert("S1 AKT",                           "S1 Akuntansi");
-    m.insert("D3 AKUNTANSI",                     "D3 Akuntansi");
-    m.insert("D3 AKT",                           "D3 Akuntansi");
-    m.insert("S1 HUKUM",                         "S1 Hukum");
-    m.insert("S1 PSIKOLOGI",                     "S1 Psikologi");
-    m.insert("S1 KEPERAWATAN",                   "S1 Keperawatan");
-    m.insert("S1 FARMASI",                       "S1 Farmasi");
-    m.insert("S1 GIZI",                          "S1 Gizi");
-    m.insert("S1 BIOLOGI",                       "S1 Biologi");
+    m.insert("D3 M.KEUANGAN", "D3 Manajemen Keuangan");
+    m.insert("D3 MAN.KEUANGAN", "D3 Manajemen Keuangan");
+    m.insert("D3 MANAJEMEN KEUANGAN", "D3 Manajemen Keuangan");
+    m.insert("S1 BK INGGRIS", "S1 Bahasa dan Kebudayaan Inggris");
+    m.insert("S1 B&K INGGRIS", "S1 Bahasa dan Kebudayaan Inggris");
+    m.insert(
+        "S1 BAHASA DAN KEBUDAYAAN INGGRIS",
+        "S1 Bahasa dan Kebudayaan Inggris",
+    );
+    m.insert("D3 B. INGGRIS", "D3 Bahasa Inggris");
+    m.insert("D3 B.INGGRIS", "D3 Bahasa Inggris");
+    m.insert("D3 BAHASA INGGRIS", "D3 Bahasa Inggris");
+    m.insert("S1 K3", "S1 Keselamatan dan Kesehatan Kerja");
+    m.insert("S1 K.3", "S1 Keselamatan dan Kesehatan Kerja");
+    m.insert(
+        "S1 KESELAMATAN DAN KESEHATAN KERJA",
+        "S1 Keselamatan dan Kesehatan Kerja",
+    );
+    m.insert("S1 FISIO", "S1 Fisioterapi");
+    m.insert("S1 FISIOTERAPI", "S1 Fisioterapi");
+    m.insert("S1 INFORMATIKA", "S1 Informatika");
+    m.insert("S1 IF", "S1 Informatika");
+    m.insert("S1 TEKNIK INFORMATIKA", "S1 Informatika");
+    m.insert("S1 SISTEM INFORMASI", "S1 Sistem Informasi");
+    m.insert("SIST. INFORMASI", "S1 Sistem Informasi");
+    m.insert("S1 RPL", "S1 RPL");
+    m.insert("RPL", "S1 RPL");
+    m.insert("S1 PARIWISATA", "S1 Pariwisata");
+    m.insert("MKDU", "MKDU");
+    m.insert("S1 MANAJEMEN", "S1 Manajemen");
+    m.insert("S1 MAN", "S1 Manajemen");
+    m.insert("S1 AKUNTANSI", "S1 Akuntansi");
+    m.insert("S1 AKT", "S1 Akuntansi");
+    m.insert("D3 AKUNTANSI", "D3 Akuntansi");
+    m.insert("D3 AKT", "D3 Akuntansi");
+    m.insert("S1 HUKUM", "S1 Hukum");
+    m.insert("S1 PSIKOLOGI", "S1 Psikologi");
+    m.insert("S1 KEPERAWATAN", "S1 Keperawatan");
+    m.insert("S1 FARMASI", "S1 Farmasi");
+    m.insert("S1 GIZI", "S1 Gizi");
+    m.insert("S1 BIOLOGI", "S1 Biologi");
     m
 }
 
@@ -152,9 +177,7 @@ pub fn normalize_prodi(raw: &str) -> String {
 pub fn canonical_fakultas_for_prodi(prodi: &str) -> Option<&'static str> {
     let norm = normalize_prodi(prodi);
     match norm.as_str() {
-        "S1 Informatika" | "S1 Sistem Informasi" | "S1 RPL" => {
-            Some("Fakultas Sains dan Teknologi")
-        }
+        "S1 Informatika" | "S1 Sistem Informasi" | "S1 RPL" => Some("Fakultas Sains dan Teknologi"),
         "S1 Manajemen" | "S1 Akuntansi" | "D3 Akuntansi" | "D3 Manajemen Keuangan" => {
             Some("Fakultas Ekonomika dan Bisnis")
         }
@@ -220,8 +243,15 @@ pub fn clean_jabatan_fungsional(raw: &str) -> String {
 
     // Jika kata pertama adalah jabatan yang valid, kembalikan title-case-nya
     let jabatan_keywords = [
-        "asisten", "lektor", "profesor", "guru", "peneliti", "pustakawan",
-        "tenaga", "instruktur", "pengajar",
+        "asisten",
+        "lektor",
+        "profesor",
+        "guru",
+        "peneliti",
+        "pustakawan",
+        "tenaga",
+        "instruktur",
+        "pengajar",
     ];
     let first_lower = first_word.to_lowercase();
     for kw in &jabatan_keywords {
@@ -257,12 +287,55 @@ fn is_suffix_degree(tok: &str) -> bool {
     let nodot = clean.replace('.', "");
     matches!(
         nodot.as_str(),
-        "se" | "st" | "skom" | "spd" | "ss" | "sak" | "skm" | "skes" | "sfis" | "ssit"
-            | "ssi" | "ssiteol" | "strpar" | "sm" | "sh" | "si" | "sip" | "skep"
-            | "mm" | "mkom" | "mcs" | "msc" | "mt" | "msi" | "mak" | "mpd" | "mhum"
-            | "mpar" | "meng" | "mkes" | "merg" | "mkkk" | "mpsdm" | "mh" | "mth"
-            | "ma" | "macc" | "mba" | "mts" | "phd" | "ak" | "akt" | "ca" | "cpa"
-            | "bkp" | "cfra" | "csa" | "ipm" | "asean" | "apt"
+        "se" | "st"
+            | "skom"
+            | "spd"
+            | "ss"
+            | "sak"
+            | "skm"
+            | "skes"
+            | "sfis"
+            | "ssit"
+            | "ssi"
+            | "ssiteol"
+            | "strpar"
+            | "sm"
+            | "sh"
+            | "si"
+            | "sip"
+            | "skep"
+            | "mm"
+            | "mkom"
+            | "mcs"
+            | "msc"
+            | "mt"
+            | "msi"
+            | "mak"
+            | "mpd"
+            | "mhum"
+            | "mpar"
+            | "meng"
+            | "mkes"
+            | "merg"
+            | "mkkk"
+            | "mpsdm"
+            | "mh"
+            | "mth"
+            | "ma"
+            | "macc"
+            | "mba"
+            | "mts"
+            | "phd"
+            | "ak"
+            | "akt"
+            | "ca"
+            | "cpa"
+            | "bkp"
+            | "cfra"
+            | "csa"
+            | "ipm"
+            | "asean"
+            | "apt"
     )
 }
 
@@ -376,7 +449,15 @@ pub fn evaluate_status(status_raw: &str, note_raw: &str) -> StatusEval {
     }
 
     // Nonaktif eksplisit -> is_active = false, perlu_tinjauan = false
-    let inactive_markers = ["non aktif", "nonaktif", "tidak aktif", "purna", "pensiun", "keluar", "resign"];
+    let inactive_markers = [
+        "non aktif",
+        "nonaktif",
+        "tidak aktif",
+        "purna",
+        "pensiun",
+        "keluar",
+        "resign",
+    ];
     if inactive_markers.iter().any(|m| st_lower.contains(m)) {
         return StatusEval {
             is_active: false,
@@ -418,7 +499,11 @@ pub fn determine_is_active(raw: &str) -> (bool, bool) {
 pub fn make_source_key(nidn: Option<&str>, nama: &str, prodi: &str) -> String {
     if let Some(n) = nidn {
         let clean = n.trim().replace(['\n', ' ', '-'], "");
-        if !clean.is_empty() && clean.chars().all(|c| c.is_ascii_digit() || c.is_alphanumeric()) {
+        if !clean.is_empty()
+            && clean
+                .chars()
+                .all(|c| c.is_ascii_digit() || c.is_alphanumeric())
+        {
             return clean;
         }
     }
@@ -463,10 +548,25 @@ pub fn is_header_row_value(s: &str) -> bool {
     let upper = s.trim().to_uppercase();
     matches!(
         upper.as_str(),
-        "FAKULTAS" | "PRODI" | "NO" | "NO." | "NAMA" | "NIDN" | "TOTAL"
-            | "PROGRAM STUDI" | "NAMA DOSEN" | "NAMA LENGKAP"
-            | "JENJANG" | "STATUS" | "JABATAN" | "KET" | "KETERANGAN"
-            | "DT" | "DTT" | "JUMLAH" | "%"
+        "FAKULTAS"
+            | "PRODI"
+            | "NO"
+            | "NO."
+            | "NAMA"
+            | "NIDN"
+            | "TOTAL"
+            | "PROGRAM STUDI"
+            | "NAMA DOSEN"
+            | "NAMA LENGKAP"
+            | "JENJANG"
+            | "STATUS"
+            | "JABATAN"
+            | "KET"
+            | "KETERANGAN"
+            | "DT"
+            | "DTT"
+            | "JUMLAH"
+            | "%"
     ) || upper.starts_with("TOTAL")
         || upper.starts_with("JUMLAH")
         || upper.starts_with("SUMMARY")
@@ -503,9 +603,13 @@ fn slugify(s: &str) -> String {
         .to_lowercase()
         .chars()
         .map(|c| {
-            if c.is_alphanumeric() { c }
-            else if c == ' ' || c == '-' || c == '_' { '-' }
-            else { '\0' }
+            if c.is_alphanumeric() {
+                c
+            } else if c == ' ' || c == '-' || c == '_' {
+                '-'
+            } else {
+                '\0'
+            }
         })
         .filter(|&c| c != '\0')
         .collect::<String>()
@@ -552,7 +656,10 @@ mod tests {
         assert_eq!(normalize_fakultas("FKES"), "Fakultas Kesehatan");
         assert_eq!(normalize_fakultas("VOKASI"), "Fakultas Vokasi");
         assert_eq!(normalize_fakultas("fst"), "Fakultas Sains dan Teknologi");
-        assert_eq!(normalize_fakultas("  FST  "), "Fakultas Sains dan Teknologi");
+        assert_eq!(
+            normalize_fakultas("  FST  "),
+            "Fakultas Sains dan Teknologi"
+        );
         // Unknown → title case
         let unk = normalize_fakultas("Teknik Sipil");
         assert_eq!(unk, "Teknik Sipil");
@@ -562,16 +669,31 @@ mod tests {
     fn test_normalize_prodi() {
         assert_eq!(normalize_prodi("S1 Fisio"), "S1 Fisioterapi");
         assert_eq!(normalize_prodi("D3 M.Keuangan"), "D3 Manajemen Keuangan");
-        assert_eq!(normalize_prodi("S1 BK Inggris"), "S1 Bahasa dan Kebudayaan Inggris");
+        assert_eq!(
+            normalize_prodi("S1 BK Inggris"),
+            "S1 Bahasa dan Kebudayaan Inggris"
+        );
         assert_eq!(normalize_prodi("D3 B. Inggris"), "D3 Bahasa Inggris");
-        assert_eq!(normalize_prodi("S1 K3"), "S1 Keselamatan dan Kesehatan Kerja");
+        assert_eq!(
+            normalize_prodi("S1 K3"),
+            "S1 Keselamatan dan Kesehatan Kerja"
+        );
     }
 
     #[test]
     fn test_clean_jabatan_fungsional() {
-        assert_eq!(clean_jabatan_fungsional("Lektor 200/ 01 Juni 2025"), "Lektor");
-        assert_eq!(clean_jabatan_fungsional("Lektor_200/ 1 Desember 2025"), "Lektor");
-        assert_eq!(clean_jabatan_fungsional("Asisten Ahli_150/ 1 Juli 2021"), "Asisten Ahli");
+        assert_eq!(
+            clean_jabatan_fungsional("Lektor 200/ 01 Juni 2025"),
+            "Lektor"
+        );
+        assert_eq!(
+            clean_jabatan_fungsional("Lektor_200/ 1 Desember 2025"),
+            "Lektor"
+        );
+        assert_eq!(
+            clean_jabatan_fungsional("Asisten Ahli_150/ 1 Juli 2021"),
+            "Asisten Ahli"
+        );
         assert_eq!(clean_jabatan_fungsional("Asisten Ahli"), "Asisten Ahli");
         assert_eq!(clean_jabatan_fungsional("Lektor Kepala"), "Lektor Kepala");
         assert_eq!(clean_jabatan_fungsional("TP"), "Tenaga Pengajar");
@@ -610,10 +732,7 @@ mod tests {
             normalize_person_name("Ftr. Lily Suryani, M.Kes."),
             "lily suryani"
         );
-        assert_eq!(
-            normalize_person_name("Drs. M. Sirod, M.Pd"),
-            "m sirod"
-        );
+        assert_eq!(normalize_person_name("Drs. M. Sirod, M.Pd"), "m sirod");
     }
 
     #[test]
@@ -644,7 +763,7 @@ mod tests {
         assert_eq!(determine_is_active(""), (true, false));
         assert_eq!(determine_is_active("FT"), (true, false));
         assert_eq!(determine_is_active("msh butuh"), (true, true)); // ambiguous
-        assert_eq!(determine_is_active("3"), (true, true));         // ambiguous (nomor urut)
+        assert_eq!(determine_is_active("3"), (true, true)); // ambiguous (nomor urut)
         assert_eq!(determine_is_active("pensiun"), (false, false));
     }
 
@@ -693,10 +812,22 @@ mod tests {
     fn test_clean_jabatan_and_canonical_fakultas() {
         assert_eq!(clean_jabatan_fungsional("Lektor-300/1 Jan 2024"), "Lektor");
         assert_eq!(clean_jabatan_fungsional("Lektor-300/1"), "Lektor");
-        assert_eq!(clean_jabatan_fungsional("Asisten Ahli-150/1 Mei 2024"), "Asisten Ahli");
-        assert_eq!(canonical_fakultas_for_prodi("S1 Fisioterapi"), Some("Fakultas Kesehatan"));
-        assert_eq!(canonical_fakultas_for_prodi("S1 K3"), Some("Fakultas Kesehatan"));
-        assert_eq!(canonical_fakultas_for_prodi("S1 Informatika"), Some("Fakultas Sains dan Teknologi"));
+        assert_eq!(
+            clean_jabatan_fungsional("Asisten Ahli-150/1 Mei 2024"),
+            "Asisten Ahli"
+        );
+        assert_eq!(
+            canonical_fakultas_for_prodi("S1 Fisioterapi"),
+            Some("Fakultas Kesehatan")
+        );
+        assert_eq!(
+            canonical_fakultas_for_prodi("S1 K3"),
+            Some("Fakultas Kesehatan")
+        );
+        assert_eq!(
+            canonical_fakultas_for_prodi("S1 Informatika"),
+            Some("Fakultas Sains dan Teknologi")
+        );
         assert!(is_valid_email("dosen@upitra.ac.id"));
         assert!(!is_valid_email("bukan-email"));
         assert!(!is_valid_email("spasi @upitra.ac.id"));
@@ -719,12 +850,21 @@ mod tests {
         assert!(!is_fakultas_name("Biro Akademik"));
 
         let empty_map = HashMap::new();
-        assert_eq!(normalize_unit_kerja_with_map("  BAUK \n ", &empty_map), "BAUK");
-        assert_eq!(normalize_unit_kerja_with_map("Biro   Akademik", &empty_map), "Biro Akademik");
+        assert_eq!(
+            normalize_unit_kerja_with_map("  BAUK \n ", &empty_map),
+            "BAUK"
+        );
+        assert_eq!(
+            normalize_unit_kerja_with_map("Biro   Akademik", &empty_map),
+            "Biro Akademik"
+        );
 
         let mut custom = HashMap::new();
         custom.insert("LPPM".to_string(), "LPPM UPITRA".to_string());
-        assert_eq!(normalize_unit_kerja_with_map("lppm", &custom), "LPPM UPITRA");
+        assert_eq!(
+            normalize_unit_kerja_with_map("lppm", &custom),
+            "LPPM UPITRA"
+        );
         assert_eq!(normalize_unit_kerja_with_map("BAUK", &custom), "BAUK");
     }
 }
