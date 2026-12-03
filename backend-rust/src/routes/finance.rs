@@ -1238,3 +1238,154 @@ pub async fn handle_finance_export(
     )
         .into_response()
 }
+
+/// Identitas pengguna Biro Keuangan/Admin dari cookie sesi yang sah.
+fn finance_session_identity(
+    state: &crate::AppState,
+    jar: &CookieJar,
+) -> Option<(i64, String)> {
+    let now_unix = chrono::Utc::now().timestamp();
+    let finance = jar
+        .get("finance_sess")
+        .and_then(|c| {
+            crate::crypto::decode_admin_session_with_meta(&state.config.qr_key, c.value(), now_unix)
+        })
+        .filter(|d| d.session.role == "finance" || d.session.role == "admin");
+    let admin = jar
+        .get("admin_sess")
+        .and_then(|c| {
+            crate::crypto::decode_admin_session_with_meta(&state.config.qr_key, c.value(), now_unix)
+        })
+        .filter(|d| d.session.role == "admin" || d.session.role == "finance");
+
+    finance
+        .or(admin)
+        .map(|d| (d.session.user_id, d.session.display_name))
+}
+
+/// GET /api/finance/payouts/:id/receipt.pdf - unduh kuitansi PDF payout transferred.
+pub async fn handle_finance_payout_receipt_pdf(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    Path(payout_id): Path<i64>,
+) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
+    use sqlx::Row;
+
+    let Some((user_id, finance_name)) = finance_session_identity(&state, &jar) else {
+        return Err(unauthorized(
+            "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali.",
+        ));
+    };
+    let client_ip = extract_client_ip(&headers);
+
+    let payout = sqlx::query(
+        r#"
+        SELECT p.id, p.tenant_id, p.amount, p.status::text AS status,
+               COALESCE(p.receipt_no, '') AS receipt_no,
+               p.created_at,
+               t.name AS tenant_name,
+               t.owner_name,
+               COALESCE(t.bank_name, '-') AS bank_name,
+               COALESCE(t.bank_account, '-') AS bank_account
+        FROM payouts p
+        JOIN tenants t ON t.id = p.tenant_id
+        WHERE p.id = $1
+        "#,
+    )
+    .bind(payout_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    let Some(row) = payout else {
+        return Err(not_found("Payout tidak ditemukan."));
+    };
+
+    let status: String = row.get("status");
+    if status != "transferred" {
+        return Err(conflict(&format!(
+            "Kuitansi hanya tersedia untuk payout berstatus 'transferred'. Status payout ini: '{}'.",
+            status
+        )));
+    }
+
+    let tenant_id: i64 = row.get("tenant_id");
+    let amount = row.get::<i32, _>("amount") as i64;
+    let receipt_no: String = row.get("receipt_no");
+    let tenant_name: String = row.get("tenant_name");
+    let tenant_owner: String = row.get("owner_name");
+    let bank_name: String = row.get("bank_name");
+    let bank_account: String = row.get("bank_account");
+    let created_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
+
+    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+    let payout_date = created_at.with_timezone(&wib).date_naive();
+
+    let settlement_rows = sqlx::query(
+        r#"
+        SELECT business_date, voucher_count, total_amount
+        FROM settlements
+        WHERE payout_id = $1
+        ORDER BY business_date ASC
+        "#,
+    )
+    .bind(payout_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    let settlements: Vec<crate::receipt_pdf::ReceiptSettlement> = settlement_rows
+        .iter()
+        .map(|r| crate::receipt_pdf::ReceiptSettlement {
+            business_date: r.get("business_date"),
+            voucher_count: r.get("voucher_count"),
+            subtotal: r.get::<i32, _>("total_amount") as i64,
+        })
+        .collect();
+
+    crate::db::write_audit_log(
+        &state.pool,
+        Some(user_id),
+        "PAYOUT_RECEIPT_DOWNLOAD",
+        None,
+        serde_json::json!({
+            "payout_id": payout_id,
+            "tenant_id": tenant_id,
+            "receipt_no": receipt_no,
+            "amount": amount,
+        }),
+        Some("Unduh kuitansi PDF pencairan oleh petugas keuangan"),
+        Some(&client_ip),
+    )
+    .await
+    .map_err(internal_error)?;
+
+    let data = crate::receipt_pdf::ReceiptData {
+        receipt_no: receipt_no.clone(),
+        payout_date,
+        tenant_name,
+        tenant_owner,
+        bank_name,
+        bank_account,
+        amount,
+        settlements,
+        finance_name,
+    };
+    let bytes = crate::receipt_pdf::render_payout_receipt_pdf(&data);
+    let filename = format!("kuitansi-{}.pdf", receipt_no);
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/pdf".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}\"", filename),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
+}

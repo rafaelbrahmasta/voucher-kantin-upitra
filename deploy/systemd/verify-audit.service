@@ -1,0 +1,17 @@
+[Unit]
+Description=Voucher Kantin — Verifikasi Harian Rantai Hash Audit Log
+After=network-online.target postgresql.service
+Wants=network-online.target
+OnFailure=voucher-alert@%n.service
+
+[Service]
+Type=oneshot
+User=voucher
+WorkingDirectory=/opt/voucher-kantin
+EnvironmentFile=/etc/voucher/env
+ExecStart=/opt/voucher-kantin/bin/verify_audit
+NoNewPrivileges=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

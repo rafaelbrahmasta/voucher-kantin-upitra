@@ -11,7 +11,9 @@ pub mod mail_worker;
 pub mod mailer;
 pub mod models;
 pub mod rate_limit;
+pub mod receipt_pdf;
 pub mod routes;
+pub mod verify_audit;
 
 use sqlx::PgPool;
 

@@ -6,7 +6,7 @@ import {
   User,
   CheckCircle2,
   RefreshCw,
-  Printer,
+  Download,
   Clock,
   Ticket,
   Coins,
@@ -39,6 +39,7 @@ export default function FinancePayoutsPage() {
   const [loading, setLoading] = useState(true)
   const [date, setDate] = useState(() => getWibDateStr())
   const [claimingId, setClaimingId] = useState<number | null>(null)
+  const [downloadingId, setDownloadingId] = useState<number | null>(null)
   const [successToast, setSuccessToast] = useState('')
 
   useEffect(() => {
@@ -102,8 +103,29 @@ export default function FinancePayoutsPage() {
     }
   }
 
-  const handlePrint = () => {
-    window.print()
+  const handleDownloadReceipt = async (payoutId: number, receiptNo?: string | null) => {
+    if (!payoutId) {
+      alert('Kuitansi belum tersedia karena data payout tidak ditemukan.')
+      return
+    }
+    try {
+      setDownloadingId(payoutId)
+      const blob = await api.finance.downloadPayoutReceipt(payoutId)
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = receiptNo
+        ? `kuitansi-${receiptNo}.pdf`
+        : `kuitansi-payout-${payoutId}.pdf`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(url)
+    } catch (err: any) {
+      alert(err?.message || 'Gagal mengunduh kuitansi PDF. Silakan coba lagi.')
+    } finally {
+      setDownloadingId(null)
+    }
   }
 
   const todayStr = getWibDateStr()
@@ -149,16 +171,6 @@ export default function FinancePayoutsPage() {
                 className="bg-transparent text-xs text-ink font-semibold focus:outline-none cursor-pointer"
               />
             </div>
-
-            <button
-              type="button"
-              onClick={handlePrint}
-              title="Cetak invoice rekapitulasi"
-              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 bg-surface hover:bg-slate-50 text-ink rounded-xl border border-line text-xs font-semibold transition-colors cursor-pointer"
-            >
-              <Printer className="w-4 h-4 text-brand-blue" strokeWidth={1.5} />
-              <span>Cetak / PDF</span>
-            </button>
 
             <button
               type="button"
@@ -291,6 +303,24 @@ export default function FinancePayoutsPage() {
                               <span className="text-[10px] font-mono text-ink-muted">
                                 {item.receiptNo}
                               </span>
+                            )}
+                            {item.payoutId && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleDownloadReceipt(item.payoutId, item.receiptNo)
+                                }
+                                disabled={downloadingId === item.payoutId}
+                                title="Unduh kuitansi PDF pencairan"
+                                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-brand-blue hover:opacity-90 text-white font-semibold text-[11px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                              >
+                                <Download className="w-3.5 h-3.5" strokeWidth={1.5} />
+                                <span>
+                                  {downloadingId === item.payoutId
+                                    ? 'Mengunduh...'
+                                    : 'Unduh Kuitansi'}
+                                </span>
+                              </button>
                             )}
                           </div>
                         ) : payoutStatus === 'pending' ? (

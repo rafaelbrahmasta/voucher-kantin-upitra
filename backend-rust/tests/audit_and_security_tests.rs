@@ -5650,3 +5650,377 @@ async fn test_finance_payouts_reports_latest_server_status(
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Verifikasi audit_log: rantai valid dengan detail campuran, dan deteksi
+// baris rusak dengan id yang benar.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_verify_audit_chain_valid_with_mixed_detail() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let audit_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Audit Verify Test', true) RETURNING id",
+    )
+    .bind(format!("audit_verify_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let start_id: Option<i64> = sqlx::query_scalar("SELECT max(id) FROM audit_log")
+        .fetch_one(&pool)
+        .await?;
+    let start_hash: Vec<u8> = match start_id {
+        Some(sid) => {
+            sqlx::query_scalar("SELECT row_hash FROM audit_log WHERE id = $1")
+                .bind(sid)
+                .fetch_one(&pool)
+                .await?
+        }
+        None => vec![0u8; 32],
+    };
+
+    let mut ids = Vec::new();
+    ids.push(
+        db::write_audit_log(
+            &pool,
+            Some(audit_user_id),
+            "TEST_VERIFY_NESTED",
+            None,
+            serde_json::json!({
+                "tag": uid,
+                "nested": { "a": [1, 2, 3], "b": { "c": "nilai" } },
+                "amount": 1250
+            }),
+            Some("uji detail bersarang"),
+            None,
+        )
+        .await?,
+    );
+    ids.push(
+        db::write_audit_log(
+            &pool,
+            None,
+            "TEST_VERIFY_UNICODE",
+            None,
+            serde_json::json!({
+                "tag": uid,
+                "text": "Kantin cafe Nandu - \u{65e5}\u{672c}\u{8a9e} - \u{1f35c}"
+            }),
+            Some("uji string unicode"),
+            None,
+        )
+        .await?,
+    );
+    ids.push(
+        db::write_audit_log(
+            &pool,
+            Some(audit_user_id),
+            "TEST_VERIFY_NUMBER",
+            None,
+            serde_json::json!({ "tag": uid, "n": 42, "big": 9_007_199_254_740_991i64 }),
+            None,
+            None,
+        )
+        .await?,
+    );
+    ids.push(
+        db::write_audit_log(
+            &pool,
+            None,
+            "TEST_VERIFY_NULL_USER",
+            None,
+            serde_json::json!({ "tag": uid, "empty": {}, "null": null, "bool": true }),
+            None,
+            None,
+        )
+        .await?,
+    );
+
+    let report =
+        voucher_kantin_backend::verify_audit::verify_audit_chain_from_checkpoint(
+            &pool,
+            start_id.unwrap_or(0),
+            &start_hash,
+            2,
+        )
+        .await
+        .expect("verifier audit harus berjalan");
+
+    assert!(report.valid, "rantai audit harus valid: {:?}", report);
+    assert_eq!(report.checked_rows, ids.len() as i64);
+    assert!(report.first_broken_id.is_none());
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE id = ANY($1)")
+        .bind(ids)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(audit_user_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_verify_audit_chain_reports_first_corrupted_row_id(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let audit_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Audit Corrupt Test', true) RETURNING id",
+    )
+    .bind(format!("audit_corrupt_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let start_id: Option<i64> = sqlx::query_scalar("SELECT max(id) FROM audit_log")
+        .fetch_one(&pool)
+        .await?;
+    let start_hash: Vec<u8> = match start_id {
+        Some(sid) => {
+            sqlx::query_scalar("SELECT row_hash FROM audit_log WHERE id = $1")
+                .bind(sid)
+                .fetch_one(&pool)
+                .await?
+        }
+        None => vec![0u8; 32],
+    };
+
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        ids.push(
+            db::write_audit_log(
+                &pool,
+                Some(audit_user_id),
+                "TEST_VERIFY_CORRUPT",
+                None,
+                serde_json::json!({ "tag": uid, "i": i }),
+                Some("uji deteksi baris rusak"),
+                None,
+            )
+            .await?,
+        );
+    }
+
+    let corrupted_id = ids[2];
+    sqlx::query("UPDATE audit_log SET row_hash = row_hash || decode('00', 'hex') WHERE id = $1")
+        .bind(corrupted_id)
+        .execute(&pool)
+        .await?;
+
+    let report =
+        voucher_kantin_backend::verify_audit::verify_audit_chain_from_checkpoint(
+            &pool,
+            start_id.unwrap_or(0),
+            &start_hash,
+            2,
+        )
+        .await
+        .expect("verifier audit harus berjalan");
+
+    assert!(!report.valid, "rantai rusak harus dilaporkan tidak valid");
+    assert_eq!(
+        report.first_broken_id,
+        Some(corrupted_id),
+        "verifier harus melaporkan id baris rusak yang benar"
+    );
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE id = ANY($1)")
+        .bind(ids)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(audit_user_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Kuitansi PDF: hanya payout 'transferred' dan wajib sesi finance.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_payout_receipt_pdf_status_and_auth_rules(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::get;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::{auth, finance};
+    use voucher_kantin_backend::AppState;
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'Stan PDF', 'Pemilik PDF', 'BCA', '1234567890', true) RETURNING id",
+    )
+    .bind(format!("Kantin PDF {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let finance_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Petugas PDF', true) RETURNING id",
+    )
+    .bind(format!("fin_pdf_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let pending_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by) VALUES ($1, $2, 5000, 'pending'::payout_status, $3) RETURNING id",
+    )
+    .bind(format!("KW-PDF-P-{}", uid))
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let transferred_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, confirmed_at) VALUES ($1, $2, 5000, 'transferred'::payout_status, $3, now()) RETURNING id",
+    )
+    .bind(format!("KW-PDF-T-{}", uid))
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(20, 60),
+        rate_limiter_short_code: RateLimiter::new(20, 60),
+        rate_limiter_pair: RateLimiter::new(20, 60),
+        rate_limiter_login: RateLimiter::new(20, 60),
+    });
+
+    let finance_routes = axum::Router::new()
+        .route(
+            "/payouts/:id/receipt.pdf",
+            get(finance::handle_finance_payout_receipt_pdf),
+        )
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::finance_auth_middleware,
+        ));
+
+    let app = axum::Router::new()
+        .nest("/api/finance", finance_routes)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let now_unix = Utc::now().timestamp();
+    let finance_cookie = format!(
+        "finance_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: finance_user_id,
+                display_name: "Petugas PDF".to_string(),
+                role: "finance".to_string(),
+            },
+            now_unix + 900,
+            now_unix + 28_800,
+        )
+    );
+
+    // 1. Tanpa sesi finance -> 401.
+    let no_session = client
+        .get(format!(
+            "http://{}/api/finance/payouts/{}/receipt.pdf",
+            addr, transferred_id
+        ))
+        .send()
+        .await?;
+    assert_eq!(no_session.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Sesi finance, payout pending -> 409 dengan pesan jelas.
+    let pending_res = client
+        .get(format!(
+            "http://{}/api/finance/payouts/{}/receipt.pdf",
+            addr, pending_id
+        ))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .send()
+        .await?;
+    assert_eq!(pending_res.status(), reqwest::StatusCode::CONFLICT);
+    let pending_body: serde_json::Value = pending_res.json().await?;
+    assert!(
+        pending_body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("transferred"),
+        "pesan penolakan harus menyebut status transferred: {}",
+        pending_body
+    );
+
+    // 3. Sesi finance, payout transferred -> 200 PDF.
+    let ok_res = client
+        .get(format!(
+            "http://{}/api/finance/payouts/{}/receipt.pdf",
+            addr, transferred_id
+        ))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .send()
+        .await?;
+    assert_eq!(ok_res.status(), reqwest::StatusCode::OK);
+    let content_type = ok_res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.starts_with("application/pdf"),
+        "content-type PDF tidak sesuai: {}",
+        content_type
+    );
+    let pdf_bytes = ok_res.bytes().await?;
+    assert!(
+        pdf_bytes.starts_with(b"%PDF-"),
+        "isi respons bukan berkas PDF"
+    );
+
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'PAYOUT_RECEIPT_DOWNLOAD' AND detail->>'payout_id' = $1",
+    )
+    .bind(transferred_id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert!(audit_count >= 1, "unduhan kuitansi harus tercatat di audit_log");
+
+    srv.abort();
+
+    let _ = sqlx::query(
+        "DELETE FROM audit_log WHERE user_id = $1 AND action = 'PAYOUT_RECEIPT_DOWNLOAD'",
+    )
+    .bind(finance_user_id)
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(finance_user_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}

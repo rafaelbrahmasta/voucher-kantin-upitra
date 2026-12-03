@@ -1430,6 +1430,27 @@ pub async fn get_tenant_today_stats(
 /// Dipakai sebagai pg_advisory_xact_lock sehingga lepas otomatis saat transaksi selesai.
 const AUDIT_CHAIN_ADVISORY_LOCK: i64 = 0x4155_4449_545F_4348; // "AUDIT_CH"
 
+/// Rumus tunggal hash berantai untuk entri `audit_log`.
+/// Dipakai oleh penulis (`write_audit_log_tx`) dan verifier (`verify_audit`)
+/// agar perhitungan SHA-256 selalu identik.
+pub fn compute_audit_row_hash(
+    prev_hash: &[u8],
+    action: &str,
+    user_id: Option<i64>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    detail: &serde_json::Value,
+) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(prev_hash);
+    hasher.update(action.as_bytes());
+    hasher.update(user_id.unwrap_or(0).to_le_bytes());
+    hasher.update(created_at.timestamp().to_le_bytes());
+    hasher.update(detail.to_string().as_bytes());
+    hasher.finalize().to_vec()
+}
+
 /// Menulis entri audit_log di DALAM transaksi pemanggil.
 /// Hash chain diamankan dengan advisory lock transaksional agar dua penulis
 /// tidak membaca prev_hash yang sama (tidak memutus rantai).
@@ -1442,8 +1463,6 @@ pub async fn write_audit_log_tx(
     reason: Option<&str>,
     ip_str: Option<&str>,
 ) -> Result<i64, sqlx::Error> {
-    use sha2::{Digest, Sha256};
-
     // Serialisasi penulisan hash chain selama transaksi ini berlangsung.
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(AUDIT_CHAIN_ADVISORY_LOCK)
@@ -1462,13 +1481,7 @@ pub async fn write_audit_log_tx(
     };
 
     let now = chrono::Utc::now();
-    let mut hasher = Sha256::new();
-    hasher.update(&prev_hash);
-    hasher.update(action.as_bytes());
-    hasher.update(&user_id.unwrap_or(0).to_le_bytes());
-    hasher.update(&now.timestamp().to_le_bytes());
-    hasher.update(detail.to_string().as_bytes());
-    let row_hash = hasher.finalize().to_vec();
+    let row_hash = compute_audit_row_hash(&prev_hash, action, user_id, now, &detail);
 
     // Parse IP agar aman disimpan ke tipe inet PostgreSQL (T-3)
     let valid_ip = ip_str.and_then(|s| {
@@ -2500,4 +2513,61 @@ pub async fn count_admin_mail_tests_last_hour(
     .bind(user_id)
     .fetch_one(pool)
     .await
+}
+
+#[cfg(test)]
+mod audit_hash_tests {
+    use super::compute_audit_row_hash;
+    use chrono::TimeZone;
+    use sha2::{Digest, Sha256};
+
+    fn legacy_audit_row_hash(
+        prev_hash: &[u8],
+        action: &str,
+        user_id: Option<i64>,
+        created_at: chrono::DateTime<chrono::Utc>,
+        detail: &serde_json::Value,
+    ) -> Vec<u8> {
+        let mut hasher = Sha256::new();
+        hasher.update(prev_hash);
+        hasher.update(action.as_bytes());
+        hasher.update(user_id.unwrap_or(0).to_le_bytes());
+        hasher.update(created_at.timestamp().to_le_bytes());
+        hasher.update(detail.to_string().as_bytes());
+        hasher.finalize().to_vec()
+    }
+
+    #[test]
+    fn hash_identik_dengan_rumus_lama() {
+        let created_at = chrono::Utc.timestamp_opt(1_700_000_000, 0).single().unwrap();
+        let zero_prev = [0u8; 32];
+        let other_prev = [7u8; 32];
+
+        let cases = [
+            (
+                zero_prev.to_vec(),
+                "VOUCHER_ISSUED",
+                None,
+                serde_json::json!({
+                    "nested": { "angka": 42, "teks": "Kafé ☕ ñ" },
+                    "aktif": true
+                }),
+            ),
+            (
+                other_prev.to_vec(),
+                "PAYOUT_TRANSFERRED",
+                Some(123),
+                serde_json::json!({
+                    "jumlah": 1_250_000,
+                    "catatan": "Kantin “Bu Sri” – Stan 1"
+                }),
+            ),
+        ];
+
+        for (prev_hash, action, user_id, detail) in cases {
+            let expected = legacy_audit_row_hash(&prev_hash, action, user_id, created_at, &detail);
+            let actual = compute_audit_row_hash(&prev_hash, action, user_id, created_at, &detail);
+            assert_eq!(actual, expected, "hash berbeda untuk action {action}");
+        }
+    }
 }

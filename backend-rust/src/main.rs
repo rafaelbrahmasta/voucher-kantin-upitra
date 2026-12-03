@@ -311,6 +311,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/payouts/claim",
             post(routes::finance::handle_finance_payout_claim),
         )
+        .route(
+            "/payouts/:id/receipt.pdf",
+            get(routes::finance::handle_finance_payout_receipt_pdf),
+        )
         .route("/transactions", get(routes::admin::handle_transactions))
         .route("/export", get(routes::finance::handle_finance_export))
         .route_layer(middleware::from_fn_with_state(

@@ -212,6 +212,23 @@ export const api = {
         totalAmount: number
       }>(`/finance/payouts${tanggal ? `?tanggal=${tanggal}` : ''}`),
 
+    downloadPayoutReceipt: async (payoutId: number): Promise<Blob> => {
+      const path = `${API_BASE}/finance/payouts/${payoutId}/receipt.pdf`
+      const res = await fetch(path, { method: 'GET', credentials: 'include' })
+      if (!res.ok) {
+        if (res.status === 401) {
+          handleUnauthorizedResponse(path)
+        }
+        const errorData = await res.json().catch(() => null)
+        const message =
+          errorData?.error ||
+          errorData?.message ||
+          `Gagal mengunduh kuitansi (HTTP ${res.status})`
+        throw new ApiError(message, res.status)
+      }
+      return res.blob()
+    },
+
     claimPayout: (tenantId: number, date: string) =>
       request<{ ok: boolean; receiptNo: string; payoutId: number; amount: number }>('/finance/payouts/claim', {
         method: 'POST',

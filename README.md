@@ -159,6 +159,31 @@ cargo run --bin issue_vouchers -- --date 2026-11-20 --force --resend
    - Pencegahan pencairan ganda menggunakan `INSERT` murni tanpa `ON CONFLICT DO UPDATE`. Upaya klaim duplikat otomatis menghasilkan `HTTP 409 Conflict`.
    - Format nomor tanda terima klaim menggunakan kwitansi berurutan harian: `KW-YYYYMMDD-XXX` (dihasilkan atomik melalui `next_payout_receipt_seq`). Format tanggal klien divalidasi ketat `YYYY-MM-DD`.
 
+### Kuitansi PDF Pencairan
+
+- Unduh kuitansi resmi payout yang sudah berstatus `transferred` melalui:
+  ```http
+  GET /api/finance/payouts/:id/receipt.pdf
+  ```
+  Rute ini dilindungi `finance_auth_middleware` (sesi Biro Keuangan/Admin). Status selain `transferred` ditolak dengan `HTTP 409 Conflict`, payout yang tidak ada menghasilkan `HTTP 404`. Setiap unduhan dicatat ke `audit_log` dengan aksi `PAYOUT_RECEIPT_DOWNLOAD`.
+- Isi kuitansi: nomor `KW-YYYYMMDD-XXX`, tanggal, nama tenant, bank & nomor rekening, jumlah pencairan, daftar settlement (tanggal bisnis, jumlah voucher, subtotal), serta kolom tanda tangan tenant dan petugas keuangan.
+- PDF dibuat dengan crate ringan `pdf-writer` (pure Rust, tanpa dependensi sistem/font eksternal, memakai font bawaan Helvetica). Teks Indonesia disanitasi ke ASCII agar tampil benar.
+- Frontend menampilkan tombol **"Unduh Kuitansi"** hanya pada baris berstatus `transferred` dan memakai `payoutId` dari server.
+
+---
+
+## Operasional Terjadwal (systemd timer, Asia/Jakarta)
+
+| Timer | Jadwal | Fungsi |
+|---|---|---|
+| `voucher-issue.timer` | Senin-Jumat 09:55 WIB | Terbit voucher harian |
+| `close-day.timer` | Senin-Jumat 16:05 WIB | Tutup hari & buat settlement |
+| `cancel-stale-payouts.timer` | Berkala | Batalkan payout pending kedaluwarsa |
+| `verify-audit.timer` | Harian **02:00 WIB** | Verifikasi rantai hash `audit_log`; kirim peringatan admin bila terputus |
+| `backup-db.timer` | Harian **02:30 WIB** | Backup PostgreSQL terenkripsi + retensi N hari |
+
+Panduan backup, dekripsi, dan restore ada di [docs/BACKUP_RESTORE.md](docs/BACKUP_RESTORE.md).
+
 ---
 
 ## 🛡️ Fitur Keamanan yang Diterapkan
