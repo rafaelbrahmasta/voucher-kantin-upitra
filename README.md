@@ -157,7 +157,7 @@ cargo run --bin issue_vouchers -- --date 2026-11-20 --force --resend
 2. **Integritas Transaksi & Anti Race Condition:**
    - Seluruh pencairan dibungkus dalam transaksi database atomik dengan penguncian baris serial (`SELECT ... FOR UPDATE`) pada tabel `tenants`, `settlements`, dan baris `vouchers` yang belum terikat ke `settlement_id`.
    - Pencegahan pencairan ganda menggunakan `INSERT` murni tanpa `ON CONFLICT DO UPDATE`. Upaya klaim duplikat otomatis menghasilkan `HTTP 409 Conflict`.
-   - Format nomor tanda terima klaim dibuat deterministik: `PAY-YYYYMMDD-<tenant_id>`. Format tanggal klien divalidasi ketat `YYYY-MM-DD`.
+   - Format nomor tanda terima klaim menggunakan kwitansi berurutan harian: `KW-YYYYMMDD-XXX` (dihasilkan atomik melalui `next_payout_receipt_seq`). Format tanggal klien divalidasi ketat `YYYY-MM-DD`.
 
 ---
 

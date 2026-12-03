@@ -34,8 +34,12 @@ pub async fn handle_scan_me(
     let now_unix = Utc::now().timestamp();
 
     if let Some(cookie) = jar.get(TENANT_COOKIE) {
-        if let Some(sess) = crypto::decode_tenant_session(&state.config.qr_key, cookie.value(), now_unix) {
-            if let Ok(true) = crate::db::is_session_valid(&state.pool, sess.tenant_id, sess.version).await {
+        if let Some(sess) =
+            crypto::decode_tenant_session(&state.config.qr_key, cookie.value(), now_unix)
+        {
+            if let Ok(true) =
+                crate::db::is_session_valid(&state.pool, sess.tenant_id, sess.version).await
+            {
                 if let Ok(Some(tenant)) = crate::db::get_tenant(&state.pool, sess.tenant_id).await {
                     return Json(ScanMeResponse {
                         authenticated: true,
@@ -91,7 +95,10 @@ pub async fn handle_scan_pair(
                 ok: false,
                 tenant_id: None,
                 stall: None,
-                error: Some("Terlalu banyak percobaan kode pairing salah. Silakan tunggu 1 menit.".to_string()),
+                error: Some(
+                    "Terlalu banyak percobaan kode pairing salah. Silakan tunggu 1 menit."
+                        .to_string(),
+                ),
             }),
         ));
     }
@@ -101,15 +108,20 @@ pub async fn handle_scan_pair(
 
     // Opsi 1: Mode Cepat / Dev / Uji Coba jika tenant_id dikirimkan langsung
     if let Some(t_id) = payload.tenant_id {
-        let tenant_row = sqlx::query("SELECT id, name, session_version FROM tenants WHERE id = $1 AND is_active")
-            .bind(t_id)
-            .fetch_optional(&state.pool)
-            .await;
+        let tenant_row = sqlx::query(
+            "SELECT id, name, session_version FROM tenants WHERE id = $1 AND is_active",
+        )
+        .bind(t_id)
+        .fetch_optional(&state.pool)
+        .await;
         if let Ok(Some(row)) = tenant_row {
             let ver: i32 = row.get("session_version");
             let name: String = row.get("name");
             state.rate_limiter_pair.reset(&client_ip).await;
-            let sess = TenantSession { tenant_id: t_id, version: ver };
+            let sess = TenantSession {
+                tenant_id: t_id,
+                version: ver,
+            };
             let token = crypto::encode_tenant_session(&state.config.qr_key, &sess, exp_unix);
 
             let is_https = state.config.env != "dev";
@@ -154,7 +166,10 @@ pub async fn handle_scan_pair(
     match redeemed {
         Ok(Some((t_id, ver))) => {
             state.rate_limiter_pair.reset(&client_ip).await;
-            let sess = TenantSession { tenant_id: t_id, version: ver };
+            let sess = TenantSession {
+                tenant_id: t_id,
+                version: ver,
+            };
             let token = crypto::encode_tenant_session(&state.config.qr_key, &sess, exp_unix);
 
             let is_https = state.config.env != "dev";
@@ -206,10 +221,10 @@ pub struct TenantOption {
     pub stall: String,
 }
 
-pub async fn handle_scan_tenants(
-    State(state): State<Arc<AppState>>,
-) -> Json<serde_json::Value> {
-    let tenants = crate::db::list_tenants(&state.pool).await.unwrap_or_default();
+pub async fn handle_scan_tenants(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let tenants = crate::db::list_tenants(&state.pool)
+        .await
+        .unwrap_or_default();
     let options: Vec<TenantOption> = tenants
         .into_iter()
         .filter(|t| t.is_active)
@@ -225,9 +240,7 @@ pub async fn handle_scan_tenants(
 
 /// Logout kasir — hapus cookie tenant_sess
 /// Frontend memanggil POST /keluar atau POST /api/scan/logout
-pub async fn handle_scan_logout(
-    jar: CookieJar,
-) -> (CookieJar, Json<serde_json::Value>) {
+pub async fn handle_scan_logout(jar: CookieJar) -> (CookieJar, Json<serde_json::Value>) {
     let clear = Cookie::build((TENANT_COOKIE, ""))
         .path("/")
         .http_only(true)
@@ -254,12 +267,28 @@ fn get_client_ip(headers: &axum::http::HeaderMap) -> String {
 
 // ── Scan QR Endpoint ──────────────────────────────────────────────
 
+fn invalid_scan_result(message: impl Into<String>) -> ScanResult {
+    ScanResult {
+        result: "invalid".to_string(),
+        staff: None,
+        unit: None,
+        amount: None,
+        at: None,
+        used_at: None,
+        tenant: None,
+        message: Some(message.into()),
+        order: None,
+        today_count: None,
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ScanPayloadRequest {
     pub qr: String,
     pub items: Option<Vec<OrderLineIn>>,
 }
 
+#[allow(clippy::result_large_err)]
 pub async fn handle_scan_qr(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -271,58 +300,40 @@ pub async fn handle_scan_qr(
     if tenant_id <= 0 {
         return Err((
             StatusCode::UNAUTHORIZED,
-            Json(ScanResult {
-                result: "invalid".to_string(),
-                staff: None,
-                unit: None,
-                amount: None,
-                at: None,
-                used_at: None,
-                tenant: None,
-                message: Some("Kasir belum terhubung ke stan kantin. Silakan hubungkan lewat kode pairing terlebih dahulu.".to_string()),
-                order: None,
-            }),
+            Json(invalid_scan_result(
+                "Kasir belum terhubung ke stan kantin. Silakan hubungkan lewat kode pairing terlebih dahulu.",
+            )),
         ));
     }
 
     let client_ip = get_client_ip(&headers);
     let rate_key = format!("{}:{}", client_ip, tenant_id);
     if state.rate_limiter_code.is_blocked(&rate_key).await {
-        return Ok(Json(ScanResult {
-            result: "invalid".to_string(),
-            staff: None,
-            unit: None,
-            amount: None,
-            at: None,
-            used_at: None,
-            tenant: None,
-            message: Some("Terlalu banyak percobaan scan salah. Silakan tunggu 1 menit.".to_string()),
-            order: None,
-        }));
+        return Ok(Json(invalid_scan_result(
+            "Terlalu banyak percobaan scan salah. Silakan tunggu 1 menit.",
+        )));
     }
 
     let tok = match crypto::parse_qr_payload(&state.config.qr_key, &payload.qr) {
         Ok(t) => t,
         Err(msg) => {
             state.rate_limiter_code.record_failure(&rate_key).await;
-            return Ok(Json(ScanResult {
-                result: "invalid".to_string(),
-                staff: None,
-                unit: None,
-                amount: None,
-                at: None,
-                used_at: None,
-                tenant: None,
-                message: Some(msg.to_string()),
-                order: None,
-            }));
+            return Ok(Json(invalid_scan_result(msg)));
         }
     };
 
     let token_hash = crypto::hash_token(&tok);
-    let user_id = crate::db::get_tenant_user_id(&state.pool, tenant_id, state.config.dev_user_id).await;
+    let user_id =
+        crate::db::get_tenant_user_id(&state.pool, tenant_id, state.config.dev_user_id).await;
 
-    let res = crate::db::scan_by_token_hash(&state.pool, &token_hash, tenant_id, user_id, payload.items.as_deref()).await;
+    let res = crate::db::scan_by_token_hash(
+        &state.pool,
+        &token_hash,
+        tenant_id,
+        user_id,
+        payload.items.as_deref(),
+    )
+    .await;
     match res {
         Ok(r) => {
             if r.result == "ok" {
@@ -336,17 +347,7 @@ pub async fn handle_scan_qr(
             tracing::error!("Scan token error: {:?}", err);
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ScanResult {
-                    result: "invalid".to_string(),
-                    staff: None,
-                    unit: None,
-                    amount: None,
-                    at: None,
-                    used_at: None,
-                    tenant: None,
-                    message: Some("Gagal memproses voucher di database".to_string()),
-                    order: None,
-                }),
+                Json(invalid_scan_result("Gagal memproses voucher di database")),
             ))
         }
     }
@@ -360,6 +361,7 @@ pub struct ScanCodeRequest {
     pub items: Option<Vec<OrderLineIn>>,
 }
 
+#[allow(clippy::result_large_err)]
 pub async fn handle_scan_code(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -371,51 +373,28 @@ pub async fn handle_scan_code(
     if tenant_id <= 0 {
         return Err((
             StatusCode::UNAUTHORIZED,
-            Json(ScanResult {
-                result: "invalid".to_string(),
-                staff: None,
-                unit: None,
-                amount: None,
-                at: None,
-                used_at: None,
-                tenant: None,
-                message: Some("Kasir belum terhubung ke stan kantin. Silakan hubungkan lewat kode pairing terlebih dahulu.".to_string()),
-                order: None,
-            }),
+            Json(invalid_scan_result(
+                "Kasir belum terhubung ke stan kantin. Silakan hubungkan lewat kode pairing terlebih dahulu.",
+            )),
         ));
     }
 
     let client_ip = get_client_ip(&headers);
     let rate_key = format!("{}:{}", client_ip, tenant_id);
     if state.rate_limiter_short_code.is_blocked(&rate_key).await {
-        return Ok(Json(ScanResult {
-            result: "invalid".to_string(),
-            staff: None,
-            unit: None,
-            amount: None,
-            at: None,
-            used_at: None,
-            tenant: None,
-            message: Some("Terlalu banyak percobaan memasukkan kode salah. Silakan tunggu 1 menit.".to_string()),
-            order: None,
-        }));
+        return Ok(Json(invalid_scan_result(
+            "Terlalu banyak percobaan memasukkan kode salah. Silakan tunggu 1 menit.",
+        )));
     }
 
     let normalized = match crypto::normalize_short_code(&payload.code) {
         Some(c) => c,
         None => {
-            state.rate_limiter_short_code.record_failure(&rate_key).await;
-            return Ok(Json(ScanResult {
-                result: "invalid".to_string(),
-                staff: None,
-                unit: None,
-                amount: None,
-                at: None,
-                used_at: None,
-                tenant: None,
-                message: Some("Format kode voucher tidak valid".to_string()),
-                order: None,
-            }));
+            state
+                .rate_limiter_short_code
+                .record_failure(&rate_key)
+                .await;
+            return Ok(Json(invalid_scan_result("Format kode voucher tidak valid")));
         }
     };
 
@@ -423,15 +402,27 @@ pub async fn handle_scan_code(
     let today = Utc::now().with_timezone(&wib).date_naive();
     let date_str = today.format("%Y-%m-%d").to_string();
     let code_hash = crypto::short_code_hash(&state.config.short_key, &date_str, &normalized);
-    let user_id = crate::db::get_tenant_user_id(&state.pool, tenant_id, state.config.dev_user_id).await;
+    let user_id =
+        crate::db::get_tenant_user_id(&state.pool, tenant_id, state.config.dev_user_id).await;
 
-    let res = crate::db::scan_by_short_code(&state.pool, &code_hash, today, tenant_id, user_id, payload.items.as_deref()).await;
+    let res = crate::db::scan_by_short_code(
+        &state.pool,
+        &code_hash,
+        today,
+        tenant_id,
+        user_id,
+        payload.items.as_deref(),
+    )
+    .await;
     match res {
         Ok(r) => {
             if r.result == "ok" {
                 state.rate_limiter_short_code.reset(&rate_key).await;
             } else if r.result == "invalid" {
-                state.rate_limiter_short_code.record_failure(&rate_key).await;
+                state
+                    .rate_limiter_short_code
+                    .record_failure(&rate_key)
+                    .await;
             }
             Ok(Json(r))
         }
@@ -439,17 +430,7 @@ pub async fn handle_scan_code(
             tracing::error!("Scan short code error: {:?}", err);
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ScanResult {
-                    result: "invalid".to_string(),
-                    staff: None,
-                    unit: None,
-                    amount: None,
-                    at: None,
-                    used_at: None,
-                    tenant: None,
-                    message: Some("Gagal memproses voucher di database".to_string()),
-                    order: None,
-                }),
+                Json(invalid_scan_result("Gagal memproses voucher di database")),
             ))
         }
     }
@@ -457,17 +438,24 @@ pub async fn handle_scan_code(
 
 // ── Ringkasan Hari Ini & Menu ─────────────────────────────────────
 
-pub async fn handle_today(
-    State(state): State<Arc<AppState>>,
-    jar: CookieJar,
-) -> Json<TodayData> {
+pub async fn handle_today(State(state): State<Arc<AppState>>, jar: CookieJar) -> Json<TodayData> {
     let now_unix = Utc::now().timestamp();
     let tenant_id = extract_tenant_id(&state, &jar, now_unix).await;
     if tenant_id <= 0 {
-        return Json(TodayData { count: 0, total: 0, recent: vec![] });
+        return Json(TodayData {
+            count: 0,
+            total: 0,
+            recent: vec![],
+        });
     }
 
-    let stats = crate::db::get_tenant_today_stats(&state.pool, tenant_id).await.unwrap_or(TodayData { count: 0, total: 0, recent: vec![] });
+    let stats = crate::db::get_tenant_today_stats(&state.pool, tenant_id)
+        .await
+        .unwrap_or(TodayData {
+            count: 0,
+            total: 0,
+            recent: vec![],
+        });
     Json(stats)
 }
 
@@ -481,14 +469,20 @@ pub async fn handle_menu(
         return Json(serde_json::json!({ "items": [] }));
     }
 
-    let items = crate::db::list_menu_items(&state.pool, tenant_id, true).await.unwrap_or_default();
+    let items = crate::db::list_menu_items(&state.pool, tenant_id, true)
+        .await
+        .unwrap_or_default();
     Json(serde_json::json!({ "items": items }))
 }
 
 async fn extract_tenant_id(state: &AppState, jar: &CookieJar, now_unix: i64) -> i64 {
     if let Some(cookie) = jar.get(TENANT_COOKIE) {
-        if let Some(sess) = crypto::decode_tenant_session(&state.config.qr_key, cookie.value(), now_unix) {
-            if let Ok(true) = crate::db::is_session_valid(&state.pool, sess.tenant_id, sess.version).await {
+        if let Some(sess) =
+            crypto::decode_tenant_session(&state.config.qr_key, cookie.value(), now_unix)
+        {
+            if let Ok(true) =
+                crate::db::is_session_valid(&state.pool, sess.tenant_id, sess.version).await
+            {
                 return sess.tenant_id;
             }
         }

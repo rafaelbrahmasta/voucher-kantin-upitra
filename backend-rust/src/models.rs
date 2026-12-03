@@ -173,6 +173,8 @@ pub struct ScanResult {
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<OrderOut>,
+    #[serde(rename = "todayCount", skip_serializing_if = "Option::is_none")]
+    pub today_count: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

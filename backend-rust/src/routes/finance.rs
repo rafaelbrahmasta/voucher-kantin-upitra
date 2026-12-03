@@ -1,3 +1,5 @@
+use crate::routes::admin::DateQuery;
+use crate::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
@@ -5,8 +7,6 @@ use axum::Json;
 use axum_extra::extract::cookie::CookieJar;
 use chrono::Datelike;
 use std::sync::Arc;
-use crate::routes::admin::DateQuery;
-use crate::AppState;
 
 pub async fn handle_finance_summary(
     State(state): State<Arc<AppState>>,
@@ -14,8 +14,15 @@ pub async fn handle_finance_summary(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     // Default ke hari ini dalam WIB (UTC+7)
     let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
-    let today_wib = chrono::Utc::now().with_timezone(&wib).format("%Y-%m-%d").to_string();
-    let date_str = query.tanggal.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| today_wib.clone());
+    let today_wib = chrono::Utc::now()
+        .with_timezone(&wib)
+        .format("%Y-%m-%d")
+        .to_string();
+    let date_str = query
+        .tanggal
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| today_wib.clone());
     let is_today = date_str == today_wib;
 
     let sum_sql = r#"
@@ -33,7 +40,12 @@ pub async fn handle_finance_summary(
         .bind(&date_str)
         .fetch_one(&state.pool)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     let issued: i64 = row.get("issued");
     let used: i64 = row.get("used");
@@ -42,9 +54,21 @@ pub async fn handle_finance_summary(
     let nominal: i64 = row.get("nominal");
 
     let unused = issued - used - void - expired;
-    let pct_used = if issued > 0 { (used as f64 / issued as f64 * 100.0) as i64 } else { 0 };
-    let pct_expired = if issued > 0 { (expired as f64 / issued as f64 * 100.0) as i64 } else { 0 };
-    let pct_void = if issued > 0 { (void as f64 / issued as f64 * 100.0) as i64 } else { 0 };
+    let pct_used = if issued > 0 {
+        (used as f64 / issued as f64 * 100.0) as i64
+    } else {
+        0
+    };
+    let pct_expired = if issued > 0 {
+        (expired as f64 / issued as f64 * 100.0) as i64
+    } else {
+        0
+    };
+    let pct_void = if issued > 0 {
+        (void as f64 / issued as f64 * 100.0) as i64
+    } else {
+        0
+    };
 
     // Budget: Rp5.000 per voucher issued (nominal subsidi per voucher)
     let budget_issued = issued * 5000_i64;
@@ -97,25 +121,28 @@ pub async fn handle_finance_summary(
         .await
         .unwrap_or_default();
 
-    let recent: Vec<serde_json::Value> = recent_rows.iter().map(|r| {
-        let at_utc_opt: Option<chrono::DateTime<chrono::Utc>> = r.get("used_at");
-        let (at_iso, time_str) = if let Some(utc) = at_utc_opt {
-            let at_wib = utc.with_timezone(&wib);
-            (at_wib.to_rfc3339(), at_wib.format("%H:%M").to_string())
-        } else {
-            ("".to_string(), "-".to_string())
-        };
-        let kantin = r.get::<String, _>("kantin");
-        serde_json::json!({
-            "Staff": r.get::<String, _>("staff"),
-            "Unit": r.get::<String, _>("unit"),
-            "Kantin": kantin,
-            "Tenant": kantin,
-            "Amount": r.get::<i64, _>("amount"),
-            "At": at_iso,
-            "TimeStr": time_str,
+    let recent: Vec<serde_json::Value> = recent_rows
+        .iter()
+        .map(|r| {
+            let at_utc_opt: Option<chrono::DateTime<chrono::Utc>> = r.get("used_at");
+            let (at_iso, time_str) = if let Some(utc) = at_utc_opt {
+                let at_wib = utc.with_timezone(&wib);
+                (at_wib.to_rfc3339(), at_wib.format("%H:%M").to_string())
+            } else {
+                ("".to_string(), "-".to_string())
+            };
+            let kantin = r.get::<String, _>("kantin");
+            serde_json::json!({
+                "Staff": r.get::<String, _>("staff"),
+                "Unit": r.get::<String, _>("unit"),
+                "Kantin": kantin,
+                "Tenant": kantin,
+                "Amount": r.get::<i64, _>("amount"),
+                "At": at_iso,
+                "TimeStr": time_str,
+            })
         })
-    }).collect();
+        .collect();
 
     Ok(Json(serde_json::json!({
         "date": date_str,
@@ -147,8 +174,15 @@ pub async fn handle_finance_payouts(
     Query(query): Query<DateQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
-    let today_wib = chrono::Utc::now().with_timezone(&wib).format("%Y-%m-%d").to_string();
-    let date_str = query.tanggal.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| today_wib.clone());
+    let today_wib = chrono::Utc::now()
+        .with_timezone(&wib)
+        .format("%Y-%m-%d")
+        .to_string();
+    let date_str = query
+        .tanggal
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| today_wib.clone());
 
     let sql = r#"
         SELECT t.id, t.name, COALESCE(t.stall_location, '') AS stall,
@@ -158,12 +192,45 @@ pub async fn handle_finance_payouts(
                t.is_active AS active,
                count(v.id) AS count,
                COALESCE(sum(v.amount), 0)::bigint AS amount,
-               COALESCE(s.status = 'paid', false) AS transferred
+               COALESCE(s.status = 'paid', false) AS transferred,
+               lp.id AS payout_id,
+               lp.status AS payout_status,
+               lp.receipt_no AS receipt_no,
+               lp.dispute_reason AS dispute_reason,
+               lp.cancelled_reason AS cancelled_reason
         FROM tenants t
         LEFT JOIN vouchers v ON v.used_by_tenant_id = t.id AND v.voucher_date = $1::date AND v.status = 'used'
         LEFT JOIN settlements s ON s.tenant_id = t.id AND s.business_date = $1::date
+        LEFT JOIN LATERAL (
+            SELECT p.id, p.status::text AS status, p.receipt_no, p.dispute_reason, p.cancelled_reason
+            FROM payouts p
+            WHERE p.tenant_id = t.id
+              AND (
+                  p.id = s.payout_id
+                  OR p.id IN (
+                      SELECT (al.detail->>'payout_id')::bigint
+                      FROM audit_log al
+                      WHERE al.action = 'PAYOUT_CLAIM'
+                        AND al.detail->>'business_date' = $1::date::text
+                        AND al.detail->>'tenant_id' = t.id::text
+                        AND al.detail->>'payout_id' ~ '^[0-9]+$'
+                  )
+                  OR (
+                      (p.created_at AT TIME ZONE 'Asia/Jakarta')::date = $1::date
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM audit_log al2
+                          WHERE al2.action = 'PAYOUT_CLAIM'
+                            AND al2.detail->>'payout_id' = p.id::text
+                      )
+                  )
+              )
+            ORDER BY (p.id = s.payout_id) DESC NULLS LAST, p.id DESC
+            LIMIT 1
+        ) lp ON true
         WHERE t.is_active
-        GROUP BY t.id, t.name, t.stall_location, t.owner_name, t.bank_name, t.bank_account, t.is_active, s.status
+        GROUP BY t.id, t.name, t.stall_location, t.owner_name, t.bank_name, t.bank_account,
+                 t.is_active, s.status, lp.id, lp.status, lp.receipt_no, lp.dispute_reason, lp.cancelled_reason
         ORDER BY t.name ASC
     "#;
 
@@ -172,7 +239,12 @@ pub async fn handle_finance_payouts(
         .bind(&date_str)
         .fetch_all(&state.pool)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     let mut total_count: i64 = 0;
     let mut total_amount: i64 = 0;
@@ -182,7 +254,16 @@ pub async fn handle_finance_payouts(
         .map(|r| {
             let count: i64 = r.get("count");
             let amount: i64 = r.get("amount");
-            let transferred: bool = r.get("transferred");
+            let settlement_paid: bool = r.get("transferred");
+            let mut payout_status: Option<String> = r.get("payout_status");
+            let transferred = settlement_paid || payout_status.as_deref() == Some("transferred");
+            if payout_status.is_none() && transferred {
+                payout_status = Some("transferred".to_string());
+            }
+            let payout_id: Option<i64> = r.get("payout_id");
+            let receipt_no: Option<String> = r.get("receipt_no");
+            let dispute_reason: Option<String> = r.get("dispute_reason");
+            let cancelled_reason: Option<String> = r.get("cancelled_reason");
             total_count += count;
             total_amount += amount;
 
@@ -197,6 +278,11 @@ pub async fn handle_finance_payouts(
                 "amount": amount,
                 "active": r.get::<bool, _>("active"),
                 "transferred": transferred,
+                "payoutStatus": payout_status,
+                "payoutId": payout_id,
+                "receiptNo": receipt_no,
+                "disputeReason": dispute_reason,
+                "cancelledReason": cancelled_reason,
             })
         })
         .collect();
@@ -258,18 +344,26 @@ impl std::error::Error for ClaimError {}
 impl ClaimError {
     pub fn to_status_and_json(&self) -> (StatusCode, Json<serde_json::Value>) {
         match self {
-            ClaimError::InvalidDate(_) | ClaimError::FutureDate | ClaimError::BeforeCutoff | ClaimError::AlreadyPaid | ClaimError::NoVouchers => {
-                (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": self.to_string() })))
-            }
-            ClaimError::TenantNotFound => {
-                (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": self.to_string() })))
-            }
-            ClaimError::Conflict(_) => {
-                (StatusCode::CONFLICT, Json(serde_json::json!({ "error": self.to_string() })))
-            }
-            ClaimError::DbError(_) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": self.to_string() })))
-            }
+            ClaimError::InvalidDate(_)
+            | ClaimError::FutureDate
+            | ClaimError::BeforeCutoff
+            | ClaimError::AlreadyPaid
+            | ClaimError::NoVouchers => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": self.to_string() })),
+            ),
+            ClaimError::TenantNotFound => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": self.to_string() })),
+            ),
+            ClaimError::Conflict(_) => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": self.to_string() })),
+            ),
+            ClaimError::DbError(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": self.to_string() })),
+            ),
         }
     }
 }
@@ -330,10 +424,7 @@ fn extract_client_ip(headers: &axum::http::HeaderMap) -> String {
 }
 
 /// Identitas tenant diambil HANYA dari cookie sesi tenant yang sah.
-async fn tenant_id_from_session(
-    state: &crate::AppState,
-    jar: &CookieJar,
-) -> Option<i64> {
+async fn tenant_id_from_session(state: &crate::AppState, jar: &CookieJar) -> Option<i64> {
     let now_unix = chrono::Utc::now().timestamp();
     let cookie = jar.get(TENANT_COOKIE)?;
     let sess =
@@ -349,11 +440,14 @@ pub fn parse_strict_date(date_str: &str) -> Result<chrono::NaiveDate, ClaimError
     let parts: Vec<&str> = date_str.split('-').collect();
     if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
         return Err(ClaimError::InvalidDate(
-            "Format tanggal tidak valid. Gunakan format persis YYYY-MM-DD (contoh: 2026-01-05).".to_string(),
+            "Format tanggal tidak valid. Gunakan format persis YYYY-MM-DD (contoh: 2026-01-05)."
+                .to_string(),
         ));
     }
     let d = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d").map_err(|_| {
-        ClaimError::InvalidDate("Format tanggal tidak valid. Gunakan format persis YYYY-MM-DD.".to_string())
+        ClaimError::InvalidDate(
+            "Format tanggal tidak valid. Gunakan format persis YYYY-MM-DD.".to_string(),
+        )
     })?;
     if d.format("%Y-%m-%d").to_string() != date_str {
         return Err(ClaimError::InvalidDate(
@@ -396,9 +490,10 @@ pub async fn claim_payout_with_ip(
     }
 
     // Seluruh proses pencairan kas dibungkus dalam SATU transaksi database dengan ROW LOCKING
-    let mut tx = pool.begin().await.map_err(|e| {
-        ClaimError::DbError(format!("Gagal memulai transaksi database: {}", e))
-    })?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ClaimError::DbError(format!("Gagal memulai transaksi database: {}", e)))?;
 
     // 1. Kunci baris stan di tabel tenants agar serial (anti race condition / klik ganda)
     let lock_tenant_sql = "SELECT id FROM tenants WHERE id = $1 FOR UPDATE";
@@ -428,7 +523,8 @@ pub async fn claim_payout_with_ip(
         }
         if payout_id.is_some() {
             return Err(ClaimError::Conflict(
-                "Pencairan untuk stan dan tanggal ini sudah dibuat dan masih menunggu konfirmasi.".to_string(),
+                "Pencairan untuk stan dan tanggal ini sudah dibuat dan masih menunggu konfirmasi."
+                    .to_string(),
             ));
         }
     }
@@ -533,13 +629,11 @@ pub async fn claim_payout_with_ip(
         .await
         .map_err(|e| ClaimError::DbError(format!("Gagal mencatat settlement: {}", e)))?;
 
-    let settlement_id: i64 = settlement_row
-        .map(|(id,)| id)
-        .ok_or_else(|| {
-            ClaimError::Conflict(
-                "Settlement untuk stan dan tanggal ini sudah terhubung ke payout lain.".to_string(),
-            )
-        })?;
+    let settlement_id: i64 = settlement_row.map(|(id,)| id).ok_or_else(|| {
+        ClaimError::Conflict(
+            "Settlement untuk stan dan tanggal ini sudah terhubung ke payout lain.".to_string(),
+        )
+    })?;
 
     // 6. Hubungkan seluruh voucher yang dikunci tadi ke settlement_id ini
     let upd_vouchers_sql = r#"
@@ -552,7 +646,9 @@ pub async fn claim_payout_with_ip(
         .bind(&voucher_ids)
         .execute(&mut *tx)
         .await
-        .map_err(|e| ClaimError::DbError(format!("Gagal menghubungkan voucher ke settlement: {}", e)))?;
+        .map_err(|e| {
+            ClaimError::DbError(format!("Gagal menghubungkan voucher ke settlement: {}", e))
+        })?;
 
     // 7. Audit sebagai langkah TERAKHIR sebelum commit (satu transaksi atomik).
     crate::db::write_audit_log_tx(
@@ -576,9 +672,9 @@ pub async fn claim_payout_with_ip(
     .map_err(|e| ClaimError::DbError(format!("Gagal mencatat audit klaim: {}", e)))?;
 
     // Commit transaksi
-    tx.commit().await.map_err(|e| {
-        ClaimError::DbError(format!("Gagal menyelesaikan transaksi: {}", e))
-    })?;
+    tx.commit()
+        .await
+        .map_err(|e| ClaimError::DbError(format!("Gagal menyelesaikan transaksi: {}", e)))?;
 
     Ok(ClaimResult {
         receipt_no,
@@ -847,19 +943,16 @@ pub async fn handle_payout_dispute(
     .map_err(internal_error)?;
 
     if upd.rows_affected() != 1 {
-        return Err(conflict(
-            "Payout tidak dapat disanggah (sudah diproses).",
-        ));
+        return Err(conflict("Payout tidak dapat disanggah (sudah diproses)."));
     }
 
     // Lepaskan settlement agar dana bisa diklaim ulang; voucher tetap ter-link.
-    let settlement_row: Option<(i64,)> = sqlx::query_as(
-        "UPDATE settlements SET payout_id = NULL WHERE payout_id = $1 RETURNING id",
-    )
-    .bind(payout_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal_error)?;
+    let settlement_row: Option<(i64,)> =
+        sqlx::query_as("UPDATE settlements SET payout_id = NULL WHERE payout_id = $1 RETURNING id")
+            .bind(payout_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal_error)?;
     let settlement_id = settlement_row.map(|(id,)| id);
 
     crate::db::write_audit_log_tx(
@@ -995,7 +1088,10 @@ pub async fn handle_finance_export(
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                [(header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string())],
+                [(
+                    header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8".to_string(),
+                )],
                 format!("Gagal mengambil data: {}", e),
             )
                 .into_response();
@@ -1025,11 +1121,13 @@ pub async fn handle_finance_export(
     // Escape field CSV yang mengandung koma/kutip/newline
     // Juga sanitasi formula injection (Excel/LibreOffice)
     let escape_csv = |s: &str| -> String {
-        let sanitized = if s.starts_with('=') || s.starts_with('+') || s.starts_with('-') || s.starts_with('@') {
-            format!("'{}", s)  // prefix dengan ' untuk mencegah formula injection
-        } else {
-            s.to_string()
-        };
+        let sanitized =
+            if s.starts_with('=') || s.starts_with('+') || s.starts_with('-') || s.starts_with('@')
+            {
+                format!("'{}", s) // prefix dengan ' untuk mencegah formula injection
+            } else {
+                s.to_string()
+            };
         if sanitized.contains(',') || sanitized.contains('"') || sanitized.contains('\n') {
             format!("\"{}\"", sanitized.replace('"', "\"\""))
         } else {
@@ -1070,7 +1168,11 @@ pub async fn handle_finance_export(
         let menu: String = row.get("menu_items");
         let amount: i32 = row.get("amount");
         let status_raw: String = row.get("status");
-        let status_label = if status_raw == "void" { "Dibatalkan" } else { "Terpotong" };
+        let status_label = if status_raw == "void" {
+            "Dibatalkan"
+        } else {
+            "Terpotong"
+        };
 
         if status_raw == "void" {
             jumlah_batal += 1;
@@ -1098,13 +1200,27 @@ pub async fn handle_finance_export(
 
     // Baris ringkasan di akhir file
     csv.push_str("\r\n");
-    csv.push_str(&format!(",,,,,,,,,,TOTAL NOMINAL TERPOTONG,Rp {}\r\n", total_terpotong));
-    csv.push_str(&format!(",,,,,,,,,,Jumlah Voucher Terpotong,{}\r\n", jumlah_terpotong));
-    csv.push_str(&format!(",,,,,,,,,,Jumlah Voucher Dibatalkan,{}\r\n", jumlah_batal));
-    csv.push_str(&format!(",,,,,,,,,,Periode Laporan,{} s/d {}\r\n", dari, sampai));
+    csv.push_str(&format!(
+        ",,,,,,,,,,TOTAL NOMINAL TERPOTONG,Rp {}\r\n",
+        total_terpotong
+    ));
+    csv.push_str(&format!(
+        ",,,,,,,,,,Jumlah Voucher Terpotong,{}\r\n",
+        jumlah_terpotong
+    ));
+    csv.push_str(&format!(
+        ",,,,,,,,,,Jumlah Voucher Dibatalkan,{}\r\n",
+        jumlah_batal
+    ));
+    csv.push_str(&format!(
+        ",,,,,,,,,,Periode Laporan,{} s/d {}\r\n",
+        dari, sampai
+    ));
     csv.push_str(&format!(
         ",,,,,,,,,,Dicetak pada,{}\r\n",
-        chrono::Utc::now().with_timezone(&wib).format("%d/%m/%Y %H:%M WIB")
+        chrono::Utc::now()
+            .with_timezone(&wib)
+            .format("%d/%m/%Y %H:%M WIB")
     ));
 
     let filename = format!("rekap-voucher-kantin-{}-sd-{}.csv", dari, sampai);

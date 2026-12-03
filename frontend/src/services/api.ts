@@ -201,6 +201,12 @@ export const api = {
           count: number
           amount: number
           active: boolean
+          transferred: boolean
+          payoutStatus?: 'pending' | 'transferred' | 'cancelled' | 'disputed' | null
+          payoutId?: number | null
+          receiptNo?: string | null
+          disputeReason?: string | null
+          cancelledReason?: string | null
         }>
         totalCount: number
         totalAmount: number

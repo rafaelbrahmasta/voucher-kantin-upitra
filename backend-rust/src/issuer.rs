@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Timelike, Utc};
 use sqlx::{PgPool, Row};
 
 use crate::config::Config;
@@ -27,6 +27,15 @@ pub enum IssueScope {
     AutoSchedulerOnly,
     /// Semua staf aktif (`is_active = true`) (dipakai tombol terbitkan manual & CLI).
     ManualAllActive,
+}
+
+/// Menentukan apakah waktu WIB berada dalam jendela auto-scheduler hari kerja:
+/// Senin-Jumat, mulai pukul 09:55 WIB sampai sebelum 16:00 WIB (menit >= 9*60+55 dan < 16*60).
+pub fn is_auto_issue_window_wib(now_wib: DateTime<FixedOffset>) -> bool {
+    let is_weekday =
+        now_wib.weekday() != chrono::Weekday::Sat && now_wib.weekday() != chrono::Weekday::Sun;
+    let minute_of_day = now_wib.hour() * 60 + now_wib.minute();
+    is_weekday && ((9 * 60 + 55)..(16 * 60)).contains(&minute_of_day)
 }
 
 /// Menghitung jam berlaku voucher (10:00 s.d 16:00 WIB dikonversi ke UTC)
@@ -162,44 +171,56 @@ async fn issue_or_regenerate_voucher_to_outbox(
     let trimmed_email = staff_email.trim().to_lowercase();
     let email_valid = is_valid_email(&trimmed_email);
 
-    let (status, to_email, subject, html_body, text_body, inline_b64, inline_cid, err_note, queued_ok) =
-        if email_valid {
-            let qr_b64 = generate_qr_png_base64(&g.qr_payload)?;
-            let data = VoucherEmailData {
-                staff_name,
-                staff_email: &trimmed_email,
-                date_str: &date_str,
-                qr_payload: &g.qr_payload,
-                short_code: &g.short_code,
-            };
-            let helpdesk = cfg.mail_helpdesk_contact.as_deref();
-            let html = build_voucher_email_html(&data, helpdesk);
-            let txt = build_voucher_email_text(&data, helpdesk);
-            let subj = format!("Voucher Makan Kantin UPITRA - {}", date_str);
-            (
-                "pending",
-                trimmed_email.clone(),
-                subj,
-                html,
-                txt,
-                Some(qr_b64),
-                Some("voucher-qr".to_string()),
-                String::new(),
-                true,
-            )
-        } else {
-            (
-                "skipped",
-                trimmed_email.clone(),
-                format!("Voucher Makan Kantin UPITRA - {} (Email Tidak Tersedia)", date_str),
-                String::new(),
-                String::new(),
-                None,
-                None,
-                "Pegawai belum memiliki alamat email yang valid di sistem".to_string(),
-                false,
-            )
+    let (
+        status,
+        to_email,
+        subject,
+        html_body,
+        text_body,
+        inline_b64,
+        inline_cid,
+        err_note,
+        queued_ok,
+    ) = if email_valid {
+        let qr_b64 = generate_qr_png_base64(&g.qr_payload)?;
+        let data = VoucherEmailData {
+            staff_name,
+            staff_email: &trimmed_email,
+            date_str: &date_str,
+            qr_payload: &g.qr_payload,
+            short_code: &g.short_code,
         };
+        let helpdesk = cfg.mail_helpdesk_contact.as_deref();
+        let html = build_voucher_email_html(&data, helpdesk);
+        let txt = build_voucher_email_text(&data, helpdesk);
+        let subj = format!("Voucher Makan Kantin UPITRA - {}", date_str);
+        (
+            "pending",
+            trimmed_email.clone(),
+            subj,
+            html,
+            txt,
+            Some(qr_b64),
+            Some("voucher-qr".to_string()),
+            String::new(),
+            true,
+        )
+    } else {
+        (
+            "skipped",
+            trimmed_email.clone(),
+            format!(
+                "Voucher Makan Kantin UPITRA - {} (Email Tidak Tersedia)",
+                date_str
+            ),
+            String::new(),
+            String::new(),
+            None,
+            None,
+            "Pegawai belum memiliki alamat email yang valid di sistem".to_string(),
+            false,
+        )
+    };
 
     let idempotency_key = if existing_voucher_id.is_none() {
         format!("voucher:{}:init", voucher_id)
@@ -310,7 +331,10 @@ pub async fn run_issue_vouchers_with_scope(
             skipped_count: 0,
             failed_count: 0,
             skipped_holiday_or_weekend: true,
-            message: format!("Penerbitan voucher dilewati: tanggal {} adalah {}", date_str, reason),
+            message: format!(
+                "Penerbitan voucher dilewati: tanggal {} adalah {}",
+                date_str, reason
+            ),
             details: vec![format!("Tanggal {} adalah {}", date_str, reason)],
         });
     }
@@ -359,7 +383,8 @@ pub async fn run_issue_vouchers_with_scope(
             }
         };
 
-        let (target_voucher_id, is_retry) = if let Some((vid, email_sent_at, status_str)) = existing {
+        let (target_voucher_id, is_retry) = if let Some((vid, email_sent_at, status_str)) = existing
+        {
             if status_str != "issued" {
                 skipped_count += 1;
                 details.push(format!(
@@ -558,5 +583,51 @@ pub async fn resend_single_voucher_at(
             "Token voucher baru dibuat, namun pengiriman ke '{}' dilewati karena alamat email tidak valid/kosong.",
             staff_email
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_auto_issue_window_wib_boundaries() {
+        let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+        // 2026-12-03 adalah hari Kamis (weekday)
+        let weekday = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let make_wib = |d: NaiveDate, h: u32, m: u32, s: u32| {
+            d.and_hms_opt(h, m, s)
+                .unwrap()
+                .and_local_timezone(wib)
+                .unwrap()
+        };
+
+        assert!(
+            !is_auto_issue_window_wib(make_wib(weekday, 9, 54, 59)),
+            "09:54 WIB tidak boleh jalan"
+        );
+        assert!(
+            is_auto_issue_window_wib(make_wib(weekday, 9, 55, 0)),
+            "09:55 WIB harus mulai jalan"
+        );
+        assert!(
+            is_auto_issue_window_wib(make_wib(weekday, 15, 59, 59)),
+            "15:59 WIB masih harus jalan"
+        );
+        assert!(
+            !is_auto_issue_window_wib(make_wib(weekday, 16, 0, 0)),
+            "16:00 WIB harus berhenti"
+        );
+
+        // Akhir pekan (Sabtu/Minggu) tetap tidak jalan
+        let saturday = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        assert!(!is_auto_issue_window_wib(make_wib(saturday, 10, 0, 0)));
+
+        // Masa berlaku voucher tetap 10:00 - 16:00 WIB
+        let (valid_from, valid_until) = calculate_voucher_validity(weekday);
+        assert_eq!(valid_from.with_timezone(&wib).hour(), 10);
+        assert_eq!(valid_from.with_timezone(&wib).minute(), 0);
+        assert_eq!(valid_until.with_timezone(&wib).hour(), 16);
+        assert_eq!(valid_until.with_timezone(&wib).minute(), 0);
     }
 }

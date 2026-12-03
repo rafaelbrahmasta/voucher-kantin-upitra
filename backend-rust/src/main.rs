@@ -1,6 +1,5 @@
 use axum::routing::{get, post, put};
 use axum::{middleware, Router};
-use chrono::{Datelike, Timelike};
 use std::path::Path;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
@@ -41,11 +40,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cfg = config::Config::from_env().map_err(|e| format!("Konfigurasi gagal: {}", e))?;
-    tracing::info!("Menghubungkan ke database PostgreSQL: {}", mask_db_url(&cfg.database_url));
+    tracing::info!(
+        "Menghubungkan ke database PostgreSQL: {}",
+        mask_db_url(&cfg.database_url)
+    );
 
-    let pool = db::create_pool(&cfg.database_url).await.map_err(|e| {
-        format!("Gagal menghubungkan ke database PostgreSQL: {}", e)
-    })?;
+    let pool = db::create_pool(&cfg.database_url)
+        .await
+        .map_err(|e| format!("Gagal menghubungkan ke database PostgreSQL: {}", e))?;
 
     tracing::info!("Koneksi database PostgreSQL & verifikasi skema migrasi berhasil.");
 
@@ -81,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Background job: Penjadwal penerbitan voucher otomatis harian (hari kerja 10:00 - 16:00 WIB)
+    // Background job: Penjadwal penerbitan voucher otomatis harian (hari kerja 09:55 - 16:00 WIB)
     // Aman: tidak berjalan jika VOUCHER_AUTO_ISSUE_ENABLED=false, hanya memilih staff auto_issue=true,
     // dan otomatis mengejar voucher yang terlewat bila server baru menyala / auto_issue diaktifkan di tengah hari kerja.
     let auto_issue_pool = pool.clone();
@@ -101,22 +103,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let now_wib = chrono::Utc::now().with_timezone(&wib);
             let today = now_wib.date_naive();
-            let is_weekday = now_wib.weekday() != chrono::Weekday::Sat
-                && now_wib.weekday() != chrono::Weekday::Sun;
 
-            if is_weekday && now_wib.hour() >= 10 && now_wib.hour() < 16 {
-                let holiday: Option<String> = sqlx::query_scalar(
-                    "SELECT description FROM holidays WHERE date = $1",
-                )
-                .bind(today)
-                .fetch_optional(&auto_issue_pool)
-                .await
-                .ok()
-                .flatten();
+            if voucher_kantin_backend::issuer::is_auto_issue_window_wib(now_wib) {
+                let holiday: Option<String> =
+                    sqlx::query_scalar("SELECT description FROM holidays WHERE date = $1")
+                        .bind(today)
+                        .fetch_optional(&auto_issue_pool)
+                        .await
+                        .ok()
+                        .flatten();
 
                 if let Some(desc) = holiday {
                     if last_holiday_logged != Some(today) {
-                        tracing::info!("ℹ️ [AUTO-SCHEDULER] Hari libur ({}) — penerbitan otomatis dilewati.", desc);
+                        tracing::info!(
+                            "ℹ️ [AUTO-SCHEDULER] Hari libur ({}) — penerbitan otomatis dilewati.",
+                            desc
+                        );
                         last_holiday_logged = Some(today);
                     }
                     continue;
@@ -234,31 +236,68 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/summary", get(routes::admin::handle_admin_summary))
         .route(
             "/staff",
-            get(routes::admin::handle_admin_staff_list).post(routes::admin::handle_admin_staff_create),
+            get(routes::admin::handle_admin_staff_list)
+                .post(routes::admin::handle_admin_staff_create),
         )
         .route(
             "/staff/:id",
-            get(routes::admin::handle_admin_staff_get).put(routes::admin::handle_admin_staff_update).delete(routes::admin::handle_admin_staff_delete),
+            get(routes::admin::handle_admin_staff_get)
+                .put(routes::admin::handle_admin_staff_update)
+                .delete(routes::admin::handle_admin_staff_delete),
         )
-        .route("/staff/:id/toggle", post(routes::admin::handle_admin_staff_toggle))
-        .route("/staff/:id/resend-voucher", post(routes::admin::handle_admin_staff_resend_voucher))
-        .route("/staff/:id/voucher", get(routes::admin::handle_admin_staff_get_voucher))
+        .route(
+            "/staff/:id/toggle",
+            post(routes::admin::handle_admin_staff_toggle),
+        )
+        .route(
+            "/staff/:id/resend-voucher",
+            post(routes::admin::handle_admin_staff_resend_voucher),
+        )
+        .route(
+            "/staff/:id/voucher",
+            get(routes::admin::handle_admin_staff_get_voucher),
+        )
         .route(
             "/tenants",
-            get(routes::admin::handle_admin_tenants_list).post(routes::admin::handle_admin_tenant_create),
+            get(routes::admin::handle_admin_tenants_list)
+                .post(routes::admin::handle_admin_tenant_create),
         )
         .route(
             "/tenants/:id",
-            put(routes::admin::handle_admin_tenant_update).delete(routes::admin::handle_admin_tenant_delete),
+            put(routes::admin::handle_admin_tenant_update)
+                .delete(routes::admin::handle_admin_tenant_delete),
         )
-        .route("/tenants/:id/code", post(routes::admin::handle_admin_tenant_issue_code))
-        .route("/tenants/:id/revoke", post(routes::admin::handle_admin_tenant_revoke))
-        .route("/tenants/:id/menu", get(routes::admin::handle_admin_tenant_menu_list).post(routes::admin::handle_admin_tenant_menu_create))
-        .route("/tenants/:id/menu/:menu_id", put(routes::admin::handle_admin_tenant_menu_update).delete(routes::admin::handle_admin_tenant_menu_delete))
+        .route(
+            "/tenants/:id/code",
+            post(routes::admin::handle_admin_tenant_issue_code),
+        )
+        .route(
+            "/tenants/:id/revoke",
+            post(routes::admin::handle_admin_tenant_revoke),
+        )
+        .route(
+            "/tenants/:id/menu",
+            get(routes::admin::handle_admin_tenant_menu_list)
+                .post(routes::admin::handle_admin_tenant_menu_create),
+        )
+        .route(
+            "/tenants/:id/menu/:menu_id",
+            put(routes::admin::handle_admin_tenant_menu_update)
+                .delete(routes::admin::handle_admin_tenant_menu_delete),
+        )
         .route("/transactions", get(routes::admin::handle_transactions))
-        .route("/issue-vouchers", post(routes::admin::handle_admin_issue_vouchers))
-        .route("/voucher-preview", get(routes::admin::handle_admin_voucher_preview))
-        .route_layer(middleware::from_fn_with_state(state.clone(), routes::auth::admin_auth_middleware));
+        .route(
+            "/issue-vouchers",
+            post(routes::admin::handle_admin_issue_vouchers),
+        )
+        .route(
+            "/voucher-preview",
+            get(routes::admin::handle_admin_voucher_preview),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            routes::auth::admin_auth_middleware,
+        ));
 
     // ── Rute Terproteksi: Pegawai & Mail Outbox (Admin Super IT Only) ─
     let employee_routes = routes::employees::employee_router(state.clone());
@@ -268,10 +307,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let finance_routes = Router::new()
         .route("/summary", get(routes::finance::handle_finance_summary))
         .route("/payouts", get(routes::finance::handle_finance_payouts))
-        .route("/payouts/claim", post(routes::finance::handle_finance_payout_claim))
+        .route(
+            "/payouts/claim",
+            post(routes::finance::handle_finance_payout_claim),
+        )
         .route("/transactions", get(routes::admin::handle_transactions))
         .route("/export", get(routes::finance::handle_finance_export))
-        .route_layer(middleware::from_fn_with_state(state.clone(), routes::auth::finance_auth_middleware));
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            routes::auth::finance_auth_middleware,
+        ));
 
     let app = Router::new()
         // Health check
@@ -282,9 +327,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/auth/logout", post(routes::auth::handle_auth_logout))
         // Microsoft OAuth 2.0 SSO
         .route("/auth/microsoft", get(routes::auth::handle_microsoft_login))
-        .route("/auth/microsoft/callback", get(routes::auth::handle_microsoft_callback))
-        .route("/api/auth/microsoft", get(routes::auth::handle_microsoft_login))
-        .route("/api/auth/microsoft/callback", get(routes::auth::handle_microsoft_callback))
+        .route(
+            "/auth/microsoft/callback",
+            get(routes::auth::handle_microsoft_callback),
+        )
+        .route(
+            "/api/auth/microsoft",
+            get(routes::auth::handle_microsoft_login),
+        )
+        .route(
+            "/api/auth/microsoft/callback",
+            get(routes::auth::handle_microsoft_callback),
+        )
         // Scan / Kasir API
         .route("/api/scan/me", get(routes::scan::handle_scan_me))
         .route("/api/scan/pair", post(routes::scan::handle_scan_pair))
@@ -297,9 +351,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/keluar", post(routes::scan::handle_scan_logout))
         .route("/api/scan/logout", post(routes::scan::handle_scan_logout))
         // Payout tenant (proteksi sesi tenant di dalam handler)
-        .route("/api/payout/pending", get(routes::finance::handle_payout_pending))
-        .route("/api/payout/:id/confirm", post(routes::finance::handle_payout_confirm))
-        .route("/api/payout/:id/dispute", post(routes::finance::handle_payout_dispute))
+        .route(
+            "/api/payout/pending",
+            get(routes::finance::handle_payout_pending),
+        )
+        .route(
+            "/api/payout/:id/confirm",
+            post(routes::finance::handle_payout_confirm),
+        )
+        .route(
+            "/api/payout/:id/dispute",
+            post(routes::finance::handle_payout_dispute),
+        )
         // Pasang router admin, employees, dan finance yang terproteksi middleware
         .nest("/api/admin", admin_routes)
         .merge(employee_routes)
@@ -308,9 +371,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Static assets dari React SPA
         .nest_service("/assets", ServeDir::new(format!("{}/assets", dist_path)))
         // React SPA single-page routing fallback untuk semua rute UI
-        .fallback_service(
-            ServeDir::new(dist_path).fallback(ServeFile::new(index_file)),
-        )
+        .fallback_service(ServeDir::new(dist_path).fallback(ServeFile::new(index_file)))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state);
@@ -321,7 +382,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.addr.clone()
     };
 
-    tracing::info!("Server Rust berjalan di http://{} (mode: {})", bind_addr, cfg.env);
+    tracing::info!(
+        "Server Rust berjalan di http://{} (mode: {})",
+        bind_addr,
+        cfg.env
+    );
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     axum::serve(listener, app).await?;

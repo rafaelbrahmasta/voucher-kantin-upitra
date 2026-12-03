@@ -38,7 +38,7 @@ export default function FinancePayoutsPage() {
   const [data, setData] = useState<any>(null)
   const [loading, setLoading] = useState(true)
   const [date, setDate] = useState(() => getWibDateStr())
-  const [transferredSet, setTransferredSet] = useState<Set<number>>(new Set())
+  const [claimingId, setClaimingId] = useState<number | null>(null)
   const [successToast, setSuccessToast] = useState('')
 
   useEffect(() => {
@@ -66,12 +66,6 @@ export default function FinancePayoutsPage() {
       if (!silent) setLoading(true)
       const res = await api.finance.getPayouts(selectedDate)
       setData(res)
-      if (res?.payouts) {
-        const transferred = new Set<number>(
-          res.payouts.filter((p: any) => p.transferred).map((p: any) => p.id)
-        )
-        setTransferredSet(transferred)
-      }
     } catch (err) {
       console.error('Failed to load payouts', err)
     } finally {
@@ -88,16 +82,23 @@ export default function FinancePayoutsPage() {
   }
 
   const handleMarkTransferred = async (id: number, name: string, amount: number) => {
-    if (!window.confirm(`Konfirmasi pencairan kas sebesar ${formatRupiah(amount)} untuk "${name}"?`))
+    if (claimingId !== null) return
+    if (!window.confirm(`Buat pengajuan pencairan kas sebesar ${formatRupiah(amount)} untuk "${name}"?`))
       return
 
     try {
-      await api.finance.claimPayout(id, date)
-      setTransferredSet((prev) => new Set(prev).add(id))
-      setSuccessToast(`Pencairan untuk ${name} berhasil diverifikasi dan tersimpan ke database`)
-      setTimeout(() => setSuccessToast(''), 3500)
+      setClaimingId(id)
+      const res = await api.finance.claimPayout(id, date)
+      await loadPayouts(date, true)
+      setSuccessToast(
+        `Pengajuan pencairan ${res.receiptNo ? `(${res.receiptNo}) ` : ''}untuk ${name} dibuat — menunggu konfirmasi tenant`
+      )
+      setTimeout(() => setSuccessToast(''), 4000)
     } catch (err: any) {
       alert(err.message || 'Gagal menyimpan pencairan kas ke database')
+      await loadPayouts(date, true)
+    } finally {
+      setClaimingId(null)
     }
   }
 
@@ -235,7 +236,8 @@ export default function FinancePayoutsPage() {
                 </tr>
               ) : (
                 data.payouts.map((item: any) => {
-                  const isDone = transferredSet.has(item.id)
+                  const payoutStatus: 'pending' | 'transferred' | 'cancelled' | 'disputed' | null =
+                    item.payoutStatus ?? (item.transferred ? 'transferred' : null)
                   return (
                     <tr key={item.id} className="hover:bg-subtle/80 transition-colors">
                       <td className="py-3.5 px-4">
@@ -279,25 +281,72 @@ export default function FinancePayoutsPage() {
                       <td className="py-3.5 px-4 text-right whitespace-nowrap">
                         {item.amount === 0 ? (
                           <span className="text-ink-muted italic text-[11px]">Nihil</span>
-                        ) : isDone ? (
-                          <Badge tone="emerald">
-                            <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.5} />
-                            <span>Kas Dicairkan</span>
-                          </Badge>
+                        ) : payoutStatus === 'transferred' ? (
+                          <div className="inline-flex flex-col items-end gap-1">
+                            <Badge tone="emerald">
+                              <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.5} />
+                              <span>Kas Dicairkan</span>
+                            </Badge>
+                            {item.receiptNo && (
+                              <span className="text-[10px] font-mono text-ink-muted">
+                                {item.receiptNo}
+                              </span>
+                            )}
+                          </div>
+                        ) : payoutStatus === 'pending' ? (
+                          <div className="inline-flex flex-col items-end gap-1">
+                            <Badge tone="amber" dot>
+                              <span>Menunggu konfirmasi tenant</span>
+                            </Badge>
+                            {item.receiptNo && (
+                              <span className="text-[10px] font-mono text-ink-muted">
+                                {item.receiptNo}
+                              </span>
+                            )}
+                          </div>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => handleMarkTransferred(item.id, item.name, item.amount)}
-                            disabled={isTodayBeforeClosing}
-                            title={
-                              isTodayBeforeClosing
-                                ? 'Pencairan hari ini baru dibuka setelah pukul 16:00 WIB'
-                                : 'Cairkan kas stan'
-                            }
-                            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-brand-gold hover:bg-brand-gold-hover text-white font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                          >
-                            {isTodayBeforeClosing ? 'Tunggu 16:00 WIB' : 'Cairkan Kas'}
-                          </button>
+                          <div className="inline-flex flex-col items-end gap-1.5">
+                            {payoutStatus === 'disputed' && (
+                              <Badge
+                                tone="rose"
+                                title={item.disputeReason || 'Disanggah tenant'}
+                              >
+                                <span>Disanggah tenant</span>
+                              </Badge>
+                            )}
+                            {payoutStatus === 'disputed' && item.disputeReason && (
+                              <span className="text-[10px] text-rose-700 max-w-[220px] whitespace-normal text-right">
+                                {item.disputeReason}
+                              </span>
+                            )}
+                            {payoutStatus === 'cancelled' && (
+                              <Badge
+                                tone="slate"
+                                title={item.cancelledReason || 'Payout sebelumnya dibatalkan'}
+                              >
+                                <span>Dibatalkan (lewat 15 mnt)</span>
+                              </Badge>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleMarkTransferred(item.id, item.name, item.amount)}
+                              disabled={isTodayBeforeClosing || claimingId === item.id}
+                              title={
+                                isTodayBeforeClosing
+                                  ? 'Pencairan hari ini baru dibuka setelah pukul 16:00 WIB'
+                                  : 'Cairkan kas stan'
+                              }
+                              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-brand-gold hover:bg-brand-gold-hover text-white font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                            >
+                              {claimingId === item.id
+                                ? 'Memproses...'
+                                : isTodayBeforeClosing
+                                  ? 'Tunggu 16:00 WIB'
+                                  : payoutStatus === 'disputed' || payoutStatus === 'cancelled'
+                                    ? 'Cairkan Ulang'
+                                    : 'Cairkan Kas'}
+                            </button>
+                          </div>
                         )}
                       </td>
                     </tr>

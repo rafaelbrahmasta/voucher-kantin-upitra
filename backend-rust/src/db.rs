@@ -17,12 +17,19 @@ pub async fn create_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
 
 pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     // 0002_admin_master DDL
-    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS access_hash bytea;").execute(pool).await?;
-    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS session_version integer NOT NULL DEFAULT 1;").execute(pool).await?;
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS access_hash bytea;")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS session_version integer NOT NULL DEFAULT 1;",
+    )
+    .execute(pool)
+    .await?;
     sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();").execute(pool).await?;
     sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS tenants_access_hash_uq ON tenants (access_hash) WHERE access_hash IS NOT NULL;").execute(pool).await?;
 
-    sqlx::query(r#"
+    sqlx::query(
+        r#"
         CREATE TABLE IF NOT EXISTS menu_items (
             id           bigserial PRIMARY KEY,
             tenant_id    bigint      NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
@@ -33,11 +40,15 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             created_at   timestamptz NOT NULL DEFAULT now(),
             updated_at   timestamptz NOT NULL DEFAULT now()
         );
-    "#).execute(pool).await?;
+    "#,
+    )
+    .execute(pool)
+    .await?;
 
     let _ = sqlx::query("CREATE INDEX IF NOT EXISTS menu_items_tenant_idx ON menu_items (tenant_id, sort_order, name);").execute(pool).await;
 
-    sqlx::query(r#"
+    sqlx::query(
+        r#"
         CREATE TABLE IF NOT EXISTS voucher_items (
             id           bigserial PRIMARY KEY,
             voucher_id   bigint  NOT NULL REFERENCES vouchers(id) ON DELETE CASCADE,
@@ -46,23 +57,41 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             price        integer NOT NULL CHECK (price >= 0),
             qty          integer NOT NULL CHECK (qty BETWEEN 1 AND 20)
         );
-    "#).execute(pool).await?;
+    "#,
+    )
+    .execute(pool)
+    .await?;
 
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS voucher_items_voucher_idx ON voucher_items (voucher_id);").execute(pool).await;
+    let _ = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS voucher_items_voucher_idx ON voucher_items (voucher_id);",
+    )
+    .execute(pool)
+    .await;
 
     // Kolom short_code dan qr_payload untuk pengecekan serial number & QR di portal admin
-    let _ = sqlx::query("ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS short_code varchar(30);").execute(pool).await;
-    let _ = sqlx::query("ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS qr_payload text;").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS short_code varchar(30);")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS qr_payload text;")
+        .execute(pool)
+        .await;
 
     // T-1: Tambah 'transferred' ke tipe enum payout_status
-    let _ = sqlx::query("ALTER TYPE payout_status ADD VALUE IF NOT EXISTS 'transferred';").execute(pool).await;
+    let _ = sqlx::query("ALTER TYPE payout_status ADD VALUE IF NOT EXISTS 'transferred';")
+        .execute(pool)
+        .await;
 
     // K-1: Hapus akun legacy dengan format password plain:
-    let _ = sqlx::query("DELETE FROM users WHERE password_hash LIKE 'plain:%';").execute(pool).await;
+    let _ = sqlx::query("DELETE FROM users WHERE password_hash LIKE 'plain:%';")
+        .execute(pool)
+        .await;
 
     // 0003_admin_login DDL (Constraint users fleksibel)
-    let _ = sqlx::query("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_check;").execute(pool).await;
-    let _ = sqlx::query(r#"
+    let _ = sqlx::query("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_check;")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query(
+        r#"
         ALTER TABLE users ADD CONSTRAINT users_check CHECK (
           (role = 'tenant'
              AND tenant_id     IS NOT NULL
@@ -74,7 +103,10 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
              AND tenant_id IS NULL
              AND (password_hash IS NOT NULL OR microsoft_oid IS NOT NULL))
         );
-    "#).execute(pool).await;
+    "#,
+    )
+    .execute(pool)
+    .await;
 
     // K-1: Buat admin awal HANYA jika dispesifikasikan via ENV (INIT_ADMIN_PASSWORD) dan belum ada admin
     if let Ok(init_pass) = std::env::var("INIT_ADMIN_PASSWORD") {
@@ -84,11 +116,13 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             .unwrap_or((0,));
         if admin_count.0 == 0 && init_pass.len() >= 8 {
             if let Ok(hash) = crate::crypto::hash_password(&init_pass) {
-                let _ = sqlx::query(r#"
+                let _ = sqlx::query(
+                    r#"
                     INSERT INTO users (role, username, password_hash, display_name, is_active)
                     VALUES ('admin'::user_role, 'admin.it', $1, 'Admin Super IT', true)
                     ON CONFLICT (username) DO NOTHING;
-                "#)
+                "#,
+                )
                 .bind(hash)
                 .execute(pool)
                 .await;
@@ -98,15 +132,20 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     }
 
     // 0005_employees DDL (Tabel employees & relasi opsional di staff / vouchers)
-    let _ = sqlx::query(r#"
+    let _ = sqlx::query(
+        r#"
         DO $$ BEGIN
           IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'employee_category') THEN
             CREATE TYPE employee_category AS ENUM ('dosen_tetap', 'dosen_tidak_tetap', 'tendik');
           END IF;
         END $$;
-    "#).execute(pool).await;
+    "#,
+    )
+    .execute(pool)
+    .await;
 
-    sqlx::query(r#"
+    sqlx::query(
+        r#"
         CREATE TABLE IF NOT EXISTS employees (
             id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
             source_key           varchar(180) NOT NULL,
@@ -127,27 +166,67 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             created_at           timestamptz NOT NULL DEFAULT now(),
             updated_at           timestamptz NOT NULL DEFAULT now()
         );
-    "#).execute(pool).await?;
+    "#,
+    )
+    .execute(pool)
+    .await?;
 
     // Tambah kolom baru jika tabel employees sudah ada dari run sebelumnya
     let _ = sqlx::query("ALTER TABLE employees ADD COLUMN IF NOT EXISTS nama_ternormalisasi varchar(200) NOT NULL DEFAULT '';").execute(pool).await;
     let _ = sqlx::query("ALTER TABLE employees ADD COLUMN IF NOT EXISTS unit_kerja varchar(150) NOT NULL DEFAULT '';").execute(pool).await;
     let _ = sqlx::query("ALTER TABLE employees ADD COLUMN IF NOT EXISTS nidn_pinjam boolean NOT NULL DEFAULT false;").execute(pool).await;
     let _ = sqlx::query("ALTER TABLE employees ADD COLUMN IF NOT EXISTS perlu_tinjauan boolean NOT NULL DEFAULT false;").execute(pool).await;
-    let _ = sqlx::query("ALTER TABLE employees ADD COLUMN IF NOT EXISTS catatan_status text NOT NULL DEFAULT '';").execute(pool).await;
+    let _ = sqlx::query(
+        "ALTER TABLE employees ADD COLUMN IF NOT EXISTS catatan_status text NOT NULL DEFAULT '';",
+    )
+    .execute(pool)
+    .await;
 
-    let _ = sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS employees_source_key_uq ON employees (source_key);").execute(pool).await;
+    let _ = sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS employees_source_key_uq ON employees (source_key);",
+    )
+    .execute(pool)
+    .await;
     // Catatan 2: Hapus UNIQUE global pada nama_ternormalisasi jika sempat terbuat, ganti index biasa
-    let _ = sqlx::query("DROP INDEX IF EXISTS employees_nama_ternormalisasi_uq;").execute(pool).await;
+    let _ = sqlx::query("DROP INDEX IF EXISTS employees_nama_ternormalisasi_uq;")
+        .execute(pool)
+        .await;
     let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_nama_ternormalisasi_idx ON employees (nama_ternormalisasi);").execute(pool).await;
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_kategori_idx ON employees (kategori);").execute(pool).await;
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_unit_kerja_idx ON employees (unit_kerja);").execute(pool).await;
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_fakultas_idx ON employees (fakultas);").execute(pool).await;
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_prodi_idx ON employees (prodi);").execute(pool).await;
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_is_active_idx ON employees (is_active);").execute(pool).await;
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_nidn_pinjam_idx ON employees (nidn_pinjam);").execute(pool).await;
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_perlu_tinjauan_idx ON employees (perlu_tinjauan);").execute(pool).await;
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_nama_lower_idx ON employees (LOWER(nama_lengkap));").execute(pool).await;
+    let _ =
+        sqlx::query("CREATE INDEX IF NOT EXISTS employees_kategori_idx ON employees (kategori);")
+            .execute(pool)
+            .await;
+    let _ = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS employees_unit_kerja_idx ON employees (unit_kerja);",
+    )
+    .execute(pool)
+    .await;
+    let _ =
+        sqlx::query("CREATE INDEX IF NOT EXISTS employees_fakultas_idx ON employees (fakultas);")
+            .execute(pool)
+            .await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS employees_prodi_idx ON employees (prodi);")
+        .execute(pool)
+        .await;
+    let _ =
+        sqlx::query("CREATE INDEX IF NOT EXISTS employees_is_active_idx ON employees (is_active);")
+            .execute(pool)
+            .await;
+    let _ = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS employees_nidn_pinjam_idx ON employees (nidn_pinjam);",
+    )
+    .execute(pool)
+    .await;
+    let _ = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS employees_perlu_tinjauan_idx ON employees (perlu_tinjauan);",
+    )
+    .execute(pool)
+    .await;
+    let _ = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS employees_nama_lower_idx ON employees (LOWER(nama_lengkap));",
+    )
+    .execute(pool)
+    .await;
 
     let _ = sqlx::query("ALTER TABLE staff ADD COLUMN IF NOT EXISTS employee_id bigint REFERENCES employees(id) ON DELETE SET NULL;").execute(pool).await;
     let _ = sqlx::query("ALTER TABLE vouchers ADD COLUMN IF NOT EXISTS employee_id bigint REFERENCES employees(id) ON DELETE SET NULL;").execute(pool).await;
@@ -316,8 +395,16 @@ pub async fn ensure_outbox_and_auto_issue_migrations(pool: &PgPool) -> Result<()
     .await?;
 
     let _ = sqlx::query("CREATE INDEX IF NOT EXISTS email_outbox_worker_idx ON email_outbox (status, next_attempt_at, id);").execute(pool).await;
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS email_outbox_created_idx ON email_outbox (created_at DESC);").execute(pool).await;
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS email_outbox_voucher_idx ON email_outbox (voucher_id);").execute(pool).await;
+    let _ = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS email_outbox_created_idx ON email_outbox (created_at DESC);",
+    )
+    .execute(pool)
+    .await;
+    let _ = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS email_outbox_voucher_idx ON email_outbox (voucher_id);",
+    )
+    .execute(pool)
+    .await;
     let _ = sqlx::query("CREATE INDEX IF NOT EXISTS email_outbox_retention_idx ON email_outbox (sent_at) WHERE status = 'sent' AND body_purged_at IS NULL;").execute(pool).await;
 
     Ok(())
@@ -397,7 +484,11 @@ pub async fn get_staff(pool: &PgPool, id: i64) -> Result<Option<Staff>, sqlx::Er
 }
 
 pub async fn create_staff(pool: &PgPool, in_data: &StaffInput) -> Result<i64, sqlx::Error> {
-    let nip_val = in_data.nip.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty());
+    let nip_val = in_data
+        .nip
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
     let sql = r#"
         INSERT INTO staff (nip, name, email, unit, is_active, auto_issue)
         VALUES ($1, $2, $3, $4, $5, $6)
@@ -417,7 +508,11 @@ pub async fn create_staff(pool: &PgPool, in_data: &StaffInput) -> Result<i64, sq
 }
 
 pub async fn update_staff(pool: &PgPool, id: i64, in_data: &StaffInput) -> Result<(), sqlx::Error> {
-    let nip_val = in_data.nip.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty());
+    let nip_val = in_data
+        .nip
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
     let sql = r#"
         UPDATE staff
         SET nip = $2, name = $3, email = $4, unit = $5, is_active = $6,
@@ -505,9 +600,21 @@ pub async fn get_tenant(pool: &PgPool, id: i64) -> Result<Option<Tenant>, sqlx::
 }
 
 pub async fn create_tenant(pool: &PgPool, in_data: &TenantInput) -> Result<i64, sqlx::Error> {
-    let stall_val = in_data.stall.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
-    let bank_name_val = in_data.bank_name.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
-    let bank_account_val = in_data.bank_account.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
+    let stall_val = in_data
+        .stall
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let bank_name_val = in_data
+        .bank_name
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let bank_account_val = in_data
+        .bank_account
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
 
     let sql = r#"
         WITH t AS (
@@ -533,10 +640,26 @@ pub async fn create_tenant(pool: &PgPool, in_data: &TenantInput) -> Result<i64, 
     Ok(row.get("tenant_id"))
 }
 
-pub async fn update_tenant(pool: &PgPool, id: i64, in_data: &TenantInput) -> Result<(), sqlx::Error> {
-    let stall_val = in_data.stall.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
-    let bank_name_val = in_data.bank_name.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
-    let bank_account_val = in_data.bank_account.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
+pub async fn update_tenant(
+    pool: &PgPool,
+    id: i64,
+    in_data: &TenantInput,
+) -> Result<(), sqlx::Error> {
+    let stall_val = in_data
+        .stall
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let bank_name_val = in_data
+        .bank_name
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let bank_account_val = in_data
+        .bank_account
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
 
     let sql = r#"
         UPDATE tenants
@@ -562,11 +685,12 @@ pub async fn update_tenant(pool: &PgPool, id: i64, in_data: &TenantInput) -> Res
 
 pub async fn delete_tenant(pool: &PgPool, id: i64) -> Result<(), String> {
     // Cek apakah tenant memiliki transaksi voucher
-    let count: (i64,) = sqlx::query_as("SELECT count(*) FROM vouchers WHERE used_by_tenant_id = $1")
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| e.to_string())?;
+    let count: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM vouchers WHERE used_by_tenant_id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| e.to_string())?;
 
     if count.0 > 0 {
         return Err(format!(
@@ -618,7 +742,10 @@ pub async fn revoke_devices(pool: &PgPool, tenant_id: i64) -> Result<(), sqlx::E
     Ok(())
 }
 
-pub async fn redeem_pairing_code(pool: &PgPool, raw_code: &str) -> Result<Option<(i64, i32)>, sqlx::Error> {
+pub async fn redeem_pairing_code(
+    pool: &PgPool,
+    raw_code: &str,
+) -> Result<Option<(i64, i32)>, sqlx::Error> {
     let normalized = match crypto::normalize_pairing_code(raw_code) {
         Some(c) => c,
         None => return Ok(None),
@@ -634,10 +761,7 @@ pub async fn redeem_pairing_code(pool: &PgPool, raw_code: &str) -> Result<Option
         WHERE access_hash = $1 AND is_active
         RETURNING id, session_version
     "#;
-    let row = sqlx::query(sql)
-        .bind(hash)
-        .fetch_optional(pool)
-        .await?;
+    let row = sqlx::query(sql).bind(hash).fetch_optional(pool).await?;
 
     if let Some(r) = row {
         Ok(Some((r.get("id"), r.get("session_version"))))
@@ -656,7 +780,11 @@ pub async fn get_tenant_version(pool: &PgPool, tenant_id: i64) -> Result<Option<
     Ok(row.map(|r| r.get("session_version")))
 }
 
-pub async fn is_session_valid(pool: &PgPool, tenant_id: i64, version: i32) -> Result<bool, sqlx::Error> {
+pub async fn is_session_valid(
+    pool: &PgPool,
+    tenant_id: i64,
+    version: i32,
+) -> Result<bool, sqlx::Error> {
     let sql = "SELECT EXISTS (SELECT 1 FROM tenants WHERE id = $1 AND is_active AND session_version = $2)";
     let row = sqlx::query(sql)
         .bind(tenant_id)
@@ -678,7 +806,11 @@ pub async fn get_tenant_user_id(pool: &PgPool, tenant_id: i64, dev_user_id: i64)
 
 // ── Menu Queries ──────────────────────────────────────────────────
 
-pub async fn list_menu_items(pool: &PgPool, tenant_id: i64, only_available: bool) -> Result<Vec<MenuItem>, sqlx::Error> {
+pub async fn list_menu_items(
+    pool: &PgPool,
+    tenant_id: i64,
+    only_available: bool,
+) -> Result<Vec<MenuItem>, sqlx::Error> {
     let sql = if only_available {
         "SELECT id, tenant_id, name, price, is_available FROM menu_items WHERE tenant_id = $1 AND is_available ORDER BY sort_order, name"
     } else {
@@ -690,7 +822,11 @@ pub async fn list_menu_items(pool: &PgPool, tenant_id: i64, only_available: bool
         .await
 }
 
-pub async fn create_menu_item(pool: &PgPool, tenant_id: i64, in_data: &MenuItemInput) -> Result<i64, sqlx::Error> {
+pub async fn create_menu_item(
+    pool: &PgPool,
+    tenant_id: i64,
+    in_data: &MenuItemInput,
+) -> Result<i64, sqlx::Error> {
     let sql = r#"
         INSERT INTO menu_items (tenant_id, name, price, is_available)
         VALUES ($1, $2, $3, $4)
@@ -707,7 +843,12 @@ pub async fn create_menu_item(pool: &PgPool, tenant_id: i64, in_data: &MenuItemI
     Ok(row.get("id"))
 }
 
-pub async fn update_menu_item(pool: &PgPool, id: i64, tenant_id: i64, in_data: &MenuItemInput) -> Result<(), sqlx::Error> {
+pub async fn update_menu_item(
+    pool: &PgPool,
+    id: i64,
+    tenant_id: i64,
+    in_data: &MenuItemInput,
+) -> Result<(), sqlx::Error> {
     let sql = r#"
         UPDATE menu_items
         SET name = $3, price = $4, is_available = $5, updated_at = now()
@@ -738,6 +879,54 @@ pub async fn delete_menu_item(pool: &PgPool, id: i64, tenant_id: i64) -> Result<
 
 // ── Scanner Voucher ───────────────────────────────────────────────
 
+async fn count_tenant_used_today_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        SELECT COALESCE(count(*), 0)
+        FROM vouchers
+        WHERE used_by_tenant_id = $1
+          AND used_at >= CURRENT_DATE
+          AND status = 'used'
+        "#,
+    )
+    .bind(tenant_id)
+    .fetch_one(&mut **tx)
+    .await
+}
+
+async fn finalize_ok_scan_tx(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    row: sqlx::postgres::PgRow,
+    tenant_id: i64,
+    items: Option<&[OrderLineIn]>,
+) -> Result<ScanResult, sqlx::Error> {
+    let voucher_id: i64 = row.get("id");
+    let used_at: DateTime<Utc> = row.get("used_at");
+    let order = if let Some(it) = items {
+        record_order_items_tx(&mut tx, voucher_id, tenant_id, it).await
+    } else {
+        None
+    };
+    let today_count = count_tenant_used_today_tx(&mut tx, tenant_id).await?;
+    tx.commit().await?;
+
+    Ok(ScanResult {
+        result: "ok".to_string(),
+        staff: Some(row.get("staff")),
+        unit: Some(row.get("unit")),
+        amount: Some(row.get("amount")),
+        at: Some(used_at.to_rfc3339()),
+        used_at: Some(used_at.to_rfc3339()),
+        tenant: None,
+        message: None,
+        order,
+        today_count: Some(today_count),
+    })
+}
+
 pub async fn scan_by_token_hash(
     pool: &PgPool,
     token_hash: &[u8],
@@ -745,6 +934,8 @@ pub async fn scan_by_token_hash(
     user_id: i64,
     items: Option<&[OrderLineIn]>,
 ) -> Result<ScanResult, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+
     // 1. UPDATE atomik jika status masih 'issued' dan dalam rentang jam berlaku
     let upd_sql = r#"
         WITH u AS (
@@ -765,29 +956,13 @@ pub async fn scan_by_token_hash(
         .bind(token_hash)
         .bind(tenant_id)
         .bind(user_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?
     {
-        let voucher_id: i64 = row.get("id");
-        let used_at: DateTime<Utc> = row.get("used_at");
-        let order = if let Some(it) = items {
-            record_order_items(pool, voucher_id, tenant_id, it).await
-        } else {
-            None
-        };
-
-        return Ok(ScanResult {
-            result: "ok".to_string(),
-            staff: Some(row.get("staff")),
-            unit: Some(row.get("unit")),
-            amount: Some(row.get("amount")),
-            at: Some(used_at.to_rfc3339()),
-            used_at: Some(used_at.to_rfc3339()),
-            tenant: None,
-            message: None,
-            order,
-        });
+        return finalize_ok_scan_tx(tx, row, tenant_id, items).await;
     }
+
+    tx.rollback().await?;
 
     // 2. Diagnosis mengapa tidak ter-update
     diagnose_voucher(pool, "v.token_hash = $1", token_hash).await
@@ -801,6 +976,8 @@ pub async fn scan_by_short_code(
     user_id: i64,
     items: Option<&[OrderLineIn]>,
 ) -> Result<ScanResult, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+
     let upd_sql = r#"
         WITH u AS (
             UPDATE vouchers
@@ -822,34 +999,22 @@ pub async fn scan_by_short_code(
         .bind(tenant_id)
         .bind(user_id)
         .bind(voucher_date)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?
     {
-        let voucher_id: i64 = row.get("id");
-        let used_at: DateTime<Utc> = row.get("used_at");
-        let order = if let Some(it) = items {
-            record_order_items(pool, voucher_id, tenant_id, it).await
-        } else {
-            None
-        };
-
-        return Ok(ScanResult {
-            result: "ok".to_string(),
-            staff: Some(row.get("staff")),
-            unit: Some(row.get("unit")),
-            amount: Some(row.get("amount")),
-            at: Some(used_at.to_rfc3339()),
-            used_at: Some(used_at.to_rfc3339()),
-            tenant: None,
-            message: None,
-            order,
-        });
+        return finalize_ok_scan_tx(tx, row, tenant_id, items).await;
     }
+
+    tx.rollback().await?;
 
     diagnose_voucher(pool, "v.short_code_hash = $1", code_hash).await
 }
 
-async fn diagnose_voucher(pool: &PgPool, where_clause: &str, hash: &[u8]) -> Result<ScanResult, sqlx::Error> {
+async fn diagnose_voucher(
+    pool: &PgPool,
+    where_clause: &str,
+    hash: &[u8],
+) -> Result<ScanResult, sqlx::Error> {
     let diag_sql = format!(
         r#"
         SELECT v.status::text AS status, v.used_at, t.name AS tenant, s.name AS staff
@@ -861,7 +1026,10 @@ async fn diagnose_voucher(pool: &PgPool, where_clause: &str, hash: &[u8]) -> Res
         where_clause
     );
 
-    let row = sqlx::query(&diag_sql).bind(hash).fetch_optional(pool).await?;
+    let row = sqlx::query(&diag_sql)
+        .bind(hash)
+        .fetch_optional(pool)
+        .await?;
     match row {
         Some(r) => {
             let status: String = r.get("status");
@@ -880,6 +1048,7 @@ async fn diagnose_voucher(pool: &PgPool, where_clause: &str, hash: &[u8]) -> Res
                     tenant,
                     message: Some("Voucher ini sudah digunakan sebelumnya".to_string()),
                     order: None,
+                    today_count: None,
                 }),
                 "void" => Ok(ScanResult {
                     result: "void".to_string(),
@@ -891,6 +1060,7 @@ async fn diagnose_voucher(pool: &PgPool, where_clause: &str, hash: &[u8]) -> Res
                     tenant: None,
                     message: Some("Voucher telah dibatalkan".to_string()),
                     order: None,
+                    today_count: None,
                 }),
                 _ => Ok(ScanResult {
                     result: "expired".to_string(),
@@ -902,6 +1072,7 @@ async fn diagnose_voucher(pool: &PgPool, where_clause: &str, hash: &[u8]) -> Res
                     tenant: None,
                     message: Some("Voucher sudah di luar jam berlaku".to_string()),
                     order: None,
+                    today_count: None,
                 }),
             }
         }
@@ -915,14 +1086,15 @@ async fn diagnose_voucher(pool: &PgPool, where_clause: &str, hash: &[u8]) -> Res
             tenant: None,
             message: Some("Kode voucher tidak valid atau tidak terdaftar".to_string()),
             order: None,
+            today_count: None,
         }),
     }
 }
 
 // ── Item Pesanan Menu Kantin (Voucher Items) ───────────────────────
 
-pub async fn record_order_items(
-    pool: &PgPool,
+async fn record_order_items_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     voucher_id: i64,
     tenant_id: i64,
     items: &[OrderLineIn],
@@ -943,7 +1115,12 @@ pub async fn record_order_items(
 
         // Hanya masukkan menu yang aktif (is_available = true) dan milik stan ini
         let sql = "SELECT name, price FROM menu_items WHERE id = $1 AND tenant_id = $2 AND is_available = true";
-        if let Ok(Some(row)) = sqlx::query(sql).bind(item.id).bind(tenant_id).fetch_optional(pool).await {
+        if let Ok(Some(row)) = sqlx::query(sql)
+            .bind(item.id)
+            .bind(tenant_id)
+            .fetch_optional(&mut **tx)
+            .await
+        {
             let name: String = row.get("name");
             let price: i32 = row.get("price");
             let subtotal = price * valid_qty;
@@ -958,7 +1135,7 @@ pub async fn record_order_items(
                 .bind(&name)
                 .bind(price)
                 .bind(valid_qty)
-                .execute(pool)
+                .execute(&mut **tx)
                 .await;
 
             // Hanya sertakan di rincian pesanan jika penyimpanan ke database berhasil
@@ -984,6 +1161,20 @@ pub async fn record_order_items(
         total,
         pay,
     })
+}
+
+pub async fn record_order_items(
+    pool: &PgPool,
+    voucher_id: i64,
+    tenant_id: i64,
+    items: &[OrderLineIn],
+) -> Option<OrderOut> {
+    let mut tx = pool.begin().await.ok()?;
+    let res = record_order_items_tx(&mut tx, voucher_id, tenant_id, items).await;
+    if res.is_some() {
+        tx.commit().await.ok()?;
+    }
+    res
 }
 
 // ── Verifikasi Login Pengguna (Auth) ──────────────────────────────
@@ -1183,7 +1374,10 @@ pub async fn auto_expire_vouchers_for_date_tx(
 
 // ── Laporan Hari Ini (Kasir) ──────────────────────────────────────
 
-pub async fn get_tenant_today_stats(pool: &PgPool, tenant_id: i64) -> Result<TodayData, sqlx::Error> {
+pub async fn get_tenant_today_stats(
+    pool: &PgPool,
+    tenant_id: i64,
+) -> Result<TodayData, sqlx::Error> {
     let sql = r#"
         SELECT COALESCE(count(*), 0) AS count,
                COALESCE(sum(amount), 0) AS total
@@ -1204,17 +1398,24 @@ pub async fn get_tenant_today_stats(pool: &PgPool, tenant_id: i64) -> Result<Tod
         ORDER BY v.used_at DESC
         LIMIT 10
     "#;
-    let recent_rows = sqlx::query(recent_sql).bind(tenant_id).fetch_all(pool).await.unwrap_or_default();
-    let recent = recent_rows.into_iter().map(|r| {
-        let used_at: DateTime<Utc> = r.get("used_at");
-        crate::models::RecentScanItem {
-            staff_name: r.get("staff_name"),
-            unit: r.get("unit"),
-            short_code: r.get("short_code"),
-            amount: r.get("amount"),
-            used_at: used_at.to_rfc3339(),
-        }
-    }).collect();
+    let recent_rows = sqlx::query(recent_sql)
+        .bind(tenant_id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+    let recent = recent_rows
+        .into_iter()
+        .map(|r| {
+            let used_at: DateTime<Utc> = r.get("used_at");
+            crate::models::RecentScanItem {
+                staff_name: r.get("staff_name"),
+                unit: r.get("unit"),
+                short_code: r.get("short_code"),
+                amount: r.get("amount"),
+                used_at: used_at.to_rfc3339(),
+            }
+        })
+        .collect();
 
     Ok(TodayData {
         count: row.get("count"),
@@ -1250,11 +1451,10 @@ pub async fn write_audit_log_tx(
         .await?;
 
     // Ambil row_hash terakhir untuk hash chaining
-    let last_hash_opt: Option<(Vec<u8>,)> = sqlx::query_as(
-        "SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1"
-    )
-    .fetch_optional(&mut **tx)
-    .await?;
+    let last_hash_opt: Option<(Vec<u8>,)> =
+        sqlx::query_as("SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1")
+            .fetch_optional(&mut **tx)
+            .await?;
 
     let prev_hash = match last_hash_opt {
         Some((h,)) => h,
@@ -1317,7 +1517,8 @@ pub async fn write_audit_log(
     ip_str: Option<&str>,
 ) -> Result<i64, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let id = write_audit_log_tx(&mut tx, user_id, action, voucher_id, detail, reason, ip_str).await?;
+    let id =
+        write_audit_log_tx(&mut tx, user_id, action, voucher_id, detail, reason, ip_str).await?;
     tx.commit().await?;
     Ok(id)
 }
@@ -1416,7 +1617,12 @@ pub async fn list_employees(
         .fetch_one(pool)
         .await?;
 
-    let dir = match filter.sort_dir.as_deref().map(|s| s.to_ascii_uppercase()).as_deref() {
+    let dir = match filter
+        .sort_dir
+        .as_deref()
+        .map(|s| s.to_ascii_uppercase())
+        .as_deref()
+    {
         Some("DESC") => "DESC",
         _ => "ASC",
     };
@@ -1821,14 +2027,22 @@ pub async fn patch_employee(
     let new_nidn = match &patch.nidn {
         Some(n) => {
             let c = n.trim().trim_start_matches('\'').replace([' ', '-'], "");
-            if c.is_empty() { None } else { Some(c) }
+            if c.is_empty() {
+                None
+            } else {
+                Some(c)
+            }
         }
         None => before.nidn.clone(),
     };
     let new_email = match &patch.email {
         Some(e) => {
             let c = e.trim().to_lowercase();
-            if c.is_empty() { None } else { Some(c) }
+            if c.is_empty() {
+                None
+            } else {
+                Some(c)
+            }
         }
         None => before.email.clone(),
     };
@@ -2156,7 +2370,9 @@ pub async fn get_outbox_summary_24h(pool: &PgPool) -> Result<serde_json::Value, 
     }))
 }
 
-pub async fn get_outbox_error_summary(pool: &PgPool) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+pub async fn get_outbox_error_summary(
+    pool: &PgPool,
+) -> Result<Vec<serde_json::Value>, sqlx::Error> {
     let rows = sqlx::query(
         r#"
         SELECT status::text AS status, last_error, COUNT(*) AS total
@@ -2190,7 +2406,9 @@ pub async fn list_email_outbox(
     page: i64,
     limit: i64,
 ) -> Result<(Vec<crate::models::EmailOutboxMeta>, i64), sqlx::Error> {
-    let st = status.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let st = status
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
     let q_pat = q
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
@@ -2283,4 +2501,3 @@ pub async fn count_admin_mail_tests_last_hour(
     .fetch_one(pool)
     .await
 }
-

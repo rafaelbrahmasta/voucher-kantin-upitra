@@ -572,6 +572,14 @@ export default function ScanPage() {
     try {
       const res = await api.kasir.scanVoucher(payload, items.length > 0 ? items : undefined)
       setResult(res)
+      if (res.result === 'ok' && typeof res.todayCount === 'number') {
+        const nextCount = res.todayCount
+        setTodayData((prev) => ({
+          count: nextCount,
+          total: (prev?.total ?? 0) + (res.amount ?? 0),
+          recent: prev?.recent ?? [],
+        }))
+      }
       setView('result')
       loadToday()
     } catch (err: any) {

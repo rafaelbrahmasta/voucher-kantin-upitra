@@ -108,6 +108,7 @@ export interface ScanResult {
   usedAt?: string
   voucherId?: number
   message?: string
+  todayCount?: number
   order?: {
     items: Array<{ name: string; qty: number; price: number; subtotal: number }>
     total: number
