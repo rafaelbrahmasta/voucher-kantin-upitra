@@ -446,6 +446,45 @@ pub async fn handle_auth_logout(
 
 // ── Microsoft OAuth 2.0 SSO (Admin & Finance) ────────────────────────
 
+fn parse_requested_ms_role(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("finance") => Some("finance"),
+        Some("admin") => Some("admin"),
+        _ => None,
+    }
+}
+
+fn parse_ms_state_role(state_val: &str) -> Option<&'static str> {
+    let (role_part, nonce_part) = state_val.split_once(':')?;
+    if nonce_part.trim().is_empty() {
+        return None;
+    }
+    match role_part {
+        "admin" => Some("admin"),
+        "finance" => Some("finance"),
+        _ => None,
+    }
+}
+
+fn resolve_ms_redirect_target(
+    requested_role: &str,
+    db_role: &str,
+    ms_email: &str,
+) -> Result<&'static str, String> {
+    match requested_role {
+        "admin" if db_role == "admin" => Ok("/admin"),
+        "admin" => Err(format!(
+            "Akses ditolak: Akun Microsoft '{}' tidak memiliki izin sebagai Admin Super IT.",
+            ms_email
+        )),
+        "finance" if db_role == "finance" || db_role == "admin" => Ok("/finance"),
+        _ => Err(
+            "Akses ditolak: Peran akun Anda tidak memiliki izin akses portal yang diminta."
+                .to_string(),
+        ),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct MicrosoftLoginQuery {
     pub role: Option<String>,
@@ -471,7 +510,10 @@ pub async fn handle_microsoft_login(
             "MS_CLIENT_ID belum diatur di file konfigurasi .env".to_string(),
         ))?;
 
-    let role = query.role.as_deref().unwrap_or("finance");
+    let role = parse_requested_ms_role(query.role.as_deref()).ok_or((
+        StatusCode::BAD_REQUEST,
+        "Parameter role login Microsoft tidak valid. Gunakan 'admin' atau 'finance'.".to_string(),
+    ))?;
     let nonce = crypto::generate_token();
     let state_param = format!("{}:{}", role, nonce);
 
@@ -546,6 +588,11 @@ pub async fn handle_microsoft_callback(
             "Sesi login Microsoft tidak valid atau CSRF token kedaluwarsa. Silakan ulangi login.".to_string(),
         ));
     }
+
+    let requested_role = parse_ms_state_role(expected_state).ok_or((
+        StatusCode::BAD_REQUEST,
+        "State peran login Microsoft tidak valid. Silakan ulangi login.".to_string(),
+    ))?;
 
     let tenant_id = state
         .config
@@ -692,7 +739,7 @@ pub async fn handle_microsoft_callback(
         }
     }
 
-    // 3. Cocokkan ke database berdasarkan EMAIL atau username (Hanya yang terdaftar di database)
+    // 3. Cocokkan ke database berdasarkan EMAIL atau username (Hanya admin/finance aktif yang terdaftar)
     let db_user: Option<(i64, String, String)> = sqlx::query_as(
         r#"
         SELECT id, role::text AS role, display_name
@@ -701,11 +748,17 @@ pub async fn handle_microsoft_callback(
             LOWER(username) = LOWER($1)
             OR LOWER(username) = LOWER(SPLIT_PART($1, '@', 1))
         )
+        AND role::text IN ('admin', 'finance')
         AND is_active = true
+        ORDER BY
+            (LOWER(username) = LOWER($1)) DESC,
+            CASE WHEN role::text = $2 THEN 0 ELSE 1 END,
+            id ASC
         LIMIT 1
         "#
     )
     .bind(&ms_email)
+    .bind(requested_role)
     .fetch_optional(&state.pool)
     .await
     .unwrap_or(None);
@@ -723,12 +776,8 @@ pub async fn handle_microsoft_callback(
         }
     };
 
-    if role != "admin" && role != "finance" {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Akses ditolak: Peran akun Anda tidak memiliki izin akses portal web.".to_string(),
-        ));
-    }
+    let target_page = resolve_ms_redirect_target(requested_role, &role, &ms_email)
+        .map_err(|msg| (StatusCode::FORBIDDEN, msg))?;
 
     // 4. Terbitkan Sesi Cookie
     let now_unix = Utc::now().timestamp();
@@ -748,7 +797,6 @@ pub async fn handle_microsoft_callback(
         .add(make_clear_cookie(opposing_cookie, is_https, same_site))
         .add(make_clear_oauth_state_cookie(is_https));
 
-    let target_page = if role == "admin" { "/admin" } else { "/finance" };
     Ok((updated_jar, axum::response::Redirect::temporary(target_page)))
 }
 
@@ -883,5 +931,41 @@ mod tests {
             "/transactions",
             Some("/api/finance/transactions"),
         )));
+    }
+
+    #[test]
+    fn test_microsoft_role_parsing_and_redirect_resolution() {
+        assert_eq!(parse_requested_ms_role(None), Some("finance"));
+        assert_eq!(parse_requested_ms_role(Some("")), Some("finance"));
+        assert_eq!(parse_requested_ms_role(Some("finance")), Some("finance"));
+        assert_eq!(parse_requested_ms_role(Some("admin")), Some("admin"));
+        assert_eq!(parse_requested_ms_role(Some("tenant")), None);
+        assert_eq!(parse_requested_ms_role(Some("admin:hack")), None);
+
+        assert_eq!(parse_ms_state_role("finance:nonce123"), Some("finance"));
+        assert_eq!(parse_ms_state_role("admin:nonce123"), Some("admin"));
+        assert_eq!(parse_ms_state_role("admin:"), None);
+        assert_eq!(parse_ms_state_role("tenant:nonce123"), None);
+        assert_eq!(parse_ms_state_role("malformed"), None);
+
+        // Admin login dari /admin/masuk -> /admin
+        assert_eq!(
+            resolve_ms_redirect_target("admin", "admin", "admin@upitra.ac.id"),
+            Ok("/admin")
+        );
+        // Admin login dari /finance/masuk -> /finance (tidak dilempar ke /admin)
+        assert_eq!(
+            resolve_ms_redirect_target("finance", "admin", "admin@upitra.ac.id"),
+            Ok("/finance")
+        );
+        // Finance login dari /finance/masuk -> /finance
+        assert_eq!(
+            resolve_ms_redirect_target("finance", "finance", "fin@upitra.ac.id"),
+            Ok("/finance")
+        );
+        // Finance mencoba login lewat /admin/masuk -> ditolak
+        assert!(resolve_ms_redirect_target("admin", "finance", "fin@upitra.ac.id").is_err());
+        // Role lain -> ditolak
+        assert!(resolve_ms_redirect_target("finance", "tenant", "kasir@upitra.ac.id").is_err());
     }
 }
