@@ -225,3 +225,26 @@ npm install
 npm run build
 ```
 Hasil build otomatis tersimpan di `frontend/dist/` dan langsung disajikan oleh server Axum Rust.
+
+---
+
+## 🧩 Service Worker Halaman Scanner (`/scan`)
+
+Frontend menyertakan `frontend/public/sw.js` (disalin ke `dist/sw.js` saat build dan disajikan oleh backend Axum sebagai file statis).
+
+- **Cakupan (scope):** hanya `/scan`, didaftarkan hanya dari halaman scanner kasir. Rute admin (`/admin/*`) dan keuangan (`/finance/*`) **tidak** mendaftarkan service worker.
+- **Strategi cache:**
+  - `/assets/*` (bundle berhash): **cache-first** untuk muat ulang cepat & hemat bandwidth.
+  - Navigasi `/scan`: **network-first**, fallback ke cache saat offline (halaman tetap terbuka tanpa jaringan setelah pernah dikunjungi online).
+  - `/api/*` dan `/auth/*`: **tidak pernah di-cache**, selalu langsung ke jaringan. Data voucher, sesi, dan respons API apa pun tidak disimpan oleh service worker.
+- **Versi cache:** nama cache diisi versi (`voucher-kantin-scan-v1`); cache lama dihapus saat `activate`.
+- **Keterbatasan HTTPS:** service worker hanya aktif di **HTTPS** atau **localhost**. Pada akses via HTTP alamat IP kampus (mis. `http://IP-KAMPUS`) service worker tidak terdaftar dan tidak berjalan. Halaman scanner tetap berfungsi normal tanpa service worker (pendaftaran yang gagal diabaikan).
+- **Header:** backend menyajikan `/sw.js` dengan `Cache-Control: no-cache` sehingga SW versi lama tidak tersimpan setelah deploy baru.
+
+```bash
+# Build frontend (termasuk salinan sw.js ke dist)
+cd frontend
+npm install
+npm run build
+```
+

@@ -5,6 +5,9 @@ use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
+use axum::http::StatusCode;
+use axum::response::Response;
+use tokio::fs;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use voucher_kantin_backend::config;
@@ -231,6 +234,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let index_file = format!("{}/index.html", dist_path);
 
+    // Lokasi sw.js (dicopy dari frontend/public ke dist oleh Vite).
+    let sw_path = if Path::new("frontend/dist/sw.js").exists() {
+        "frontend/dist/sw.js".to_string()
+    } else if Path::new("../frontend/dist/sw.js").exists() {
+        "../frontend/dist/sw.js".to_string()
+    } else {
+        "frontend/dist/sw.js".to_string()
+    };
+
+    // Service worker harus dikirim dengan Cache-Control: no-cache agar browser
+    // tidak menyimpan SW versi lama; gunakan rute terpisah (Sebelum fallback SPA)
+    // karena ServeDir fallback tidak memungkinkan header per-file.
+
     // ── Rute Terproteksi: Admin Super IT ──────────────────────────────
     let admin_routes = Router::new()
         .route("/summary", get(routes::admin::handle_admin_summary))
@@ -372,6 +388,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(employee_routes)
         .merge(mail_admin_routes)
         .nest("/api/finance", finance_routes)
+        .route(
+            "/sw.js",
+            get(move || async move {
+                let path = sw_path.clone();
+                match fs::read_to_string(&path).await {
+                    Ok(content) => Ok(
+                        Response::builder()
+                            .header(
+                                axum::http::header::CONTENT_TYPE,
+                                "application/javascript; charset=utf-8",
+                            )
+                            .header(axum::http::header::CACHE_CONTROL, "no-cache")
+                            .body(axum::body::Body::from(content))
+                            .unwrap(),
+                    ),
+                    Err(_) => Err(StatusCode::NOT_FOUND),
+                }
+            }),
+        )
         // Static assets dari React SPA
         .nest_service("/assets", ServeDir::new(format!("{}/assets", dist_path)))
         // React SPA single-page routing fallback untuk semua rute UI

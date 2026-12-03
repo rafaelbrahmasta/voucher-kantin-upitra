@@ -22,7 +22,6 @@ import {
 import { api, ApiError } from '../../services/api'
 import { MenuItemScan, ScanResult, TodayData, PayoutPending } from '../../types'
 import { BrandLogo, Card, Badge } from '../../components/ui'
-import jsQR from 'jsqr'
 
 // ─── Tipe tampilan utama ───────────────────────────────────────────────
 type View = 'scan' | 'result' | 'today' | 'payout'
@@ -272,6 +271,12 @@ export default function ScanPage() {
   const rafRef = useRef<number>(0)
   const scannerRef = useRef<boolean>(false)
 
+  // Pustaka pemindai dimuat secara dinamis hanya saat kamera dibuka
+  const jsqrRef = useRef<any>(null)
+  const html5QrcodeRef = useRef<any>(null)
+  const [scannerLoading, setScannerLoading] = useState(false)
+  const [scannerError, setScannerError] = useState<string | null>(null)
+
   // ── Cek autentikasi kasir ───────────────────────────────────────────
   useEffect(() => {
     checkAuth()
@@ -495,10 +500,37 @@ export default function ScanPage() {
     }
   }
 
+  // ── Muat pustaka pemindai (jsQR + html5-qrcode) saat kamera dibuka ──
+  const loadScannerLibs = useCallback(async () => {
+    if (jsqrRef.current) return
+    setScannerLoading(true)
+    setScannerError(null)
+    try {
+      const [jsqrMod, html5Mod] = await Promise.all([
+        import('jsqr'),
+        import('html5-qrcode'),
+      ])
+      jsqrRef.current = jsqrMod.default ?? jsqrMod
+      html5QrcodeRef.current = html5Mod.default ?? html5Mod
+    } catch {
+      setScannerError(
+        'Gagal memuat pustaka pemindai QR (jaringan lambat atau tidak stabil). Periksa koneksi internet Anda, lalu klik Coba Lagi atau gunakan tombol Ketik Kode untuk memasukkan kode voucher secara manual.'
+      )
+    } finally {
+      setScannerLoading(false)
+    }
+  }, [])
+
   // ── Inisialisasi Kamera & QR Scanner ────────────────────────────────
   const startCamera = useCallback(async () => {
     try {
       stopCamera()
+      setScannerError(null)
+      await loadScannerLibs()
+      if (scannerError) {
+        setInputMode('manual')
+        return
+      }
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 } },
       })
@@ -513,7 +545,7 @@ export default function ScanPage() {
     } catch {
       setInputMode('manual')
     }
-  }, [])
+  }, [loadScannerLibs, scannerError])
 
   const stopCamera = () => {
     scannerRef.current = false
@@ -538,6 +570,8 @@ export default function ScanPage() {
       if (ctx) {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
         const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height)
+        const jsQR = jsqrRef.current
+        if (!jsQR) return
         const qr = jsQR(imgData.data, imgData.width, imgData.height, {
           inversionAttempts: 'dontInvert',
         })
@@ -558,6 +592,25 @@ export default function ScanPage() {
       stopCamera()
     }
   }, [view, inputMode, authLoading, startCamera])
+
+  // Daftarkan service worker hanya dari halaman /scan dengan scope '/scan'.
+  // Tidak mendaftarkan untuk rute admin atau finance (halaman lain tidak memuat SW ini).
+  // Service worker hanya berjalan di HTTPS atau localhost; pada http://IP-KAMPUS tidak aktif.
+  // Halaman tetap berfungsi normal tanpa service worker (pendaftaran gagal diabaikan).
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return
+    const isSecure =
+      location.protocol === 'https:' ||
+      location.hostname === 'localhost' ||
+      location.hostname === '127.0.0.1'
+    if (!isSecure) return
+    navigator.serviceWorker
+      .register('/sw.js', { scope: '/scan' })
+      .catch(() => {
+        // Diabaikan: browser tanpa dukungan SW, konteks non-HTTPS, atau gagal lain.
+        // Halaman scan tetap berfungsi normal tanpa service worker.
+      })
+  }, [])
 
   // ── Kirim payload scan ke server ────────────────────────────────────
   const handleScanPayload = async (payload: string) => {
@@ -728,6 +781,28 @@ export default function ScanPage() {
                       </span>
                     </div>
                   )}
+
+                {/* Error pemindai (pustaka gagal dimuat) */}
+                {scannerError && (
+                  <div className="bg-rose-50 border border-rose-200 text-rose-700 text-[11px] p-3 rounded-xl flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" strokeWidth={1.5} />
+                    <div>
+                      <span className="font-semibold">{scannerError}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setScannerError(null)
+                          jsqrRef.current = null
+                          html5QrcodeRef.current = null
+                          void loadScannerLibs()
+                        }}
+                        className="mt-2 inline-flex items-center gap-1 text-xs text-brand-blue underline underline-offset-4 font-semibold hover:text-brand-blue-hover cursor-pointer"
+                      >
+                        Coba Lagi
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex gap-2">
                   <button
