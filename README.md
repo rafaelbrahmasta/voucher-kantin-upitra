@@ -248,3 +248,16 @@ npm install
 npm run build
 ```
 
+---
+
+## 🗄️ Kebijakan Cache & Kompresi File Statis
+
+Backend menyajikan berkas statis frontend dengan kebijakan berikut:
+
+- **Aset berhash (`/assets/*`):** `Cache-Control: public, max-age=31536000, immutable` **hanya** untuk respons sukses (2xx) dan `304 Not Modified`. Respons error (404, 403, 5xx, dst.) memakai `Cache-Control: no-store` agar browser tidak menyimpan respons gagal selama setahun.
+- **`index.html` dan fallback SPA:** `Cache-Control: no-cache` untuk semua status agar pembaruan aplikasi langsung terdeteksi.
+- **`/sw.js`:** `Cache-Control: no-cache` untuk semua status agar service worker baru segera aktif setelah deploy.
+- **Kompresi:** gzip hanya diterapkan pada berkas statis (`/assets`, `/sw.js`, dan fallback). Rute `/api`, `/auth`, dan PDF kuitansi **tidak** dikompresi oleh layer ini.
+
+Jika ada reverse proxy (mis. Nginx) di depan backend: jangan mengompresi respons yang sudah gzip (hindari kompresi ganda) dan jangan menimpa header `Cache-Control` yang sudah ditetapkan backend.
+

@@ -35,6 +35,20 @@ fn mask_db_url(url: &str) -> String {
     url.to_string()
 }
 
+// Cache-Control untuk /assets ditentukan dari status: hanya respons sukses
+// (2xx) dan 304 Not Modified yang boleh immutable; error (404/403/5xx) no-store
+// agar browser tidak menyimpan respons gagal selama setahun.
+fn assets_cache_control<B>(res: &axum::http::Response<B>) -> Option<header::HeaderValue> {
+    let status = res.status();
+    if status.is_success() || status == StatusCode::NOT_MODIFIED {
+        Some(header::HeaderValue::from_static(
+            "public, max-age=31536000, immutable",
+        ))
+    } else {
+        Some(header::HeaderValue::from_static("no-store"))
+    }
+}
+
 // Router berkas statis frontend (hanya): /assets, /sw.js, dan fallback SPA.
 // Kompresi gzip dan header Cache-Control dipasang pada layanan ini saja —
 // /api, /auth, dan respons PDF kuitansi tidak dikompresi oleh layer ini.
@@ -47,7 +61,7 @@ pub fn static_files_router(dist_path: &str) -> Router<()> {
         .nest_service("/assets", ServeDir::new(format!("{}/assets", dist_path)))
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
-            header::HeaderValue::from_static("public, max-age=31536000, immutable"),
+            assets_cache_control,
         ))
         .layer(CompressionLayer::new());
 
@@ -597,6 +611,118 @@ mod tests {
                 .get("cache-control")
                 .and_then(|v| v.to_str().ok()),
             Some("no-cache")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn static_files_cache_control_hanya_untuk_respons_valid() {
+        let dir = std::env::temp_dir().join(format!(
+            "vk-static-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("waktu sistem gagal dibaca")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("assets")).expect("gagal membuat direktori aset uji");
+        let asset_content = "console.log('app-abc123 dummy payload ');\n".repeat(500);
+        std::fs::write(dir.join("assets").join("app-abc123.js"), &asset_content)
+            .expect("gagal menulis aset palsu");
+
+        let router = static_files_router(dir.to_str().expect("path direktori tidak valid"));
+
+        // 1) Aset tidak ada -> 404 dan no-store (bukan immutable).
+        let req = Request::builder()
+            .uri("/assets/tidak-ada.js")
+            .body(Body::empty())
+            .expect("gagal membangun permintaan");
+        let res = router
+            .clone()
+            .oneshot(req)
+            .await
+            .expect("gagal melayani permintaan aset tidak ada");
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let cache_control = res
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .expect("respons 404 harus memiliki cache-control");
+        assert_eq!(cache_control, "no-store");
+        assert!(!cache_control.contains("immutable"));
+
+        // 2) Aset ada -> 200 + immutable; simpan Last-Modified untuk validasi.
+        let req = Request::builder()
+            .uri("/assets/app-abc123.js")
+            .body(Body::empty())
+            .expect("gagal membangun permintaan");
+        let res = router
+            .clone()
+            .oneshot(req)
+            .await
+            .expect("gagal melayani permintaan aset");
+        assert_eq!(res.status(), StatusCode::OK);
+        let cache_control = res
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .expect("respons 200 harus memiliki cache-control");
+        assert!(cache_control.contains("immutable"));
+        let last_modified = res
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .cloned()
+            .expect("respons aset harus memiliki last-modified");
+
+        // 3) If-Modified-Since sama dengan Last-Modified -> 304 + immutable.
+        let req = Request::builder()
+            .uri("/assets/app-abc123.js")
+            .header(header::IF_MODIFIED_SINCE, last_modified)
+            .body(Body::empty())
+            .expect("gagal membangun permintaan bersyarat");
+        let res = router
+            .clone()
+            .oneshot(req)
+            .await
+            .expect("gagal melayani permintaan bersyarat");
+        assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+        let cache_control = res
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .expect("respons 304 harus memiliki cache-control");
+        assert!(
+            cache_control.contains("immutable"),
+            "304 harus tetap immutable agar aset tidak dibuang saat validasi ulang"
+        );
+        assert!(!cache_control.contains("no-store"));
+
+        // 4) Respons terkompresi /assets harus menyertakan Vary: accept-encoding.
+        let req = Request::builder()
+            .uri("/assets/app-abc123.js")
+            .header("accept-encoding", "gzip")
+            .body(Body::empty())
+            .expect("gagal membangun permintaan terkompresi");
+        let res = router
+            .clone()
+            .oneshot(req)
+            .await
+            .expect("gagal melayani permintaan terkompresi");
+        assert_eq!(
+            res.headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let vary = res
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok())
+            .expect("respons terkompresi harus memiliki Vary");
+        assert!(
+            vary.to_ascii_lowercase().contains("accept-encoding"),
+            "Vary harus berisi accept-encoding, ditemukan: {vary}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
