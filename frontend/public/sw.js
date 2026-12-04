@@ -60,10 +60,28 @@ async function cacheFirst(request) {
   }
 }
 
+// Navigasi ke /scan: network-first dengan batas waktu 3 detik. Jika jaringan
+// tidak merespons dalam 3 detik atau gagal, gunakan salinan cache jika ada;
+// halaman offline sebagai terakhir. Cache hanya menyimpan respons GET
+// same-origin dengan status ok, sehingga /api/* dan /auth/* tidak pernah masuk.
+//
+// Chunk lama setelah deploy baru: aset Vite dinamai berhash, sehingga index.html
+// versi baru merujuk chunk baru dan chunk versi deployment lama tak lagi dirujuk.
+// Saat SW baru teraktivasi, seluruh cache versi lama dihapus (di activate di atas),
+// jadi chunk usang tidak akan pernah kembali terpakai. Halaman yang masih dikendalikan
+// SW lama tetap menggunakan chunk lama sampai tab dimuat ulang, lalu index.html
+// (Cache-Control: no-cache) diambil ulang dan SW baru mengkliem semua halaman aktif.
 async function networkFirstScan(request) {
+  const timeoutMs = 3000
+  const timeout = new Promise((_, reject) => {
+    setTimeout(
+      () => reject(new Error('jaringan tidak merespons dalam 3 detik')),
+      timeoutMs
+    )
+  })
   try {
-    const response = await fetch(request)
-    if (response.ok) {
+    const response = await Promise.race([fetch(request), timeout])
+    if (response.ok && request.method === 'GET') {
       const cache = await caches.open(CACHE_NAME)
       cache.put(request, response.clone())
     }
@@ -79,6 +97,9 @@ async function networkFirstScan(request) {
 }
 
 self.addEventListener('fetch', (event) => {
+  // Hanya tangani metode GET; permintaan lain (POST/PUT/dst.) dibiarkan ke jaringan.
+  if (event.request.method !== 'GET') return
+
   const url = new URL(event.request.url)
 
   // /api/* dan /auth/* TIDAK PERNAH di-cache dan selalu langsung ke jaringan.

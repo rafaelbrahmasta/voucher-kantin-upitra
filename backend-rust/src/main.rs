@@ -3,9 +3,12 @@ use axum::{middleware, Router};
 use std::path::Path;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
+use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 use axum::http::StatusCode;
+use axum::http::header;
 use axum::response::Response;
 use tokio::fs;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -30,6 +33,64 @@ fn mask_db_url(url: &str) -> String {
         }
     }
     url.to_string()
+}
+
+// Router berkas statis frontend (hanya): /assets, /sw.js, dan fallback SPA.
+// Kompresi gzip dan header Cache-Control dipasang pada layanan ini saja —
+// /api, /auth, dan respons PDF kuitansi tidak dikompresi oleh layer ini.
+pub fn static_files_router(dist_path: &str) -> Router<()> {
+    let index_file = format!("{}/index.html", dist_path);
+    let sw_path = format!("{}/sw.js", dist_path);
+
+    // /assets — aset berhash dari Vite: cache agresif (immutable) + gzip.
+    let assets = Router::new()
+        .nest_service("/assets", ServeDir::new(format!("{}/assets", dist_path)))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("public, max-age=31536000, immutable"),
+        ))
+        .layer(CompressionLayer::new());
+
+    // /sw.js — service worker TIDAK boleh disimpan-cache browser (no-cache)
+    // agar pembaruan segera diterima setelah deploy; respons juga dikompresi gzip.
+    let sw_js = Router::new()
+        .route(
+            "/sw.js",
+            get(move || async move {
+                match fs::read_to_string(&sw_path).await {
+                    Ok(content) => Ok(
+                        Response::builder()
+                            .header(header::CONTENT_TYPE, "application/javascript; charset=utf-8")
+                            .body(axum::body::Body::from(content))
+                            .unwrap(),
+                    ),
+                    Err(_) => Err(StatusCode::NOT_FOUND),
+                }
+            }),
+        )
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-cache"),
+        ))
+        .layer(CompressionLayer::new());
+
+    // Fallback SPA — index.html untuk semua rute UI (termasuk berkas akar
+    // seperti favicon/logo yang langsung disajikan ServeDir). Seluruh respons
+    // dari layanan ini no-cache agar index.html (SPA) tidak pernah basi;
+    // pilihan sengaja karena ServeDir + fallback adalah satu layanan tower,
+    // sehingga header berlaku seragam ke berkas akar yang disajikan langsung.
+    // Berkas akar berukuran kecil dan murah divalidasi ulang; ikon aplikasi
+    // yang diimpor via Vite terdaftar di /assets dengan nama berhash dan
+    // mendapat cache immutable di atas.
+    let spa = Router::new()
+        .fallback_service(ServeDir::new(dist_path).fallback(ServeFile::new(&index_file)))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-cache"),
+        ))
+        .layer(CompressionLayer::new());
+
+    assets.merge(sw_js).merge(spa)
 }
 
 #[tokio::main]
@@ -232,20 +293,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "frontend/dist"
     };
 
-    let index_file = format!("{}/index.html", dist_path);
 
-    // Lokasi sw.js (dicopy dari frontend/public ke dist oleh Vite).
-    let sw_path = if Path::new("frontend/dist/sw.js").exists() {
-        "frontend/dist/sw.js".to_string()
-    } else if Path::new("../frontend/dist/sw.js").exists() {
-        "../frontend/dist/sw.js".to_string()
-    } else {
-        "frontend/dist/sw.js".to_string()
-    };
-
-    // Service worker harus dikirim dengan Cache-Control: no-cache agar browser
-    // tidak menyimpan SW versi lama; gunakan rute terpisah (Sebelum fallback SPA)
-    // karena ServeDir fallback tidak memungkinkan header per-file.
 
     // ── Rute Terproteksi: Admin Super IT ──────────────────────────────
     let admin_routes = Router::new()
@@ -388,29 +436,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(employee_routes)
         .merge(mail_admin_routes)
         .nest("/api/finance", finance_routes)
-        .route(
-            "/sw.js",
-            get(move || async move {
-                let path = sw_path.clone();
-                match fs::read_to_string(&path).await {
-                    Ok(content) => Ok(
-                        Response::builder()
-                            .header(
-                                axum::http::header::CONTENT_TYPE,
-                                "application/javascript; charset=utf-8",
-                            )
-                            .header(axum::http::header::CACHE_CONTROL, "no-cache")
-                            .body(axum::body::Body::from(content))
-                            .unwrap(),
-                    ),
-                    Err(_) => Err(StatusCode::NOT_FOUND),
-                }
-            }),
-        )
-        // Static assets dari React SPA
-        .nest_service("/assets", ServeDir::new(format!("{}/assets", dist_path)))
-        // React SPA single-page routing fallback untuk semua rute UI
-        .fallback_service(ServeDir::new(dist_path).fallback(ServeFile::new(index_file)))
+        // File statis frontend (kompresi gzip + Cache-Control hanya di sini;
+        // /api, /auth, dan PDF kuitansi tidak melalui layanan ini)
+        .merge(static_files_router(dist_path).with_state(()))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state);
@@ -431,4 +459,146 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    async fn body_to_vec(res: Response) -> Vec<u8> {
+        to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("gagal membaca body respons")
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn static_files_gzip_cache_control_dan_api_tidak_terkompresi() {
+        let dir = std::env::temp_dir().join(format!(
+            "vk-static-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("waktu sistem gagal dibaca")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("assets")).expect("gagal membuat direktori aset uji");
+        let index_content = "<html>index palsu</html>";
+        let sw_content = "console.log('sw dummy payload ').repeat(100);";
+        let asset_content = "console.log('app-abc123 dummy payload ');\n".repeat(500);
+        std::fs::write(dir.join("index.html"), index_content).expect("gagal menulis index.html");
+        std::fs::write(dir.join("sw.js"), sw_content).expect("gagal menulis sw.js");
+        std::fs::write(dir.join("assets").join("app-abc123.js"), &asset_content)
+            .expect("gagal menulis aset palsu");
+
+        let router = static_files_router(dir.to_str().expect("path direktori tidak valid"));
+
+        // 1) Aset berhash dengan Accept-Encoding: gzip -> dikompresi + immutable.
+        let req = Request::builder()
+            .uri("/assets/app-abc123.js")
+            .header("accept-encoding", "gzip")
+            .body(Body::empty())
+            .expect("gagal membangun permintaan");
+        let res = router
+            .clone()
+            .oneshot(req)
+            .await
+            .expect("gagal melayani permintaan aset");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            res.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        let body = body_to_vec(res).await;
+        assert!(!body.is_empty());
+        assert!(
+            body.len() < asset_content.len(),
+            "body gzip harus lebih kecil dari isi asli"
+        );
+
+        // 2) Tanpa Accept-Encoding -> isi mentah, tanpa content-encoding.
+        let req = Request::builder()
+            .uri("/assets/app-abc123.js")
+            .body(Body::empty())
+            .expect("gagal membangun permintaan");
+        let res = router
+            .clone()
+            .oneshot(req)
+            .await
+            .expect("gagal melayani permintaan aset");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get("content-encoding"), None);
+        assert_eq!(body_to_vec(res).await, asset_content.as_bytes());
+
+        // 3) /sw.js -> no-cache (dikomenpresi diperbolehkan).
+        let req = Request::builder()
+            .uri("/sw.js")
+            .header("accept-encoding", "gzip")
+            .body(Body::empty())
+            .expect("gagal membangun permintaan");
+        let res = router
+            .clone()
+            .oneshot(req)
+            .await
+            .expect("gagal melayani permintaan sw.js");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        // 4) Fallback SPA (mis. /scan) -> index.html, no-cache.
+        let req = Request::builder()
+            .uri("/scan")
+            .body(Body::empty())
+            .expect("gagal membangun permintaan");
+        let res = router
+            .clone()
+            .oneshot(req)
+            .await
+            .expect("gagal melayani permintaan fallback");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        assert_eq!(body_to_vec(res).await, index_content.as_bytes());
+
+        // 5) /api/... tidak dikompresi oleh layer statis (di produksi rute API
+        // terdaftar sebelum layanan statis; di sini uji langsung layer statis).
+        let req = Request::builder()
+            .uri("/api/scan/me")
+            .header("accept-encoding", "gzip")
+            .body(Body::empty())
+            .expect("gagal membangun permintaan");
+        let res = router
+            .clone()
+            .oneshot(req)
+            .await
+            .expect("gagal melayani permintaan api");
+        assert_eq!(res.headers().get("content-encoding"), None);
+        assert_eq!(
+            res.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

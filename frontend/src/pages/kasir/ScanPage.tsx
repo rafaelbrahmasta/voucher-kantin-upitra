@@ -273,7 +273,6 @@ export default function ScanPage() {
 
   // Pustaka pemindai dimuat secara dinamis hanya saat kamera dibuka
   const jsqrRef = useRef<any>(null)
-  const html5QrcodeRef = useRef<any>(null)
   const [scannerLoading, setScannerLoading] = useState(false)
   const [scannerError, setScannerError] = useState<string | null>(null)
 
@@ -500,21 +499,17 @@ export default function ScanPage() {
     }
   }
 
-  // ── Muat pustaka pemindai (jsQR + html5-qrcode) saat kamera dibuka ──
+  // ── Muat pustaka pemindai (jsQR) saat kamera dibuka ──
   const loadScannerLibs = useCallback(async () => {
     if (jsqrRef.current) return
     setScannerLoading(true)
     setScannerError(null)
     try {
-      const [jsqrMod, html5Mod] = await Promise.all([
-        import('jsqr'),
-        import('html5-qrcode'),
-      ])
+      const jsqrMod = await import('jsqr')
       jsqrRef.current = jsqrMod.default ?? jsqrMod
-      html5QrcodeRef.current = html5Mod.default ?? html5Mod
     } catch {
       setScannerError(
-        'Gagal memuat pustaka pemindai QR (jaringan lambat atau tidak stabil). Periksa koneksi internet Anda, lalu klik Coba Lagi atau gunakan tombol Ketik Kode untuk memasukkan kode voucher secara manual.'
+        'Gagal memuat pustaka pemindai QR (jaringan lambat atau tidak stabil). Periksa koneksi internet Anda, lalu klik Coba Lagi, muat ulang halaman, atau gunakan tombol Ketik Kode untuk memasukkan kode voucher secara manual.'
       )
     } finally {
       setScannerLoading(false)
@@ -793,7 +788,6 @@ export default function ScanPage() {
                         onClick={() => {
                           setScannerError(null)
                           jsqrRef.current = null
-                          html5QrcodeRef.current = null
                           void loadScannerLibs()
                         }}
                         className="mt-2 inline-flex items-center gap-1 text-xs text-brand-blue underline underline-offset-4 font-semibold hover:text-brand-blue-hover cursor-pointer"

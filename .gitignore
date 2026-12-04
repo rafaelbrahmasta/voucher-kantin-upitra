@@ -6,3 +6,7 @@ node_modules/
 /backend-rust/target/
 data/*.xlsx
 data/*.csv
+
+# Simbol debug MSVC dan berkas nyasar
+*.pdb
+backend-rust/NONE
