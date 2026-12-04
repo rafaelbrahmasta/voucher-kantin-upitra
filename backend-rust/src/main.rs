@@ -14,6 +14,7 @@ use tokio::fs;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use voucher_kantin_backend::config;
+use voucher_kantin_backend::csrf;
 use voucher_kantin_backend::db;
 use voucher_kantin_backend::mail;
 use voucher_kantin_backend::mail_worker;
@@ -118,6 +119,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cfg = config::Config::from_env().map_err(|e| format!("Konfigurasi gagal: {}", e))?;
+
+    if cfg.env != "dev" && cfg.cookie_secure == Some(false) {
+        tracing::warn!(
+            "⚠️ COOKIE_SECURE=false di APP_ENV={}: cookie sesi dikirim TANPA atribut Secure. \
+             Ini kurang aman dan hanya boleh dipakai untuk pilot http://IP-KAMPUS di jaringan kampus tertutup.",
+            cfg.env
+        );
+    }
+    if cfg.env != "dev" && cfg.tenant_cookie_cross_site && cfg.cookie_secure == Some(false) {
+        tracing::warn!(
+            "TENANT_COOKIE_CROSS_SITE=true memaksa tenant_sess SameSite=None;Secure, \
+             sehingga COOKIE_SECURE=false tidak berlaku untuk cookie tenant."
+        );
+    }
+    if !cfg.allow_password_login {
+        tracing::info!(
+            "🔒 Login kata sandi dinonaktifkan (ALLOW_PASSWORD_LOGIN=false). Gunakan Microsoft SSO."
+        );
+    } else if cfg.env != "dev" {
+        tracing::warn!(
+            "⚠️ ALLOW_PASSWORD_LOGIN masih aktif di non-dev. TODO: matikan sebelum pilot produksi \
+             setelah izin Admin IT dan MFA Microsoft siap."
+        );
+    }
+
     tracing::info!(
         "Menghubungkan ke database PostgreSQL: {}",
         mask_db_url(&cfg.database_url)
@@ -260,26 +286,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rate_limiter_login: RateLimiter::new(5, 60), // Maksimal 5 percobaan login salah per menit
     });
 
-    // CORS: Whitelist eksplisit — TIDAK mirror_request + allow_credentials
-    // Hanya origin yang terdaftar yang boleh kirim cookie ke API
-    let mut allowed_origins: Vec<axum::http::HeaderValue> = vec![
-        "http://localhost:3000".parse().unwrap(),
-        "http://localhost:8080".parse().unwrap(),
-        "http://127.0.0.1:8080".parse().unwrap(),
-        "http://127.0.0.1:3000".parse().unwrap(),
-    ];
-
-    // Tambahkan ALLOWED_ORIGINS dari .env jika ada (pisahkan dengan koma)
-    if let Some(extra) = voucher_kantin_backend::config::get_allowed_origins() {
-        for origin in extra.split(',') {
-            let o = origin.trim();
-            if !o.is_empty() {
-                if let Ok(hv) = o.parse::<axum::http::HeaderValue>() {
-                    allowed_origins.push(hv);
-                }
-            }
-        }
-    }
+    // CORS: Whitelist eksplisit — TIDAK mirror_request + allow_credentials.
+    // Sumber daftar origin yang sama juga dipakai middleware CSRF (csrf::allowed_origins).
+    let allowed_origins: Vec<axum::http::HeaderValue> = csrf::allowed_origins()
+        .iter()
+        .filter_map(|origin| origin.parse().ok())
+        .collect();
 
     let cors = CorsLayer::new()
         .allow_methods([
@@ -400,19 +412,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             routes::auth::finance_auth_middleware,
         ));
 
-    let app = Router::new()
-        // Health check
-        .route("/healthz", get(|| async { "ok" }))
+    // Seluruh rute API (termasuk auth, employees, payout, scan) melewati
+    // middleware CSRF. Layer ini berada di luar route_layer autentikasi,
+    // sehingga pemeriksaan Origin/Referer berjalan SEBELUM cek sesi.
+    // Layanan file statis sengaja TIDAK memakai layer ini.
+    let api_routes = Router::new()
         // Auth API publik
         .route("/api/auth/me", get(routes::auth::handle_auth_me))
         .route("/api/auth/login", post(routes::auth::handle_auth_login))
         .route("/api/auth/logout", post(routes::auth::handle_auth_logout))
-        // Microsoft OAuth 2.0 SSO
-        .route("/auth/microsoft", get(routes::auth::handle_microsoft_login))
-        .route(
-            "/auth/microsoft/callback",
-            get(routes::auth::handle_microsoft_callback),
-        )
+        // Microsoft OAuth 2.0 SSO (GET — tidak terpengaruh CSRF)
         .route(
             "/api/auth/microsoft",
             get(routes::auth::handle_microsoft_login),
@@ -450,6 +459,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(employee_routes)
         .merge(mail_admin_routes)
         .nest("/api/finance", finance_routes)
+        .route_layer(middleware::from_fn(csrf::csrf_middleware));
+
+    let app = Router::new()
+        // Health check (tanpa CSRF)
+        .route("/healthz", get(|| async { "ok" }))
+        // Microsoft OAuth 2.0 SSO (GET — tidak terpengaruh CSRF)
+        .route("/auth/microsoft", get(routes::auth::handle_microsoft_login))
+        .route(
+            "/auth/microsoft/callback",
+            get(routes::auth::handle_microsoft_callback),
+        )
+        .merge(api_routes)
         // File statis frontend (kompresi gzip + Cache-Control hanya di sini;
         // /api, /auth, dan PDF kuitansi tidak melalui layanan ini)
         .merge(static_files_router(dist_path).with_state(()))

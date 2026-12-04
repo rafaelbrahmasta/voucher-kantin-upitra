@@ -1,12 +1,11 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
-use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use axum_extra::extract::cookie::CookieJar;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::sync::Arc;
-use time::Duration as TimeDuration;
 
 use crate::crypto::{self, TenantSession};
 use crate::models::{OrderLineIn, ScanResult, TodayData};
@@ -123,21 +122,10 @@ pub async fn handle_scan_pair(
                 version: ver,
             };
             let token = crypto::encode_tenant_session(&state.config.qr_key, &sess, exp_unix);
-
-            let is_https = state.config.env != "dev";
-            let mut cookie_builder = Cookie::build((TENANT_COOKIE, token))
-                .path("/")
-                .http_only(true)
-                .max_age(TimeDuration::days(30));
-
-            if is_https {
-                cookie_builder = cookie_builder.same_site(SameSite::None).secure(true);
-            } else {
-                cookie_builder = cookie_builder.same_site(SameSite::Lax).secure(false);
-            }
+            let cookie_builder = crate::cookies::build_tenant_session_cookie(&state.config, token);
 
             return Ok((
-                jar.add(cookie_builder.build()),
+                jar.add(cookie_builder),
                 Json(PairResponse {
                     ok: true,
                     tenant_id: Some(t_id),
@@ -171,18 +159,7 @@ pub async fn handle_scan_pair(
                 version: ver,
             };
             let token = crypto::encode_tenant_session(&state.config.qr_key, &sess, exp_unix);
-
-            let is_https = state.config.env != "dev";
-            let mut cookie_builder = Cookie::build((TENANT_COOKIE, token))
-                .path("/")
-                .http_only(true)
-                .max_age(TimeDuration::days(30));
-
-            if is_https {
-                cookie_builder = cookie_builder.same_site(SameSite::None).secure(true);
-            } else {
-                cookie_builder = cookie_builder.same_site(SameSite::Lax).secure(false);
-            }
+            let cookie_builder = crate::cookies::build_tenant_session_cookie(&state.config, token);
 
             let tenant_name = match crate::db::get_tenant(&state.pool, t_id).await {
                 Ok(Some(t)) => t.name,
@@ -190,7 +167,7 @@ pub async fn handle_scan_pair(
             };
 
             Ok((
-                jar.add(cookie_builder.build()),
+                jar.add(cookie_builder),
                 Json(PairResponse {
                     ok: true,
                     tenant_id: Some(t_id),
@@ -240,13 +217,11 @@ pub async fn handle_scan_tenants(State(state): State<Arc<AppState>>) -> Json<ser
 
 /// Logout kasir — hapus cookie tenant_sess
 /// Frontend memanggil POST /keluar atau POST /api/scan/logout
-pub async fn handle_scan_logout(jar: CookieJar) -> (CookieJar, Json<serde_json::Value>) {
-    let clear = Cookie::build((TENANT_COOKIE, ""))
-        .path("/")
-        .http_only(true)
-        .max_age(TimeDuration::seconds(-1))
-        .same_site(SameSite::Lax)
-        .build();
+pub async fn handle_scan_logout(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+) -> (CookieJar, Json<serde_json::Value>) {
+    let clear = crate::cookies::clear_tenant_session_cookie(&state.config);
     (jar.add(clear), Json(serde_json::json!({ "ok": true })))
 }
 

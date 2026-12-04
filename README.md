@@ -200,6 +200,56 @@ Panduan backup, dekripsi, dan restore ada di [docs/BACKUP_RESTORE.md](docs/BACKU
 
 ---
 
+## 🔐 Cookie Sesi, CORS/CSRF, dan Login Microsoft
+
+### Cookie sesi (`admin_sess`, `finance_sess`, `tenant_sess`)
+
+- Semua cookie sesi bersifat `HttpOnly`, `Path=/`, dan memakai satu aturan `Secure` yang sama:
+  - **`APP_ENV=dev`**: tanpa `Secure` (mendukung localhost/Vite).
+  - **Non-dev**: `Secure=true` secara default.
+- `SameSite`:
+  - `admin_sess`/`finance_sess` mengikuti `COOKIE_SAMESITE` (`strict` atau `lax`).
+  - `tenant_sess` di dev selalu `Lax`.
+  - `tenant_sess` di non-dev mengikuti `COOKIE_SAMESITE`, **kecuali** `TENANT_COOKIE_CROSS_SITE=true` yang membuatnya `SameSite=None;Secure`.
+- `TENANT_COOKIE_CROSS_SITE=true` **hanya** diperlukan bila frontend dan backend di-deploy di domain berbeda (mis. `VITE_API_URL` ke domain lain). Untuk akses same-origin `http://IP-KAMPUS:8080`, biarkan `false`.
+- Cookie hapus saat logout memakai atribut yang sama dengan cookie yang dibuat, sehingga terhapus dengan benar di browser.
+
+### Pilot lewat `http://IP-KAMPUS:8080` (tanpa HTTPS)
+
+Cookie ber-atribut `Secure` **tidak** disimpan browser pada `http://`. Untuk pilot di jaringan kampus tertutup:
+
+```env
+APP_ENV=production
+COOKIE_SECURE=false
+```
+
+Server akan mencatat **peringatan** saat start. Ini **kurang aman** (cookie sesi dapat terkirim lewat HTTP) dan hanya boleh dipakai di jaringan kampus tertutup. Jangan gunakan `COOKIE_SECURE=false` di internet publik; gunakan HTTPS/reverse proxy.
+
+Akses pengembangan dari localhost (`http://localhost:5173`, `http://localhost:3000`, `http://127.0.0.1:...`) tetap diizinkan oleh whitelist CORS/CSRF bawaan. Tambahkan origin lain melalui `ALLOWED_ORIGINS` (dipisah koma).
+
+### Proteksi CSRF (Origin/Referer)
+
+- Untuk `POST`, `PUT`, `PATCH`, `DELETE`, backend memeriksa `Origin`; bila tidak ada, memeriksa `Referer`.
+- Nilai harus ada di whitelist yang sama dengan CORS (localhost bawaan + `ALLOWED_ORIGINS`) **atau** sama dengan `Host` permintaan (same-origin, termasuk port).
+- Bila `Origin` dan `Referer` sama-sama tidak ada, request state-changing ditolak `403` — kecuali endpoint awal tanpa sesi yang didokumentasikan di kode: `POST /api/auth/login` dan `POST /api/scan/pair`. Untuk endpoint tersebut, jika `Origin`/`Referer` **ada**, tetap wajib lolos whitelist.
+- `GET`/`HEAD`/`OPTIONS` serta `/healthz` dan alur Microsoft OAuth (GET) tidak terpengaruh.
+- Pemeriksaan Origin berjalan **sebelum** autentikasi sesi, sehingga request dengan Origin asing tetap mendapat `403` walau tanpa sesi.
+- Tidak dipakai double-submit token / `X-CSRF-Token`: kombinasi cookie `SameSite` + pemeriksaan Origin/Referer sudah memadai untuk aplikasi ini dan menghindari kompleksitas tambahan di frontend.
+
+### Login Microsoft (OAuth 2.0 + PKCE)
+
+- `GET /auth/microsoft` membuat `code_verifier` acak kriptografis (43–128 karakter RFC 7636), mengirim `code_challenge` S256 pada URL otorisasi, dan menyimpan verifier di cookie `HttpOnly` berumur pendek.
+- Callback menukar `code` beserta `code_verifier`. Bila cookie verifier tidak ada, login ditolak dengan pesan umum dan dicatat ke `audit_log` (`MICROSOFT_LOGIN_FAILED`).
+- Validasi yang sudah ada (state, domain email, `tid`, resolusi role/redirect) tetap berlaku.
+
+### Menonaktifkan login kata sandi
+
+`ALLOW_PASSWORD_LOGIN` secara default `true` di `APP_ENV=dev` dan `false` di non-dev. Bila `false`, endpoint login password admin/finance menolak lebih awal dengan pesan umum tanpa memverifikasi password (lockout 5x gagal & sliding expiry tidak berubah). Frontend menampilkan arahan untuk memakai Microsoft SSO.
+
+> **TODO:** matikan `ALLOW_PASSWORD_LOGIN` sebelum pilot produksi setelah izin Admin IT dan MFA Microsoft siap. Login kasir memakai kode pairing perangkat, bukan password, sehingga tidak dipengaruhi flag ini.
+
+---
+
 ## 🧪 Menjalankan Pengujian (Unit & Integration Tests)
 
 ### Unit Tests

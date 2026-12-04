@@ -22,6 +22,23 @@ pub fn generate_token() -> String {
     B64.encode(bytes)
 }
 
+// ── PKCE (RFC 7636) untuk Microsoft OAuth ─────────────────────────
+
+/// Verifier acak kriptografis 43 karakter (base64url tanpa padding dari 32 byte),
+/// seluruhnya memakai karakter unreserved RFC 7636 `[A-Za-z0-9-._~]`.
+pub fn generate_pkce_verifier() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    B64.encode(bytes)
+}
+
+/// code_challenge = base64url-tanpa-padding(SHA-256(verifier)).
+pub fn pkce_s256_challenge(verifier: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(verifier.as_bytes());
+    B64.encode(hasher.finalize())
+}
+
 pub fn sign_token(key: &[u8], tok: &str) -> [u8; SIG_BYTES] {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC can take any key size");
     mac.update(tok.as_bytes());
@@ -440,6 +457,38 @@ mod tests {
         assert!(verify_password(raw, &hash));
         assert!(!verify_password("PasswordSalah", &hash));
         assert!(!verify_password(raw, "plain:RahasiaKuat#2026"));
+    }
+
+    #[test]
+    fn test_pkce_verifier_length_and_characters() {
+        for _ in 0..64 {
+            let verifier = generate_pkce_verifier();
+            assert!(
+                (43..=128).contains(&verifier.len()),
+                "panjang verifier tidak valid: {}",
+                verifier.len()
+            );
+            assert!(verifier
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~')));
+        }
+    }
+
+    #[test]
+    fn test_pkce_challenge_is_deterministic() {
+        let verifier = generate_pkce_verifier();
+        let first = pkce_s256_challenge(&verifier);
+        let second = pkce_s256_challenge(&verifier);
+        assert_eq!(first, second);
+        assert!(!first.contains('='));
+        assert_ne!(first, pkce_s256_challenge(&format!("{}x", verifier)));
+    }
+
+    #[test]
+    fn test_pkce_rfc7636_appendix_b_vector() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        assert_eq!(pkce_s256_challenge(verifier), expected);
     }
 }
 

@@ -24,7 +24,14 @@ export default function FinanceLoginPage() {
       await api.auth.login('finance', username, password)
       navigate('/finance')
     } catch (err: any) {
-      setError(err.message || 'Gagal masuk sebagai Biro Keuangan')
+      const message = err?.message || ''
+      if (err?.status === 403 && /kata sandi.*dinonaktifkan/i.test(message)) {
+        setError(
+          'Login kata sandi sedang dinonaktifkan. Silakan gunakan tombol "Masuk dengan Akun Microsoft UPITRA" di bawah.'
+        )
+      } else {
+        setError(message || 'Gagal masuk sebagai Biro Keuangan')
+      }
     } finally {
       setLoading(false)
     }

@@ -83,6 +83,9 @@ async fn get_test_pool_and_cfg() -> (PgPool, Config) {
         dev_tenant_id: 1,
         dev_user_id: 1,
         cookie_samesite: "strict".to_string(),
+        cookie_secure: None,
+        tenant_cookie_cross_site: false,
+        allow_password_login: true,
         voucher_auto_issue_enabled: false,
         mail_provider: "dry_run".to_string(),
         mail_sender: Some("test@upitra.ac.id".to_string()),
@@ -4577,6 +4580,135 @@ async fn test_auth_cookie_samesite_and_secure_attributes() -> Result<(), Box<dyn
 
     let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
         .bind(&[admin_id, finance_id])
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Item 4: ALLOW_PASSWORD_LOGIN=false menolak login password lebih awal tanpa
+// verifikasi kredensial; saat true login normal tetap berfungsi.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_allow_password_login_disabled_rejects_without_verification(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::routing::post;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::auth;
+    use voucher_kantin_backend::AppState;
+
+    let (pool, base_cfg) = get_test_pool_and_cfg().await;
+    db::ensure_user_lockout_migrations(&pool).await?;
+
+    let uid = unique_id();
+    let username = format!("pwgate_admin_{}", uid);
+    let password_ok = "PwGate#2026";
+    let password_hash = crypto::hash_password(password_ok)?;
+
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) \
+         VALUES ('admin'::user_role, $1, $2, 'PwGate Admin', true) RETURNING id",
+    )
+    .bind(&username)
+    .bind(&password_hash)
+    .fetch_one(&pool)
+    .await?;
+
+    fn make_app(pool: PgPool, mut cfg: Config, allow_password_login: bool) -> axum::Router {
+        cfg.env = "dev".to_string();
+        cfg.allow_password_login = allow_password_login;
+        let state = Arc::new(AppState {
+            pool,
+            config: cfg,
+            rate_limiter_code: RateLimiter::new(8, 60),
+            rate_limiter_short_code: RateLimiter::new(10, 60),
+            rate_limiter_pair: RateLimiter::new(8, 60),
+            rate_limiter_login: RateLimiter::new(50, 60),
+        });
+        axum::Router::new()
+            .route("/api/auth/login", post(auth::handle_auth_login))
+            .with_state(state)
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    // 1. Dinonaktifkan: password benar sekalipun ditolak 403 tanpa Set-Cookie.
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = make_app(pool.clone(), base_cfg.clone(), false);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let res = client
+            .post(format!("http://{}/api/auth/login", addr))
+            .json(&serde_json::json!({
+                "role": "admin",
+                "email": username,
+                "password": password_ok,
+            }))
+            .send()
+            .await?;
+        assert_eq!(res.status(), reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(
+            res.headers()
+                .get_all(reqwest::header::SET_COOKIE)
+                .iter()
+                .count(),
+            0,
+            "login yang dinonaktifkan tidak boleh menerbitkan cookie sesi"
+        );
+        let body: serde_json::Value = res.json().await?;
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                .contains("dinonaktifkan"),
+            "pesan harus menjelaskan fitur dinonaktifkan: {}",
+            body["error"]
+        );
+
+        srv.abort();
+    }
+
+    // 2. Diaktifkan kembali: password benar diterima dan cookie diterbitkan.
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = make_app(pool.clone(), base_cfg.clone(), true);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let res = client
+            .post(format!("http://{}/api/auth/login", addr))
+            .json(&serde_json::json!({
+                "role": "admin",
+                "email": username,
+                "password": password_ok,
+            }))
+            .send()
+            .await?;
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let has_admin_cookie = res
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.starts_with("admin_sess="));
+        assert!(has_admin_cookie, "login aktif harus menerbitkan admin_sess");
+
+        srv.abort();
+    }
+
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
         .execute(&pool)
         .await;
 

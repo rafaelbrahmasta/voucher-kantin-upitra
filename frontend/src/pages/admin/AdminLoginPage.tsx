@@ -24,7 +24,14 @@ export default function AdminLoginPage() {
       await api.auth.login('admin', username, password)
       navigate('/admin')
     } catch (err: any) {
-      setError(err.message || 'Gagal masuk sebagai Admin Super IT')
+      const message = err?.message || ''
+      if (err?.status === 403 && /kata sandi.*dinonaktifkan/i.test(message)) {
+        setError(
+          'Login kata sandi sedang dinonaktifkan. Silakan gunakan tombol "Masuk dengan Akun Microsoft UPITRA" di bawah.'
+        )
+      } else {
+        setError(message || 'Gagal masuk sebagai Admin Super IT')
+      }
     } finally {
       setLoading(false)
     }

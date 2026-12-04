@@ -11,14 +11,8 @@ use crate::crypto::{self, AdminSession};
 use crate::AppState;
 const SLIDING_IDLE_SECS: i64 = 15 * 60;
 const ABSOLUTE_MAX_SECS: i64 = 8 * 3600;
-
-fn parse_same_site(val: &str) -> SameSite {
-    if val.eq_ignore_ascii_case("lax") {
-        SameSite::Lax
-    } else {
-        SameSite::Strict
-    }
-}
+const OAUTH_STATE_COOKIE: &str = "oauth_state";
+const OAUTH_VERIFIER_COOKIE: &str = "pkce_verifier";
 
 /// Helper: buat cookie sesi admin/finance (HttpOnly, SameSite=Strict/Lax, Secure hanya non-dev, Max-Age dibatasi sisa waktu)
 fn make_auth_cookie<'c>(
@@ -46,9 +40,9 @@ fn build_initial_session_cookie<'c>(
     let abs_exp_unix = now_unix + ABSOLUTE_MAX_SECS;
     let exp_unix = (now_unix + SLIDING_IDLE_SECS).min(abs_exp_unix);
     let token = crypto::encode_admin_session_with_abs(&config.qr_key, sess, exp_unix, abs_exp_unix);
-    let is_https = config.env != "dev";
-    let same_site = parse_same_site(&config.cookie_samesite);
-    make_auth_cookie(cookie_name, token, is_https, same_site, exp_unix - now_unix)
+    let secure = crate::cookies::session_cookie_secure(config);
+    let same_site = crate::cookies::session_cookie_same_site(config);
+    make_auth_cookie(cookie_name, token, secure, same_site, exp_unix - now_unix)
 }
 
 fn is_polling_request(req: &axum::extract::Request) -> bool {
@@ -87,9 +81,9 @@ fn attach_sliding_cookie(
         new_exp_unix,
         decoded.abs_exp_unix,
     );
-    let is_https = config.env != "dev";
-    let same_site = parse_same_site(&config.cookie_samesite);
-    let cookie = make_auth_cookie(cookie_name, token, is_https, same_site, max_age_secs);
+    let secure = crate::cookies::session_cookie_secure(config);
+    let same_site = crate::cookies::session_cookie_same_site(config);
+    let cookie = make_auth_cookie(cookie_name, token, secure, same_site, max_age_secs);
     if let Ok(val) = axum::http::HeaderValue::from_str(&cookie.to_string()) {
         headers.append(axum::http::header::SET_COOKIE, val);
     }
@@ -106,7 +100,7 @@ fn make_clear_cookie<'c>(name: &'c str, is_https: bool, same_site: SameSite) -> 
 }
 
 fn make_oauth_state_cookie<'c>(value: String, is_https: bool) -> Cookie<'c> {
-    Cookie::build(("oauth_state", value))
+    Cookie::build((OAUTH_STATE_COOKIE, value))
         .path("/")
         .http_only(true)
         .max_age(Duration::seconds(600))
@@ -116,7 +110,27 @@ fn make_oauth_state_cookie<'c>(value: String, is_https: bool) -> Cookie<'c> {
 }
 
 fn make_clear_oauth_state_cookie<'c>(is_https: bool) -> Cookie<'c> {
-    Cookie::build(("oauth_state", ""))
+    Cookie::build((OAUTH_STATE_COOKIE, ""))
+        .path("/")
+        .http_only(true)
+        .max_age(Duration::seconds(-1))
+        .same_site(SameSite::Lax)
+        .secure(is_https)
+        .build()
+}
+
+fn make_pkce_verifier_cookie<'c>(value: String, is_https: bool) -> Cookie<'c> {
+    Cookie::build((OAUTH_VERIFIER_COOKIE, value))
+        .path("/")
+        .http_only(true)
+        .max_age(Duration::seconds(600))
+        .same_site(SameSite::Lax)
+        .secure(is_https)
+        .build()
+}
+
+fn make_clear_pkce_verifier_cookie<'c>(is_https: bool) -> Cookie<'c> {
+    Cookie::build((OAUTH_VERIFIER_COOKIE, ""))
         .path("/")
         .http_only(true)
         .max_age(Duration::seconds(-1))
@@ -270,6 +284,24 @@ pub async fn handle_auth_login(
         ));
     }
 
+    // TODO: matikan login kata sandi (ALLOW_PASSWORD_LOGIN=false) sebelum pilot
+    // produksi setelah izin Admin IT dan MFA Microsoft siap. Saat nonaktif kami
+    // menolak lebih awal tanpa menyentuh verifikasi password/lockout.
+    if !state.config.allow_password_login {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(LoginResponse {
+                ok: false,
+                role: payload.role,
+                display_name: String::new(),
+                error: Some(
+                    "Login dengan kata sandi dinonaktifkan demi keamanan. Silakan masuk menggunakan Microsoft SSO (akun UPITRA)."
+                        .to_string(),
+                ),
+            }),
+        ));
+    }
+
     let identifier = payload.email.as_deref().unwrap_or("").trim();
     let password = payload.password.as_deref().unwrap_or("").trim();
 
@@ -339,8 +371,8 @@ pub async fn handle_auth_login(
         role: role.to_string(),
     };
 
-    let is_https = state.config.env != "dev";
-    let same_site = parse_same_site(&state.config.cookie_samesite);
+    let secure = crate::cookies::session_cookie_secure(&state.config);
+    let same_site = crate::cookies::session_cookie_same_site(&state.config);
     let updated_jar = jar
         .add(build_initial_session_cookie(
             &state.config,
@@ -348,7 +380,7 @@ pub async fn handle_auth_login(
             &sess,
             now_unix,
         ))
-        .add(make_clear_cookie(opposing_cookie, is_https, same_site));
+        .add(make_clear_cookie(opposing_cookie, secure, same_site));
 
     Ok((
         updated_jar,
@@ -461,11 +493,11 @@ pub async fn handle_auth_logout(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
 ) -> (CookieJar, Json<serde_json::Value>) {
-    let is_https = state.config.env != "dev";
-    let same_site = parse_same_site(&state.config.cookie_samesite);
+    let secure = crate::cookies::session_cookie_secure(&state.config);
+    let same_site = crate::cookies::session_cookie_same_site(&state.config);
     let updated_jar = jar
-        .add(make_clear_cookie(ADMIN_COOKIE, is_https, same_site))
-        .add(make_clear_cookie(FINANCE_COOKIE, is_https, same_site));
+        .add(make_clear_cookie(ADMIN_COOKIE, secure, same_site))
+        .add(make_clear_cookie(FINANCE_COOKIE, secure, same_site));
     (updated_jar, Json(serde_json::json!({ "ok": true })))
 }
 
@@ -533,6 +565,8 @@ pub async fn handle_microsoft_login(
     ))?;
     let nonce = crypto::generate_token();
     let state_param = format!("{}:{}", role, nonce);
+    let code_verifier = crypto::generate_pkce_verifier();
+    let code_challenge = crypto::pkce_s256_challenge(&code_verifier);
 
     let host = req
         .headers()
@@ -566,13 +600,16 @@ pub async fn handle_microsoft_login(
         .append_pair("redirect_uri", &redirect_uri)
         .append_pair("response_mode", "query")
         .append_pair("scope", "openid profile email User.Read")
-        .append_pair("state", &state_param);
+        .append_pair("state", &state_param)
+        .append_pair("code_challenge", &code_challenge)
+        .append_pair("code_challenge_method", "S256");
 
-    let is_https = state.config.env != "dev";
-    let state_cookie = make_oauth_state_cookie(state_param, is_https);
+    let secure = crate::cookies::session_cookie_secure(&state.config);
+    let state_cookie = make_oauth_state_cookie(state_param, secure);
+    let verifier_cookie = make_pkce_verifier_cookie(code_verifier, secure);
 
     Ok((
-        jar.add(state_cookie),
+        jar.add(state_cookie).add(verifier_cookie),
         axum::response::Redirect::temporary(auth_url.as_str()),
     ))
 }
@@ -591,6 +628,8 @@ pub async fn handle_microsoft_callback(
     Query(query): Query<MicrosoftCallbackQuery>,
     req: axum::extract::Request,
 ) -> Result<(CookieJar, axum::response::Redirect), (StatusCode, String)> {
+    let client_ip = get_client_ip(req.headers());
+
     if let Some(err) = query.error {
         let desc = query.error_description.unwrap_or_default();
         return Err((
@@ -606,12 +645,38 @@ pub async fn handle_microsoft_callback(
 
     // Validasi CSRF state token
     let query_state = query.state.as_deref().unwrap_or("");
-    let expected_state = jar.get("oauth_state").map(|c| c.value()).unwrap_or("");
+    let expected_state = jar
+        .get(OAUTH_STATE_COOKIE)
+        .map(|c| c.value())
+        .unwrap_or("");
     if expected_state.is_empty() || query_state != expected_state {
         return Err((
             StatusCode::BAD_REQUEST,
             "Sesi login Microsoft tidak valid atau CSRF token kedaluwarsa. Silakan ulangi login."
                 .to_string(),
+        ));
+    }
+
+    // PKCE: verifier harus ada dan cocok dengan challenge yang dikirim saat login.
+    // Jika hilang, tolak dengan pesan umum (jangan bocorkan detail) + audit.
+    let code_verifier = jar
+        .get(OAUTH_VERIFIER_COOKIE)
+        .map(|c| c.value().to_string())
+        .unwrap_or_default();
+    if code_verifier.is_empty() {
+        let _ = crate::db::write_audit_log(
+            &state.pool,
+            None,
+            "MICROSOFT_LOGIN_FAILED",
+            None,
+            serde_json::json!({ "reason": "missing_pkce_verifier" }),
+            None,
+            Some(&client_ip),
+        )
+        .await;
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Sesi login Microsoft tidak valid atau kedaluwarsa. Silakan ulangi login.".to_string(),
         ));
     }
 
@@ -660,6 +725,7 @@ pub async fn handle_microsoft_callback(
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
             ("redirect_uri", redirect_uri.as_str()),
+            ("code_verifier", code_verifier.as_str()),
         ])
         .send()
         .await
@@ -835,8 +901,8 @@ pub async fn handle_microsoft_callback(
         role: role.to_string(),
     };
 
-    let is_https = state.config.env != "dev";
-    let same_site = parse_same_site(&state.config.cookie_samesite);
+    let secure = crate::cookies::session_cookie_secure(&state.config);
+    let same_site = crate::cookies::session_cookie_same_site(&state.config);
     let updated_jar = jar
         .add(build_initial_session_cookie(
             &state.config,
@@ -844,8 +910,9 @@ pub async fn handle_microsoft_callback(
             &sess,
             now_unix,
         ))
-        .add(make_clear_cookie(opposing_cookie, is_https, same_site))
-        .add(make_clear_oauth_state_cookie(is_https));
+        .add(make_clear_cookie(opposing_cookie, secure, same_site))
+        .add(make_clear_oauth_state_cookie(secure))
+        .add(make_clear_pkce_verifier_cookie(secure));
 
     Ok((
         updated_jar,
@@ -856,6 +923,7 @@ pub async fn handle_microsoft_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cookies::parse_same_site;
 
     #[test]
     fn test_auth_and_clear_cookie_attributes() {

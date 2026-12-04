@@ -13,6 +13,13 @@ pub struct Config {
     pub dev_tenant_id: i64,
     pub dev_user_id: i64,
     pub cookie_samesite: String,
+    // None = ikut default (dev: tidak Secure, non-dev: Secure).
+    pub cookie_secure: Option<bool>,
+    // Hanya untuk frontend & backend beda domain: tenant_sess menjadi SameSite=None;Secure.
+    pub tenant_cookie_cross_site: bool,
+    // TODO: matikan (false) sebelum pilot produksi setelah izin Admin IT dan
+    // MFA Microsoft siap. Default: true saat APP_ENV=dev, false saat non-dev.
+    pub allow_password_login: bool,
 
     // Pengaman penjadwal otomatis
     pub voucher_auto_issue_enabled: bool,
@@ -258,6 +265,18 @@ impl Config {
             .unwrap_or_else(|| "strict".to_string())
             .to_lowercase();
 
+        // None = default otomatis: dev tanpa Secure, non-dev dengan Secure.
+        // Set COOKIE_SECURE=false HANYA untuk pilot http://IP-KAMPUS di jaringan
+        // kampus tertutup (server akan mencatat peringatan saat start).
+        let cookie_secure =
+            get_env_val("COOKIE_SECURE").map(|v| parse_bool_env(Some(v), true));
+        let tenant_cookie_cross_site =
+            parse_bool_env(get_env_val("TENANT_COOKIE_CROSS_SITE"), false);
+        // TODO: matikan login kata sandi (ALLOW_PASSWORD_LOGIN=false) sebelum
+        // pilot produksi setelah izin Admin IT dan MFA Microsoft siap.
+        let allow_password_login =
+            parse_bool_env(get_env_val("ALLOW_PASSWORD_LOGIN"), env_mode == "dev");
+
         let voucher_auto_issue_enabled =
             parse_bool_env(get_env_val("VOUCHER_AUTO_ISSUE_ENABLED"), false);
 
@@ -328,6 +347,9 @@ impl Config {
             dev_tenant_id,
             dev_user_id,
             cookie_samesite,
+            cookie_secure,
+            tenant_cookie_cross_site,
+            allow_password_login,
             voucher_auto_issue_enabled,
             mail_provider,
             mail_sender,
@@ -360,43 +382,53 @@ impl Config {
     }
 }
 
+/// Konfigurasi minimal untuk unit test. Hanya tersedia saat `cfg(test)` agar
+/// modul lain (mis. cookies/csrf) dapat menguji aturan tanpa membaca `.env`.
+#[cfg(test)]
+pub(crate) fn test_config_for_env(env: &str) -> Config {
+    Config {
+        env: env.to_string(),
+        addr: "127.0.0.1:8080".to_string(),
+        database_url: "postgres://localhost/test".to_string(),
+        qr_key: vec![0; 32],
+        short_key: vec![0; 32],
+        dev_tenant_id: 1,
+        dev_user_id: 1,
+        cookie_samesite: "strict".to_string(),
+        cookie_secure: None,
+        tenant_cookie_cross_site: false,
+        allow_password_login: env == "dev",
+        voucher_auto_issue_enabled: false,
+        mail_provider: "dry_run".to_string(),
+        mail_sender: None,
+        mail_sender_name: "Voucher Kantin UPITRA".to_string(),
+        graph_tenant_id: None,
+        graph_client_id: None,
+        graph_client_secret: None,
+        mail_rate_per_minute: 20,
+        mail_max_attempts: 5,
+        mail_dry_run_log: true,
+        mail_helpdesk_contact: None,
+        mail_test_allowed_domains: vec![],
+        mail_outbox_retention_days: 30,
+        mail_save_to_sent_items: false,
+        smtp_host: Some("localhost".to_string()),
+        smtp_port: 1025,
+        smtp_user: None,
+        smtp_pass: None,
+        ms_tenant_id: None,
+        ms_client_id: None,
+        ms_client_secret: None,
+        ms_mail_from: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn base_test_cfg() -> Config {
-        Config {
-            env: "dev".to_string(),
-            addr: "127.0.0.1:8080".to_string(),
-            database_url: "postgres://localhost/test".to_string(),
-            qr_key: vec![0; 32],
-            short_key: vec![0; 32],
-            dev_tenant_id: 1,
-            dev_user_id: 1,
-            cookie_samesite: "strict".to_string(),
-            voucher_auto_issue_enabled: false,
-            mail_provider: "dry_run".to_string(),
-            mail_sender: None,
-            mail_sender_name: "Voucher Kantin UPITRA".to_string(),
-            graph_tenant_id: None,
-            graph_client_id: None,
-            graph_client_secret: None,
-            mail_rate_per_minute: 20,
-            mail_max_attempts: 5,
-            mail_dry_run_log: true,
-            mail_helpdesk_contact: None,
-            mail_test_allowed_domains: vec![],
-            mail_outbox_retention_days: 30,
-            mail_save_to_sent_items: false,
-            smtp_host: Some("localhost".to_string()),
-            smtp_port: 1025,
-            smtp_user: None,
-            smtp_pass: None,
-            ms_tenant_id: None,
-            ms_client_id: None,
-            ms_client_secret: None,
-            ms_mail_from: None,
-        }
+        test_config_for_env("dev")
     }
 
     #[test]
