@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react'
-import { useNavigate } from 'react-router-dom'
 import {
   QrCode,
   CheckCircle2,
@@ -224,9 +223,11 @@ function MenuPicker({
 }
 
 // ─── Halaman utama Scanner ─────────────────────────────────────────────
-export default function ScanPage() {
-  const navigate = useNavigate()
+function goToKasirLogin() {
+  window.location.assign('/scan/masuk')
+}
 
+export default function ScanPage() {
   // State autentikasi
   const [stallName, setStallName] = useState('')
   const [authLoading, setAuthLoading] = useState(true)
@@ -271,7 +272,11 @@ export default function ScanPage() {
   const rafRef = useRef<number>(0)
   const scannerRef = useRef<boolean>(false)
 
-  // Pustaka pemindai dimuat secara dinamis hanya saat kamera dibuka
+  // Prioritaskan Web BarcodeDetector API; fallback dinamis import('jsqr') hanya jika tidak tersedia
+  const barcodeDetectorRef = useRef<{
+    detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>
+  } | null>(null)
+  const detectingRef = useRef<boolean>(false)
   const jsqrRef = useRef<any>(null)
   const [scannerLoading, setScannerLoading] = useState(false)
   const [scannerError, setScannerError] = useState<string | null>(null)
@@ -301,9 +306,9 @@ export default function ScanPage() {
         loadToday()
         return
       }
-      navigate('/scan/masuk')
+      goToKasirLogin()
     } catch {
-      navigate('/scan/masuk')
+      goToKasirLogin()
     } finally {
       setAuthLoading(false)
     }
@@ -348,7 +353,7 @@ export default function ScanPage() {
       setPayoutError(null)
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        navigate('/scan/masuk')
+        goToKasirLogin()
         return
       }
       if (err instanceof ApiError && err.status === 404) {
@@ -362,7 +367,7 @@ export default function ScanPage() {
       payoutFetchingRef.current = false
       setPayoutLoaded(true)
     }
-  }, [navigate])
+  }, [])
 
   // ── Polling 3 detik hanya saat tab Pencairan aktif & terlihat ────────
   useEffect(() => {
@@ -432,7 +437,7 @@ export default function ScanPage() {
       await fetchPendingPayout()
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        navigate('/scan/masuk')
+        goToKasirLogin()
         return
       }
       if (err instanceof ApiError && err.status === 409) {
@@ -479,7 +484,7 @@ export default function ScanPage() {
       await fetchPendingPayout()
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        navigate('/scan/masuk')
+        goToKasirLogin()
         return
       }
       if (err instanceof ApiError && err.status === 409) {
@@ -499,30 +504,54 @@ export default function ScanPage() {
     }
   }
 
-  // ── Muat pustaka pemindai (jsQR) saat kamera dibuka ──
-  const loadScannerLibs = useCallback(async () => {
-    if (jsqrRef.current) return
+  // ── Muat pemindai: prioritas BarcodeDetector native, fallback dinamis jsQR ──
+  const loadJsqrFallback = useCallback(async (): Promise<boolean> => {
+    if (jsqrRef.current) return true
     setScannerLoading(true)
     setScannerError(null)
     try {
       const jsqrMod = await import('jsqr')
       jsqrRef.current = jsqrMod.default ?? jsqrMod
+      return true
     } catch {
       setScannerError(
         'Gagal memuat pustaka pemindai QR (jaringan lambat atau tidak stabil). Periksa koneksi internet Anda, lalu klik Coba Lagi, muat ulang halaman, atau gunakan tombol Ketik Kode untuk memasukkan kode voucher secara manual.'
       )
+      return false
     } finally {
       setScannerLoading(false)
     }
   }, [])
+
+  const loadScannerLibs = useCallback(async (): Promise<boolean> => {
+    if (barcodeDetectorRef.current || jsqrRef.current) return true
+
+    const NativeDetector = (window as any).BarcodeDetector
+    if (typeof NativeDetector === 'function') {
+      try {
+        const formats: string[] =
+          typeof NativeDetector.getSupportedFormats === 'function'
+            ? await NativeDetector.getSupportedFormats()
+            : ['qr_code']
+        if (formats.includes('qr_code')) {
+          barcodeDetectorRef.current = new NativeDetector({ formats: ['qr_code'] })
+          return true
+        }
+      } catch {
+        // Fallback ke jsQR jika BarcodeDetector gagal diinisialisasi
+      }
+    }
+
+    return loadJsqrFallback()
+  }, [loadJsqrFallback])
 
   // ── Inisialisasi Kamera & QR Scanner ────────────────────────────────
   const startCamera = useCallback(async () => {
     try {
       stopCamera()
       setScannerError(null)
-      await loadScannerLibs()
-      if (scannerError) {
+      const ready = await loadScannerLibs()
+      if (!ready) {
         setInputMode('manual')
         return
       }
@@ -540,10 +569,11 @@ export default function ScanPage() {
     } catch {
       setInputMode('manual')
     }
-  }, [loadScannerLibs, scannerError])
+  }, [loadScannerLibs])
 
   const stopCamera = () => {
     scannerRef.current = false
+    detectingRef.current = false
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current)
     }
@@ -553,26 +583,55 @@ export default function ScanPage() {
     }
   }
 
-  // Loop pemindaian QR menggunakan Canvas + jsQR
+  // Loop pemindaian QR: prioritaskan native BarcodeDetector, fallback ke Canvas + jsQR
   const tick = () => {
     if (!scannerRef.current) return
     const video = videoRef.current
-    const canvas = canvasRef.current
-    if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA) {
-      canvas.width = video.videoWidth
-      canvas.height = video.videoHeight
-      const ctx = canvas.getContext('2d')
-      if (ctx) {
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height)
-        const jsQR = jsqrRef.current
-        if (!jsQR) return
-        const qr = jsQR(imgData.data, imgData.width, imgData.height, {
-          inversionAttempts: 'dontInvert',
-        })
-        if (qr && qr.data) {
-          handleScanPayload(qr.data)
+    if (video && video.readyState === video.HAVE_ENOUGH_DATA) {
+      const detector = barcodeDetectorRef.current
+      if (detector) {
+        if (!detectingRef.current) {
+          detectingRef.current = true
+          detector
+            .detect(video)
+            .then((codes) => {
+              detectingRef.current = false
+              if (!scannerRef.current) return
+              const val = codes.find((c) => c.rawValue)?.rawValue
+              if (val) {
+                handleScanPayload(val)
+                return
+              }
+              rafRef.current = requestAnimationFrame(tick)
+            })
+            .catch(async () => {
+              detectingRef.current = false
+              barcodeDetectorRef.current = null
+              const ok = await loadJsqrFallback()
+              if (ok && scannerRef.current) {
+                rafRef.current = requestAnimationFrame(tick)
+              }
+            })
           return
+        }
+      } else {
+        const canvas = canvasRef.current
+        const jsQR = jsqrRef.current
+        if (canvas && jsQR) {
+          canvas.width = video.videoWidth
+          canvas.height = video.videoHeight
+          const ctx = canvas.getContext('2d')
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height)
+            const qr = jsQR(imgData.data, imgData.width, imgData.height, {
+              inversionAttempts: 'dontInvert',
+            })
+            if (qr && qr.data) {
+              handleScanPayload(qr.data)
+              return
+            }
+          }
         }
       }
     }
@@ -665,7 +724,7 @@ export default function ScanPage() {
       localStorage.removeItem('upitra_kasir_session')
       await fetch('/keluar', { method: 'POST' })
     } finally {
-      navigate('/scan/masuk')
+      goToKasirLogin()
     }
   }
 
@@ -787,8 +846,9 @@ export default function ScanPage() {
                         type="button"
                         onClick={() => {
                           setScannerError(null)
+                          barcodeDetectorRef.current = null
                           jsqrRef.current = null
-                          void loadScannerLibs()
+                          void startCamera()
                         }}
                         className="mt-2 inline-flex items-center gap-1 text-xs text-brand-blue underline underline-offset-4 font-semibold hover:text-brand-blue-hover cursor-pointer"
                       >

@@ -205,6 +205,12 @@ pub struct DecodedAdminSession {
     pub abs_exp_unix: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminSessionDecodeError {
+    Invalid,
+    Expired,
+}
+
 pub fn encode_admin_session_with_abs(
     key: &[u8],
     sess: &AdminSession,
@@ -223,32 +229,32 @@ pub fn encode_admin_session(key: &[u8], sess: &AdminSession, exp_unix: i64) -> S
     encode_admin_session_with_abs(key, sess, exp_unix, exp_unix)
 }
 
-pub fn decode_admin_session_with_meta(
+pub fn decode_admin_session_checked(
     key: &[u8],
     cookie_val: &str,
     now_unix: i64,
-) -> Option<DecodedAdminSession> {
+) -> Result<DecodedAdminSession, AdminSessionDecodeError> {
     let secret = admin_session_key(key);
-    let payload = verify_cookie_payload(&secret, cookie_val)?;
+    let payload = verify_cookie_payload(&secret, cookie_val).ok_or(AdminSessionDecodeError::Invalid)?;
     let parts: Vec<&str> = payload.split('|').collect();
     if parts.len() != 4 && parts.len() != 5 {
-        return None;
+        return Err(AdminSessionDecodeError::Invalid);
     }
-    let user_id: i64 = parts[0].parse().ok()?;
+    let user_id: i64 = parts[0].parse().map_err(|_| AdminSessionDecodeError::Invalid)?;
     let display_name = parts[1].to_string();
     let role = parts[2].to_string();
-    let exp_unix: i64 = parts[3].parse().ok()?;
+    let exp_unix: i64 = parts[3].parse().map_err(|_| AdminSessionDecodeError::Invalid)?;
     let abs_exp_unix: i64 = if parts.len() == 5 {
-        parts[4].parse().ok()?
+        parts[4].parse().map_err(|_| AdminSessionDecodeError::Invalid)?
     } else {
         exp_unix
     };
 
     if now_unix > exp_unix || now_unix > abs_exp_unix {
-        return None;
+        return Err(AdminSessionDecodeError::Expired);
     }
 
-    Some(DecodedAdminSession {
+    Ok(DecodedAdminSession {
         session: AdminSession {
             user_id,
             display_name,
@@ -257,6 +263,14 @@ pub fn decode_admin_session_with_meta(
         exp_unix,
         abs_exp_unix,
     })
+}
+
+pub fn decode_admin_session_with_meta(
+    key: &[u8],
+    cookie_val: &str,
+    now_unix: i64,
+) -> Option<DecodedAdminSession> {
+    decode_admin_session_checked(key, cookie_val, now_unix).ok()
 }
 
 pub fn decode_admin_session(key: &[u8], cookie_val: &str, now_unix: i64) -> Option<AdminSession> {

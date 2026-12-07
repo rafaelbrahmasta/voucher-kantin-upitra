@@ -6156,3 +6156,1946 @@ async fn test_payout_receipt_pdf_status_and_auth_rules(
 
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_healthz_endpoint_connected_and_disconnected_without_auth(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::healthz;
+    use voucher_kantin_backend::AppState;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+
+    // 1. Database terhubung -> HTTP 200 tanpa cookie/autentikasi
+    let state_ok = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_short_code: RateLimiter::new(10, 60),
+        rate_limiter_pair: RateLimiter::new(8, 60),
+        rate_limiter_login: RateLimiter::new(5, 60),
+    });
+    let app_ok = axum::Router::new()
+        .route("/healthz", axum::routing::get(healthz::handle_healthz))
+        .with_state(state_ok);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr_ok = listener.local_addr()?;
+    let srv_ok = tokio::spawn(async move {
+        let _ = axum::serve(listener, app_ok).await;
+    });
+
+    let client = reqwest::Client::new();
+    let res_ok = client
+        .get(format!("http://{}/healthz", addr_ok))
+        .send()
+        .await?;
+    assert_eq!(res_ok.status(), reqwest::StatusCode::OK);
+    let body_ok: serde_json::Value = res_ok.json().await?;
+    assert_eq!(body_ok["status"], "ok");
+    assert_eq!(body_ok["database"], "connected");
+    let ts = body_ok["timestamp"]
+        .as_str()
+        .expect("timestamp harus string RFC3339");
+    chrono::DateTime::parse_from_rfc3339(ts).expect("timestamp harus format RFC3339 valid");
+    srv_ok.abort();
+
+    // 2. Pool database terputus -> HTTP 503
+    let closed_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy(&cfg.database_url)?;
+    closed_pool.close().await;
+
+    let state_err = Arc::new(AppState {
+        pool: closed_pool,
+        config: cfg,
+        rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_short_code: RateLimiter::new(10, 60),
+        rate_limiter_pair: RateLimiter::new(8, 60),
+        rate_limiter_login: RateLimiter::new(5, 60),
+    });
+    let app_err = axum::Router::new()
+        .route("/healthz", axum::routing::get(healthz::handle_healthz))
+        .with_state(state_err);
+
+    let listener_err = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr_err = listener_err.local_addr()?;
+    let srv_err = tokio::spawn(async move {
+        let _ = axum::serve(listener_err, app_err).await;
+    });
+
+    let res_err = client
+        .get(format!("http://{}/healthz", addr_err))
+        .send()
+        .await?;
+    assert_eq!(res_err.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body_err: serde_json::Value = res_err.json().await?;
+    assert_eq!(body_err["status"], "error");
+    assert_eq!(body_err["database"], "disconnected");
+    assert!(!body_err["error"].as_str().unwrap_or("").is_empty());
+    srv_err.abort();
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Pembatalan manual payout pending oleh finance/admin:
+// POST /api/finance/payouts/:id/cancel
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_finance_payout_cancel_manual_rules() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::post;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::{auth, finance};
+    use voucher_kantin_backend::AppState;
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'Stan Cancel', 'Pemilik Cancel', 'BRI', '99887766', true) RETURNING id",
+    )
+    .bind(format!("Kantin Cancel {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let finance_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Petugas Cancel', true) RETURNING id",
+    )
+    .bind(format!("fin_cancel_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let admin_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin Cancel', true) RETURNING id",
+    )
+    .bind(format!("adm_cancel_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let cashier_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, tenant_id, username, password_hash, display_name, is_active) VALUES ('tenant'::user_role, $1, $2, 'x', 'Kasir Cancel', true) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(format!("kasir_cancel_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let device_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenant_devices (user_id, device_key_hash, label, approved_by) VALUES ($1, $2, 'HP Uji Cancel', $3) RETURNING id",
+    )
+    .bind(cashier_user_id)
+    .bind(format!("dev_cancel_{}", uid).as_bytes().to_vec())
+    .bind(admin_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let pending_payout_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by) VALUES ($1, $2, 15000, 'pending'::payout_status, $3) RETURNING id",
+    )
+    .bind(format!("KW-CNL-P1-{}", uid))
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let biz_date = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+    let settlement_id: i64 = sqlx::query_scalar(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, $2, 3, 15000, 'ready'::settlement_status, $3) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(biz_date)
+    .bind(pending_payout_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let confirmed_payout_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, tenant_confirmed_by, tenant_device_id, tenant_confirmed_at) VALUES ($1, $2, 10000, 'confirmed'::payout_status, $3, $4, $5, now()) RETURNING id",
+    )
+    .bind(format!("KW-CNL-C-{}", uid))
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .bind(cashier_user_id)
+    .bind(device_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let transferred_payout_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, confirmed_at) VALUES ($1, $2, 5000, 'transferred'::payout_status, $3, now()) RETURNING id",
+    )
+    .bind(format!("KW-CNL-T-{}", uid))
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(20, 60),
+        rate_limiter_short_code: RateLimiter::new(20, 60),
+        rate_limiter_pair: RateLimiter::new(20, 60),
+        rate_limiter_login: RateLimiter::new(20, 60),
+    });
+
+    let finance_routes = axum::Router::new()
+        .route(
+            "/payouts/:id/cancel",
+            post(finance::handle_finance_payout_cancel),
+        )
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::finance_auth_middleware,
+        ));
+    let app = axum::Router::new()
+        .nest("/api/finance", finance_routes)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let now_unix = Utc::now().timestamp();
+    let finance_cookie = format!(
+        "finance_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: finance_user_id,
+                display_name: "Petugas Cancel".to_string(),
+                role: "finance".to_string(),
+            },
+            now_unix + 900,
+            now_unix + 3600,
+        )
+    );
+    let admin_cookie = format!(
+        "admin_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: admin_user_id,
+                display_name: "Admin Cancel".to_string(),
+                role: "admin".to_string(),
+            },
+            now_unix + 900,
+            now_unix + 3600,
+        )
+    );
+    let tenant_cookie = format!(
+        "tenant_sess={}",
+        crypto::encode_tenant_session(
+            &cfg.qr_key,
+            &crypto::TenantSession {
+                tenant_id,
+                version: 1,
+            },
+            now_unix + 3600,
+        )
+    );
+
+    // 1. Tanpa sesi / sesi tenant -> 401
+    let r_unauth = client
+        .post(format!(
+            "http://{}/api/finance/payouts/{}/cancel",
+            addr, pending_payout_id
+        ))
+        .header(reqwest::header::COOKIE, &tenant_cookie)
+        .json(&serde_json::json!({ "reason": "Tidak boleh" }))
+        .send()
+        .await?;
+    assert_eq!(r_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Reason kosong / >500 karakter -> 400
+    let r_empty = client
+        .post(format!(
+            "http://{}/api/finance/payouts/{}/cancel",
+            addr, pending_payout_id
+        ))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .json(&serde_json::json!({ "reason": "   " }))
+        .send()
+        .await?;
+    assert_eq!(r_empty.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let r_long = client
+        .post(format!(
+            "http://{}/api/finance/payouts/{}/cancel",
+            addr, pending_payout_id
+        ))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .json(&serde_json::json!({ "reason": "x".repeat(501) }))
+        .send()
+        .await?;
+    assert_eq!(r_long.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 3. Payout confirmed dan transferred tidak bisa dibatalkan -> 409
+    for settled_id in [confirmed_payout_id, transferred_payout_id] {
+        let r_conflict = client
+            .post(format!(
+                "http://{}/api/finance/payouts/{}/cancel",
+                addr, settled_id
+            ))
+            .header(reqwest::header::COOKIE, &finance_cookie)
+            .json(&serde_json::json!({ "reason": "Salah transfer" }))
+            .send()
+            .await?;
+        assert_eq!(r_conflict.status(), reqwest::StatusCode::CONFLICT);
+    }
+
+    // 4. Payout pending berhasil dibatalkan oleh finance -> status='cancelled', settlement lepas, audit_log tercatat
+    let r_ok = client
+        .post(format!(
+            "http://{}/api/finance/payouts/{}/cancel",
+            addr, pending_payout_id
+        ))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .json(&serde_json::json!({ "reason": "Salah nominal rekening" }))
+        .send()
+        .await?;
+    assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
+    let ok_json: serde_json::Value = r_ok.json().await?;
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["status"], "cancelled");
+    assert_eq!(ok_json["releasedSettlements"], 1);
+
+    let (db_status, db_reason): (String, Option<String>) =
+        sqlx::query_as("SELECT status::text, cancelled_reason FROM payouts WHERE id = $1")
+            .bind(pending_payout_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(db_status, "cancelled");
+    assert_eq!(db_reason.as_deref(), Some("Salah nominal rekening"));
+
+    let linked_payout: Option<i64> =
+        sqlx::query_scalar("SELECT payout_id FROM settlements WHERE id = $1")
+            .bind(settlement_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(linked_payout.is_none(), "settlement harus dilepas (NULL)");
+
+    let audit_cnt: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'PAYOUT_CANCEL_MANUAL' AND user_id = $1 AND detail->>'payout_id' = $2",
+    )
+    .bind(finance_user_id)
+    .bind(pending_payout_id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audit_cnt, 1);
+
+    // 5. Payout yang sudah cancelled ditolak 409 jika dibatalkan lagi
+    let r_already_cancelled = client
+        .post(format!(
+            "http://{}/api/finance/payouts/{}/cancel",
+            addr, pending_payout_id
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .json(&serde_json::json!({ "reason": "Ulang batal" }))
+        .send()
+        .await?;
+    assert_eq!(r_already_cancelled.status(), reqwest::StatusCode::CONFLICT);
+
+    // 6. Admin juga boleh membatalkan payout pending lain (karena sebelumnya sudah dibatalkan, index unique pending bebas lagi)
+    let pending_payout_id_2: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by) VALUES ($1, $2, 15000, 'pending'::payout_status, $3) RETURNING id",
+    )
+    .bind(format!("KW-CNL-P2-{}", uid))
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let r_adm_ok = client
+        .post(format!(
+            "http://{}/api/finance/payouts/{}/cancel",
+            addr, pending_payout_id_2
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .json(&serde_json::json!({ "reason": "Dibatalkan oleh admin" }))
+        .send()
+        .await?;
+    assert_eq!(r_adm_ok.status(), reqwest::StatusCode::OK);
+
+    // 7. ID tidak ada -> 404
+    let r_missing = client
+        .post(format!("http://{}/api/finance/payouts/999999999/cancel", addr))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .json(&serde_json::json!({ "reason": "Tidak ada" }))
+        .send()
+        .await?;
+    assert_eq!(r_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    srv.abort();
+
+    // Cleanup
+    let _ = sqlx::query(
+        "DELETE FROM audit_log WHERE action = 'PAYOUT_CANCEL_MANUAL' AND user_id = ANY($1)",
+    )
+    .bind([finance_user_id, admin_user_id])
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM settlements WHERE id = $1")
+        .bind(settlement_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenant_devices WHERE id = $1")
+        .bind(device_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind([finance_user_id, admin_user_id, cashier_user_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Koreksi setelah pencairan oleh Admin Super IT:
+// POST /api/admin/payouts/:id/adjust
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_admin_payout_adjust_rules() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::post;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::{admin, auth};
+    use voucher_kantin_backend::AppState;
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'Stan Adjust', 'Pemilik Adjust', 'Mandiri', '11223344', true) RETURNING id",
+    )
+    .bind(format!("Kantin Adjust {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let finance_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Finance Adjust', true) RETURNING id",
+    )
+    .bind(format!("fin_adj_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let admin_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin Adjust', true) RETURNING id",
+    )
+    .bind(format!("adm_adj_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let cashier_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, tenant_id, username, password_hash, display_name, is_active) VALUES ('tenant'::user_role, $1, $2, 'x', 'Kasir Adjust', true) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(format!("kasir_adj_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let device_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenant_devices (user_id, device_key_hash, label, approved_by) VALUES ($1, $2, 'HP Uji Adjust', $3) RETURNING id",
+    )
+    .bind(cashier_user_id)
+    .bind(format!("dev_adj_{}", uid).as_bytes().to_vec())
+    .bind(admin_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let confirmed_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, tenant_confirmed_by, tenant_device_id, tenant_confirmed_at) VALUES ($1, $2, 20000, 'confirmed'::payout_status, $3, $4, $5, now()) RETURNING id",
+    )
+    .bind(format!("KW-ADJ-C-{}", uid))
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .bind(cashier_user_id)
+    .bind(device_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let transferred_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by) VALUES ($1, $2, 15000, 'transferred'::payout_status, $3) RETURNING id",
+    )
+    .bind(format!("KW-ADJ-T-{}", uid))
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let pending_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by) VALUES ($1, $2, 10000, 'pending'::payout_status, $3) RETURNING id",
+    )
+    .bind(format!("KW-ADJ-P-{}", uid))
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let cancelled_with_adj_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, adjustment_amount, adjustment_note, status, created_by, cancelled_reason) VALUES ($1, $2, 10000, 1000, 'Adjustment lama', 'cancelled'::payout_status, $3, 'Batal uji') RETURNING id",
+    )
+    .bind(format!("KW-ADJ-X-{}", uid))
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(20, 60),
+        rate_limiter_short_code: RateLimiter::new(20, 60),
+        rate_limiter_pair: RateLimiter::new(20, 60),
+        rate_limiter_login: RateLimiter::new(20, 60),
+    });
+
+    let admin_routes = axum::Router::new()
+        .route(
+            "/payouts/:id/adjust",
+            post(admin::handle_admin_payout_adjust),
+        )
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::admin_auth_middleware,
+        ));
+    let app = axum::Router::new()
+        .nest("/api/admin", admin_routes)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let now_unix = Utc::now().timestamp();
+    let admin_cookie = format!(
+        "admin_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: admin_user_id,
+                display_name: "Admin Adjust".to_string(),
+                role: "admin".to_string(),
+            },
+            now_unix + 900,
+            now_unix + 3600,
+        )
+    );
+    let finance_cookie = format!(
+        "finance_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: finance_user_id,
+                display_name: "Finance Adjust".to_string(),
+                role: "finance".to_string(),
+            },
+            now_unix + 900,
+            now_unix + 3600,
+        )
+    );
+
+    // 1. Finance tidak boleh memanggil adjust -> 401
+    let r_fin = client
+        .post(format!(
+            "http://{}/api/admin/payouts/{}/adjust",
+            addr, confirmed_id
+        ))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .json(&serde_json::json!({
+            "adjustment_amount": -5000,
+            "adjustment_note": "Coba finance"
+        }))
+        .send()
+        .await?;
+    assert_eq!(r_fin.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. adjustment_amount = 0 dan adjustment_note kosong -> 400
+    let r_zero = client
+        .post(format!(
+            "http://{}/api/admin/payouts/{}/adjust",
+            addr, confirmed_id
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .json(&serde_json::json!({
+            "adjustment_amount": 0,
+            "adjustment_note": "Nol"
+        }))
+        .send()
+        .await?;
+    assert_eq!(r_zero.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let r_empty_note = client
+        .post(format!(
+            "http://{}/api/admin/payouts/{}/adjust",
+            addr, confirmed_id
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .json(&serde_json::json!({
+            "adjustment_amount": -5000,
+            "adjustment_note": "   "
+        }))
+        .send()
+        .await?;
+    assert_eq!(r_empty_note.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 3. Payout pending & cancelled (termasuk yang sudah punya adjustment sebelumnya) ditolak -> 409
+    for (bad_id, expected_status) in [(pending_id, "pending"), (cancelled_with_adj_id, "cancelled")] {
+        let r_conf = client
+            .post(format!(
+                "http://{}/api/admin/payouts/{}/adjust",
+                addr, bad_id
+            ))
+            .header(reqwest::header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "adjustment_amount": 2500,
+                "adjustment_note": "Koreksi status non-confirmed"
+            }))
+            .send()
+            .await?;
+        assert_eq!(r_conf.status(), reqwest::StatusCode::CONFLICT);
+        let conf_json: serde_json::Value = r_conf.json().await?;
+        let err_msg = conf_json["error"].as_str().unwrap_or("");
+        assert!(
+            err_msg.contains("Koreksi hanya dapat dilakukan pada payout yang sudah dikonfirmasi/dicairkan")
+                && err_msg.contains(expected_status),
+            "pesan 409 tidak sesuai untuk {}: {}",
+            expected_status,
+            err_msg
+        );
+    }
+
+    // 4. Adjustment positif pertama pada payout confirmed -> 200
+    let r_pos = client
+        .post(format!(
+            "http://{}/api/admin/payouts/{}/adjust",
+            addr, confirmed_id
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .json(&serde_json::json!({
+            "adjustment_amount": 5000,
+            "adjustment_note": "Kurang transfer 1 voucher"
+        }))
+        .send()
+        .await?;
+    assert_eq!(r_pos.status(), reqwest::StatusCode::OK);
+    let pos_json: serde_json::Value = r_pos.json().await?;
+    assert_eq!(pos_json["adjustmentAmount"], 5000);
+    assert_eq!(pos_json["adjustmentAmountDelta"], 5000);
+    assert_eq!(pos_json["adjustmentNote"], "Kurang transfer 1 voucher");
+
+    // 5. Multiple adjustment: adjustment negatif kedua -> terakumulasi & separator '; '
+    let r_neg = client
+        .post(format!(
+            "http://{}/api/admin/payouts/{}/adjust",
+            addr, confirmed_id
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .json(&serde_json::json!({
+            "adjustment_amount": -2000,
+            "adjustment_note": "Koreksi scan ganda tanggal 26 Okt"
+        }))
+        .send()
+        .await?;
+    assert_eq!(r_neg.status(), reqwest::StatusCode::OK);
+    let neg_json: serde_json::Value = r_neg.json().await?;
+    assert_eq!(neg_json["adjustmentAmount"], 3000);
+    assert_eq!(neg_json["adjustmentAmountDelta"], -2000);
+    assert_eq!(
+        neg_json["adjustmentNote"],
+        "Kurang transfer 1 voucher; Koreksi scan ganda tanggal 26 Okt"
+    );
+
+    let (db_adj, db_note): (i32, Option<String>) =
+        sqlx::query_as("SELECT adjustment_amount, adjustment_note FROM payouts WHERE id = $1")
+            .bind(confirmed_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(db_adj, 3000);
+    assert_eq!(
+        db_note.as_deref(),
+        Some("Kurang transfer 1 voucher; Koreksi scan ganda tanggal 26 Okt")
+    );
+
+    let audit_rows: Vec<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT detail FROM audit_log WHERE action = 'PAYOUT_ADJUST' AND user_id = $1 AND detail->>'payout_id' = $2 ORDER BY id ASC",
+    )
+    .bind(admin_user_id)
+    .bind(confirmed_id.to_string())
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(audit_rows.len(), 2);
+    assert_eq!(audit_rows[0].0["adjustment_amount_delta"], 5000);
+    assert_eq!(audit_rows[0].0["new_total_adjustment"], 5000);
+    assert_eq!(audit_rows[1].0["adjustment_amount_delta"], -2000);
+    assert_eq!(audit_rows[1].0["new_total_adjustment"], 3000);
+
+    // 5b. Payout berstatus 'transferred' (hasil konfirmasi tenant) harus berhasil di-adjust -> 200
+    let r_trans = client
+        .post(format!(
+            "http://{}/api/admin/payouts/{}/adjust",
+            addr, transferred_id
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .json(&serde_json::json!({
+            "adjustment_amount": -5000,
+            "adjustment_note": "Koreksi pasca pencairan transferred"
+        }))
+        .send()
+        .await?;
+    assert_eq!(r_trans.status(), reqwest::StatusCode::OK);
+    let trans_json: serde_json::Value = r_trans.json().await?;
+    assert_eq!(trans_json["payoutId"], transferred_id);
+    assert_eq!(trans_json["adjustmentAmount"], -5000);
+    assert_eq!(trans_json["adjustmentAmountDelta"], -5000);
+    assert_eq!(
+        trans_json["adjustmentNote"],
+        "Koreksi pasca pencairan transferred"
+    );
+
+    let (trans_db_adj, trans_db_note): (i32, Option<String>) =
+        sqlx::query_as("SELECT adjustment_amount, adjustment_note FROM payouts WHERE id = $1")
+            .bind(transferred_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(trans_db_adj, -5000);
+    assert_eq!(
+        trans_db_note.as_deref(),
+        Some("Koreksi pasca pencairan transferred")
+    );
+
+    let trans_audit_rows: Vec<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT detail FROM audit_log WHERE action = 'PAYOUT_ADJUST' AND user_id = $1 AND detail->>'payout_id' = $2",
+    )
+    .bind(admin_user_id)
+    .bind(transferred_id.to_string())
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(trans_audit_rows.len(), 1);
+    assert_eq!(trans_audit_rows[0].0["adjustment_amount_delta"], -5000);
+    assert_eq!(trans_audit_rows[0].0["new_total_adjustment"], -5000);
+
+    // 6. ID tidak ditemukan -> 404
+    let r_missing = client
+        .post(format!("http://{}/api/admin/payouts/999999999/adjust", addr))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .json(&serde_json::json!({
+            "adjustment_amount": -1000,
+            "adjustment_note": "Tidak ada"
+        }))
+        .send()
+        .await?;
+    assert_eq!(r_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    srv.abort();
+
+    // Cleanup
+    let _ = sqlx::query(
+        "DELETE FROM audit_log WHERE action = 'PAYOUT_ADJUST' AND user_id = $1",
+    )
+    .bind(admin_user_id)
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenant_devices WHERE id = $1")
+        .bind(device_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind([finance_user_id, admin_user_id, cashier_user_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Uji integrasi GET /api/finance/cash-report.pdf (laporan kas harian PDF)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_finance_cash_report_pdf_rules() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::get;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::{auth, finance};
+    use voucher_kantin_backend::AppState;
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'Stan Kas', 'Pemilik Kas', 'BRI', '9876543210', true) RETURNING id",
+    )
+    .bind(format!("Kantin Kas {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let officer_a_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', $2, true) RETURNING id",
+    )
+    .bind(format!("fin_kas_a_{}", uid))
+    .bind(format!("Petugas Kas A {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let officer_b_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', $2, true) RETURNING id",
+    )
+    .bind(format!("fin_kas_b_{}", uid))
+    .bind(format!("Petugas Kas B {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let admin_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', $2, true) RETURNING id",
+    )
+    .bind(format!("adm_kas_{}", uid))
+    .bind(format!("Admin Kas {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let cashier_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, tenant_id, username, password_hash, display_name, is_active) VALUES ('tenant'::user_role, $1, $2, 'x', 'Kasir Kas', true) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(format!("kasir_kas_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let device_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenant_devices (user_id, device_key_hash, label, approved_by) VALUES ($1, $2, 'HP Uji Kas', $3) RETURNING id",
+    )
+    .bind(cashier_user_id)
+    .bind(format!("dev_kas_{}", uid).as_bytes().to_vec())
+    .bind(admin_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    // Target tanggal uji terisolasi: 2026-10-26 WIB.
+    // Petugas A:
+    //  1) confirmed pada 2026-10-26 17:00 WIB: amount=20000, adjustment=-5000 => 15000
+    //  2) transferred pada 2026-10-26 23:30 WIB (16:30 UTC di hari yg sama): amount=15000, adjustment=2000 => 17000
+    //  Total Petugas A: count=2, nominal=32000.
+    sqlx::query(
+        r#"
+        INSERT INTO payouts (
+            receipt_no, tenant_id, amount, adjustment_amount, adjustment_note,
+            status, created_by, tenant_confirmed_by, tenant_device_id, tenant_confirmed_at
+        )
+        VALUES ($1, $2, 20000, -5000, 'Koreksi uji A', 'confirmed'::payout_status, $3, $4, $5, '2026-10-26 17:00:00+07'::timestamptz)
+        "#,
+    )
+    .bind(format!("KW-KAS-A1-{}", uid))
+    .bind(tenant_id)
+    .bind(officer_a_id)
+    .bind(cashier_user_id)
+    .bind(device_id)
+    .execute(&pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO payouts (
+            receipt_no, tenant_id, amount, adjustment_amount, adjustment_note,
+            status, created_by, confirmed_at
+        )
+        VALUES ($1, $2, 15000, 2000, 'Kurang bayar uji A', 'transferred'::payout_status, $3, '2026-10-26 23:30:00+07'::timestamptz)
+        "#,
+    )
+    .bind(format!("KW-KAS-A2-{}", uid))
+    .bind(tenant_id)
+    .bind(officer_a_id)
+    .execute(&pool)
+    .await?;
+
+    // Petugas B:
+    //  1) transferred pada 2026-10-26 00:30 WIB (2026-10-25 17:30 UTC -> tetap 2026-10-26 WIB): amount=10000 => 10000
+    sqlx::query(
+        r#"
+        INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, confirmed_at)
+        VALUES ($1, $2, 10000, 'transferred'::payout_status, $3, '2026-10-26 00:30:00+07'::timestamptz)
+        "#,
+    )
+    .bind(format!("KW-KAS-B1-{}", uid))
+    .bind(tenant_id)
+    .bind(officer_b_id)
+    .execute(&pool)
+    .await?;
+
+    // Payout yang TIDAK boleh ikut terhitung:
+    // - status 'pending' pada 2026-10-26
+    // - status 'cancelled' pada 2026-10-26
+    // - status 'disputed' pada 2026-10-26
+    // - status 'transferred' pada tanggal berbeda (2026-10-25 WIB)
+    sqlx::query(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at) VALUES ($1, $2, 50000, 'pending'::payout_status, $3, '2026-10-26 12:00:00+07'::timestamptz)",
+    )
+    .bind(format!("KW-KAS-P-{}", uid))
+    .bind(tenant_id)
+    .bind(officer_a_id)
+    .execute(&pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at, cancelled_reason) VALUES ($1, $2, 60000, 'cancelled'::payout_status, $3, '2026-10-26 13:00:00+07'::timestamptz, 'Batal uji')",
+    )
+    .bind(format!("KW-KAS-C-{}", uid))
+    .bind(tenant_id)
+    .bind(officer_b_id)
+    .execute(&pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at, dispute_reason) VALUES ($1, $2, 70000, 'disputed'::payout_status, $3, '2026-10-26 14:00:00+07'::timestamptz, 'Sengketa uji')",
+    )
+    .bind(format!("KW-KAS-D-{}", uid))
+    .bind(tenant_id)
+    .bind(officer_b_id)
+    .execute(&pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, confirmed_at) VALUES ($1, $2, 80000, 'transferred'::payout_status, $3, '2026-10-25 18:00:00+07'::timestamptz)",
+    )
+    .bind(format!("KW-KAS-OLD-{}", uid))
+    .bind(tenant_id)
+    .bind(officer_a_id)
+    .execute(&pool)
+    .await?;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(20, 60),
+        rate_limiter_short_code: RateLimiter::new(20, 60),
+        rate_limiter_pair: RateLimiter::new(20, 60),
+        rate_limiter_login: RateLimiter::new(20, 60),
+    });
+
+    let finance_routes = axum::Router::new()
+        .route("/cash-report.pdf", get(finance::handle_finance_cash_report_pdf))
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::finance_auth_middleware,
+        ));
+
+    let app = axum::Router::new()
+        .nest("/api/finance", finance_routes)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let now_unix = Utc::now().timestamp();
+    let finance_name = format!("Petugas Kas A {}", uid);
+    let finance_cookie = format!(
+        "finance_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: officer_a_id,
+                display_name: finance_name.clone(),
+                role: "finance".to_string(),
+            },
+            now_unix + 900,
+            now_unix + 28_800,
+        )
+    );
+    let admin_cookie = format!(
+        "admin_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: admin_user_id,
+                display_name: format!("Admin Kas {}", uid),
+                role: "admin".to_string(),
+            },
+            now_unix + 900,
+            now_unix + 28_800,
+        )
+    );
+
+    // 1. Tanpa sesi -> 401 Unauthorized
+    let no_auth = client
+        .get(format!("http://{}/api/finance/cash-report.pdf?date=2026-10-26", addr))
+        .send()
+        .await?;
+    assert_eq!(no_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Format tanggal tidak valid -> 400 Bad Request
+    let bad_date = client
+        .get(format!("http://{}/api/finance/cash-report.pdf?date=26-10-2026", addr))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .send()
+        .await?;
+    assert_eq!(bad_date.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 3. Unduh laporan 2026-10-26 -> 200 PDF dengan agregasi confirmed + transferred + adjustment
+    let ok_res = client
+        .get(format!("http://{}/api/finance/cash-report.pdf?date=2026-10-26", addr))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .send()
+        .await?;
+    assert_eq!(ok_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        ok_res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/pdf")
+    );
+    assert_eq!(
+        ok_res
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"laporan-kas-2026-10-26.pdf\"")
+    );
+    assert_eq!(
+        ok_res
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let ok_bytes = ok_res.bytes().await?;
+    assert!(ok_bytes.starts_with(b"%PDF-"));
+    let ok_text = String::from_utf8_lossy(&ok_bytes);
+    assert!(ok_text.contains("Laporan Kas Harian - 26/10/2026"));
+    assert!(ok_text.contains(&format!("oleh {}", finance_name)));
+    assert!(ok_text.contains(&format!("Petugas Kas A {}", uid)));
+    assert!(ok_text.contains("Rp 32.000"));
+    assert!(ok_text.contains(&format!("Petugas Kas B {}", uid)));
+    assert!(ok_text.contains("Rp 10.000"));
+    assert!(ok_text.contains("TOTAL"));
+    assert!(ok_text.contains("Rp 42.000"));
+    assert!(ok_text.contains("Laporan ini dicocokkan dengan uang di kas kecil. Tanda tangan: ____________"));
+
+    // 4. Tanggal kosong payout (2026-10-24) memakai admin_sess -> tetap 200 PDF dengan total 0
+    let empty_res = client
+        .get(format!("http://{}/api/finance/cash-report.pdf?date=2026-10-24", addr))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .send()
+        .await?;
+    assert_eq!(empty_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        empty_res
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"laporan-kas-2026-10-24.pdf\"")
+    );
+    let empty_bytes = empty_res.bytes().await?;
+    assert!(empty_bytes.starts_with(b"%PDF-"));
+    let empty_text = String::from_utf8_lossy(&empty_bytes);
+    assert!(empty_text.contains("Laporan Kas Harian - 24/10/2026"));
+    assert!(empty_text.contains("TOTAL"));
+    assert!(empty_text.contains("Rp 0"));
+
+    // 5. Tanpa parameter date -> default hari ini WIB
+    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+    let today_wib = Utc::now().with_timezone(&wib).date_naive();
+    let today_iso = today_wib.format("%Y-%m-%d").to_string();
+    let today_dmy = today_wib.format("%d/%m/%Y").to_string();
+    let default_res = client
+        .get(format!("http://{}/api/finance/cash-report.pdf", addr))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .send()
+        .await?;
+    assert_eq!(default_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        default_res
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        Some(format!("attachment; filename=\"laporan-kas-{}.pdf\"", today_iso))
+    );
+    let default_bytes = default_res.bytes().await?;
+    assert!(default_bytes.starts_with(b"%PDF-"));
+    assert!(String::from_utf8_lossy(&default_bytes)
+        .contains(&format!("Laporan Kas Harian - {}", today_dmy)));
+
+    // 6. Audit log CASH_REPORT_DOWNLOAD tercatat lengkap
+    let audit_rows: Vec<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT detail FROM audit_log WHERE action = 'CASH_REPORT_DOWNLOAD' AND user_id = $1 AND detail->>'date' = '2026-10-26'",
+    )
+    .bind(officer_a_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(audit_rows.len(), 1);
+    assert_eq!(audit_rows[0].0["user_id"], officer_a_id);
+    assert_eq!(audit_rows[0].0["finance_name"], finance_name);
+
+    let audit_admin_rows: Vec<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT detail FROM audit_log WHERE action = 'CASH_REPORT_DOWNLOAD' AND user_id = $1 AND detail->>'date' = '2026-10-24'",
+    )
+    .bind(admin_user_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(audit_admin_rows.len(), 1);
+    assert_eq!(audit_admin_rows[0].0["user_id"], admin_user_id);
+
+    srv.abort();
+
+    // Cleanup
+    let _ = sqlx::query(
+        "DELETE FROM audit_log WHERE action = 'CASH_REPORT_DOWNLOAD' AND user_id = ANY($1)",
+    )
+    .bind([officer_a_id, admin_user_id])
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenant_devices WHERE id = $1")
+        .bind(device_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind([officer_a_id, officer_b_id, admin_user_id, cashier_user_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Uji integrasi GET /api/finance/monthly.xlsx (rekap bulanan Excel akuntansi)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_finance_monthly_xlsx_rules() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::get;
+    use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
+    use chrono::Datelike;
+    use std::io::Cursor;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::{auth, finance};
+    use voucher_kantin_backend::AppState;
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let stale_tenant_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM tenants WHERE name LIKE 'Kantin Bulanan %'",
+    )
+    .fetch_all(&pool)
+    .await?;
+    if !stale_tenant_ids.is_empty() {
+        let _ = sqlx::query("DELETE FROM settlements WHERE tenant_id = ANY($1)")
+            .bind(stale_tenant_ids.as_slice())
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = ANY($1)")
+            .bind(stale_tenant_ids.as_slice())
+            .execute(&pool)
+            .await;
+        let stale_user_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM users WHERE username LIKE 'fin_xlsx_%' OR username LIKE 'adm_xlsx_%' OR username LIKE 'kasir_xlsx_%'",
+        )
+        .fetch_all(&pool)
+        .await?;
+        let _ = sqlx::query("DELETE FROM tenant_devices WHERE user_id = ANY($1) OR approved_by = ANY($1)")
+            .bind(stale_user_ids.as_slice())
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM audit_log WHERE action = 'MONTHLY_REPORT_DOWNLOAD' AND user_id = ANY($1)")
+            .bind(stale_user_ids.as_slice())
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+            .bind(stale_user_ids.as_slice())
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM tenants WHERE id = ANY($1)")
+            .bind(stale_tenant_ids.as_slice())
+            .execute(&pool)
+            .await;
+    }
+
+    let tenant_a_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'Stan Xlsx A', 'Ibu Xlsx A', 'BCA', '111000111', true) RETURNING id",
+    )
+    .bind(format!("Kantin Bulanan A {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let tenant_b_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'Stan Xlsx B', 'Pak Xlsx B', 'Mandiri', '222000222', true) RETURNING id",
+    )
+    .bind(format!("Kantin Bulanan B {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let officer_a_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', $2, true) RETURNING id",
+    )
+    .bind(format!("fin_xlsx_a_{}", uid))
+    .bind(format!("Petugas Xlsx A {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let officer_b_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', $2, true) RETURNING id",
+    )
+    .bind(format!("fin_xlsx_b_{}", uid))
+    .bind(format!("Petugas Xlsx B {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let admin_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', $2, true) RETURNING id",
+    )
+    .bind(format!("adm_xlsx_{}", uid))
+    .bind(format!("Admin Xlsx {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let cashier_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, tenant_id, username, password_hash, display_name, is_active) VALUES ('tenant'::user_role, $1, $2, 'x', 'Kasir Xlsx', true) RETURNING id",
+    )
+    .bind(tenant_a_id)
+    .bind(format!("kasir_xlsx_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let device_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenant_devices (user_id, device_key_hash, label, approved_by) VALUES ($1, $2, 'HP Uji Xlsx', $3) RETURNING id",
+    )
+    .bind(cashier_user_id)
+    .bind(format!("dev_xlsx_{}", uid).as_bytes().to_vec())
+    .bind(admin_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    // Target bulan terisolasi: 2021-05 WIB (kosong: 2021-03 WIB)
+    // Payout 1 (Tenant A): confirmed pada 2021-05-01 00:30 WIB (UTC = 2021-04-30 17:30Z -> wajib masuk 2021-05 WIB!)
+    //   amount = 50000, adjustment = -5000 => Total Dibayar = 45000, 2 settlement (6 + 4 = 10 voucher)
+    let p1_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO payouts (
+            receipt_no, tenant_id, amount, adjustment_amount, adjustment_note,
+            status, created_by, tenant_confirmed_by, tenant_device_id, tenant_confirmed_at
+        )
+        VALUES ($1, $2, 50000, -5000, 'Koreksi scan ganda', 'confirmed'::payout_status, $3, $4, $5, '2021-05-01 00:30:00+07'::timestamptz)
+        RETURNING id
+        "#,
+    )
+    .bind(format!("X1-{}", uid))
+    .bind(tenant_a_id)
+    .bind(officer_a_id)
+    .bind(cashier_user_id)
+    .bind(device_id)
+    .fetch_one(&pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, '2021-04-29'::date, 6, 30000, 'paid'::settlement_status, $2), ($1, '2021-04-30'::date, 4, 20000, 'paid'::settlement_status, $2)",
+    )
+    .bind(tenant_a_id)
+    .bind(p1_id)
+    .execute(&pool)
+    .await?;
+
+    // Payout 2 (Tenant B): transferred pada 2021-05-15 16:30 WIB, amount = 100000, 1 settlement (20 voucher)
+    let p2_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO payouts (
+            receipt_no, tenant_id, amount, status, created_by, confirmed_at
+        )
+        VALUES ($1, $2, 100000, 'transferred'::payout_status, $3, '2021-05-15 16:30:00+07'::timestamptz)
+        RETURNING id
+        "#,
+    )
+    .bind(format!("X2-{}", uid))
+    .bind(tenant_b_id)
+    .bind(officer_b_id)
+    .fetch_one(&pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, '2021-05-15'::date, 20, 100000, 'paid'::settlement_status, $2)",
+    )
+    .bind(tenant_b_id)
+    .bind(p2_id)
+    .execute(&pool)
+    .await?;
+
+    // Payout 3 (Tenant A): transferred pada 2021-05-31 23:45 WIB, amount = 25000, adjustment = 2000 => 27000, 5 voucher
+    let p3_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO payouts (
+            receipt_no, tenant_id, amount, adjustment_amount, adjustment_note,
+            status, created_by, confirmed_at
+        )
+        VALUES ($1, $2, 25000, 2000, 'Tambahan koreksi', 'transferred'::payout_status, $3, '2021-05-31 23:45:00+07'::timestamptz)
+        RETURNING id
+        "#,
+    )
+    .bind(format!("X3-{}", uid))
+    .bind(tenant_a_id)
+    .bind(officer_a_id)
+    .fetch_one(&pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, '2021-05-31'::date, 5, 25000, 'paid'::settlement_status, $2)",
+    )
+    .bind(tenant_a_id)
+    .bind(p3_id)
+    .execute(&pool)
+    .await?;
+
+    // Payout yang TIDAK boleh masuk rekap 2021-05:
+    // - pending / cancelled / disputed pada 2021-05
+    // - transferred pada bulan sebelumnya (2021-04-30 23:59 WIB) & bulan sesudahnya (2021-06-01 00:05 WIB)
+    sqlx::query(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at) VALUES ($1, $2, 99000, 'pending'::payout_status, $3, '2021-05-10 12:00:00+07'::timestamptz)",
+    )
+    .bind(format!("XP-{}", uid))
+    .bind(tenant_a_id)
+    .bind(officer_a_id)
+    .execute(&pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at, cancelled_reason) VALUES ($1, $2, 88000, 'cancelled'::payout_status, $3, '2021-05-11 12:00:00+07'::timestamptz, 'Batal')",
+    )
+    .bind(format!("XC-{}", uid))
+    .bind(tenant_b_id)
+    .bind(officer_b_id)
+    .execute(&pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at, dispute_reason) VALUES ($1, $2, 77000, 'disputed'::payout_status, $3, '2021-05-12 12:00:00+07'::timestamptz, 'Sengketa')",
+    )
+    .bind(format!("XD-{}", uid))
+    .bind(tenant_b_id)
+    .bind(officer_b_id)
+    .execute(&pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, confirmed_at) VALUES ($1, $2, 66000, 'transferred'::payout_status, $3, '2021-04-30 23:59:00+07'::timestamptz)",
+    )
+    .bind(format!("X0-{}", uid))
+    .bind(tenant_a_id)
+    .bind(officer_a_id)
+    .execute(&pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, confirmed_at) VALUES ($1, $2, 55000, 'transferred'::payout_status, $3, '2021-06-01 00:05:00+07'::timestamptz)",
+    )
+    .bind(format!("XN-{}", uid))
+    .bind(tenant_b_id)
+    .bind(officer_b_id)
+    .execute(&pool)
+    .await?;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(20, 60),
+        rate_limiter_short_code: RateLimiter::new(20, 60),
+        rate_limiter_pair: RateLimiter::new(20, 60),
+        rate_limiter_login: RateLimiter::new(20, 60),
+    });
+
+    let finance_routes = axum::Router::new()
+        .route("/monthly.xlsx", get(finance::handle_finance_monthly_xlsx))
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::finance_auth_middleware,
+        ));
+
+    let app = axum::Router::new()
+        .nest("/api/finance", finance_routes)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let now_unix = Utc::now().timestamp();
+    let finance_name = format!("Petugas Xlsx A {}", uid);
+    let finance_cookie = format!(
+        "finance_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: officer_a_id,
+                display_name: finance_name.clone(),
+                role: "finance".to_string(),
+            },
+            now_unix + 900,
+            now_unix + 28_800,
+        )
+    );
+    let admin_cookie = format!(
+        "admin_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: admin_user_id,
+                display_name: format!("Admin Xlsx {}", uid),
+                role: "admin".to_string(),
+            },
+            now_unix + 900,
+            now_unix + 28_800,
+        )
+    );
+
+    // 1. Tanpa sesi -> 401 Unauthorized
+    let no_auth = client
+        .get(format!("http://{}/api/finance/monthly.xlsx?month=2021-05", addr))
+        .send()
+        .await?;
+    assert_eq!(no_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Bulan tidak valid -> 400 Bad Request
+    let bad_month = client
+        .get(format!("http://{}/api/finance/monthly.xlsx?month=2021-13", addr))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .send()
+        .await?;
+    assert_eq!(bad_month.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 3. Unduh rekap 2021-05 -> 200 XLSX dengan 2 sheet & perhitungan akurat
+    let ok_res = client
+        .get(format!("http://{}/api/finance/monthly.xlsx?month=2021-05", addr))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .send()
+        .await?;
+    assert_eq!(ok_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        ok_res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    );
+    assert_eq!(
+        ok_res
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"rekap-bulanan-2021-05.xlsx\"")
+    );
+    assert_eq!(
+        ok_res
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let ok_bytes = ok_res.bytes().await?;
+    assert!(ok_bytes.starts_with(b"PK"));
+
+    let mut wb: Xlsx<_> = open_workbook_from_rs(Cursor::new(ok_bytes.to_vec()))?;
+    assert_eq!(
+        wb.sheet_names(),
+        vec![
+            "Rekap Payout".to_string(),
+            "Ringkasan per Tenant".to_string()
+        ]
+    );
+
+    let s1 = wb.worksheet_range("Rekap Payout")?;
+    assert_eq!(s1.rows().count(), 5); // 1 header + 3 payout + 1 TOTAL
+    assert_eq!(
+        s1.get_value((1, 2)),
+        Some(&Data::String(format!("X1-{}", uid)))
+    );
+    assert_eq!(s1.get_value((1, 5)), Some(&Data::Float(10.0)));
+    assert_eq!(s1.get_value((1, 6)), Some(&Data::Float(50_000.0)));
+    assert_eq!(s1.get_value((1, 7)), Some(&Data::Float(-5_000.0)));
+    assert_eq!(s1.get_value((1, 8)), Some(&Data::Float(45_000.0)));
+    assert_eq!(s1.get_value((4, 0)), Some(&Data::String("TOTAL".to_string())));
+    assert_eq!(s1.get_value((4, 5)), Some(&Data::Float(35.0)));
+    assert_eq!(s1.get_value((4, 6)), Some(&Data::Float(175_000.0)));
+    assert_eq!(s1.get_value((4, 7)), Some(&Data::Float(-3_000.0)));
+    assert_eq!(s1.get_value((4, 8)), Some(&Data::Float(172_000.0)));
+
+    let s2 = wb.worksheet_range("Ringkasan per Tenant")?;
+    assert_eq!(s2.rows().count(), 4); // 1 header + 2 tenant + 1 TOTAL
+    assert_eq!(
+        s2.get_value((1, 1)),
+        Some(&Data::String(format!("Kantin Bulanan B {}", uid)))
+    );
+    assert_eq!(s2.get_value((1, 2)), Some(&Data::Float(1.0)));
+    assert_eq!(s2.get_value((1, 3)), Some(&Data::Float(20.0)));
+    assert_eq!(s2.get_value((1, 4)), Some(&Data::Float(100_000.0)));
+    assert_eq!(
+        s2.get_value((2, 1)),
+        Some(&Data::String(format!("Kantin Bulanan A {}", uid)))
+    );
+    assert_eq!(s2.get_value((2, 2)), Some(&Data::Float(2.0)));
+    assert_eq!(s2.get_value((2, 3)), Some(&Data::Float(15.0)));
+    assert_eq!(s2.get_value((2, 4)), Some(&Data::Float(72_000.0)));
+    assert_eq!(s2.get_value((3, 0)), Some(&Data::String("TOTAL".to_string())));
+    assert_eq!(s2.get_value((3, 2)), Some(&Data::Float(3.0)));
+    assert_eq!(s2.get_value((3, 3)), Some(&Data::Float(35.0)));
+    assert_eq!(s2.get_value((3, 4)), Some(&Data::Float(172_000.0)));
+
+    // 4. Bulan kosong (2021-03) memakai admin_sess -> tetap 200 XLSX valid & TOTAL 0
+    let empty_res = client
+        .get(format!("http://{}/api/finance/monthly.xlsx?month=2021-03", addr))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .send()
+        .await?;
+    assert_eq!(empty_res.status(), reqwest::StatusCode::OK);
+    let empty_bytes = empty_res.bytes().await?;
+    assert!(empty_bytes.starts_with(b"PK"));
+    let mut empty_wb: Xlsx<_> = open_workbook_from_rs(Cursor::new(empty_bytes.to_vec()))?;
+    let es1 = empty_wb.worksheet_range("Rekap Payout")?;
+    assert_eq!(es1.get_value((1, 0)), Some(&Data::String("TOTAL".to_string())));
+    assert_eq!(es1.get_value((1, 8)), Some(&Data::Float(0.0)));
+    let es2 = empty_wb.worksheet_range("Ringkasan per Tenant")?;
+    assert_eq!(es2.get_value((1, 0)), Some(&Data::String("TOTAL".to_string())));
+    assert_eq!(es2.get_value((1, 4)), Some(&Data::Float(0.0)));
+
+    // 5. Tanpa parameter month -> default bulan berjalan WIB
+    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+    let today_wib = Utc::now().with_timezone(&wib).date_naive();
+    let expected_ym = format!("{:04}-{:02}", today_wib.year(), today_wib.month());
+    let def_res = client
+        .get(format!("http://{}/api/finance/monthly.xlsx", addr))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .send()
+        .await?;
+    assert_eq!(def_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        def_res
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        Some(format!("attachment; filename=\"rekap-bulanan-{}.xlsx\"", expected_ym))
+    );
+    let def_bytes = def_res.bytes().await?;
+    assert!(def_bytes.starts_with(b"PK"));
+
+    // 6. Audit log MONTHLY_REPORT_DOWNLOAD tercatat lengkap
+    let audit_fin: Vec<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT detail FROM audit_log WHERE action = 'MONTHLY_REPORT_DOWNLOAD' AND user_id = $1 AND detail->>'month' = '2021-05'",
+    )
+    .bind(officer_a_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(audit_fin.len(), 1);
+    assert_eq!(audit_fin[0].0["user_id"], officer_a_id);
+    assert_eq!(audit_fin[0].0["finance_name"], finance_name);
+    assert_eq!(audit_fin[0].0["row_count"], 3);
+
+    let audit_adm: Vec<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT detail FROM audit_log WHERE action = 'MONTHLY_REPORT_DOWNLOAD' AND user_id = $1 AND detail->>'month' = '2021-03'",
+    )
+    .bind(admin_user_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(audit_adm.len(), 1);
+    assert_eq!(audit_adm[0].0["row_count"], 0);
+
+    srv.abort();
+
+    // Cleanup (FK-safe order)
+    let _ = sqlx::query(
+        "DELETE FROM audit_log WHERE action = 'MONTHLY_REPORT_DOWNLOAD' AND user_id = ANY($1)",
+    )
+    .bind([officer_a_id, admin_user_id])
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM settlements WHERE tenant_id = ANY($1)")
+        .bind([tenant_a_id, tenant_b_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = ANY($1)")
+        .bind([tenant_a_id, tenant_b_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenant_devices WHERE id = $1")
+        .bind(device_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind([officer_a_id, officer_b_id, admin_user_id, cashier_user_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = ANY($1)")
+        .bind([tenant_a_id, tenant_b_id])
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Uji integrasi GET /api/admin/audit (pagination, filter, auth, hash chain)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_admin_audit_endpoint_rules() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::get;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::{admin, auth};
+    use voucher_kantin_backend::AppState;
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let admin_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', $2, true) RETURNING id",
+    )
+    .bind(format!("adm_audit_{}", uid))
+    .bind(format!("Admin Audit {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let target_user_a: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', $2, true) RETURNING id",
+    )
+    .bind(format!("fin_audit_a_{}", uid))
+    .bind(format!("Petugas Audit A {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let target_user_b: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', $2, true) RETURNING id",
+    )
+    .bind(format!("fin_audit_b_{}", uid))
+    .bind(format!("Petugas Audit B {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let act_login = format!("AUDIT_TEST_LOGIN_{}", uid);
+    let act_void = format!("AUDIT_TEST_VOID_{}", uid);
+    let act_adjust = format!("AUDIT_TEST_ADJUST_{}", uid);
+
+    let mut created_ids = Vec::new();
+    for (u_id, action, reason, seq) in [
+        (target_user_a, act_login.as_str(), "Login A1", 1),
+        (target_user_a, act_void.as_str(), "Void A2", 2),
+        (target_user_a, act_login.as_str(), "Login A3", 3),
+        (target_user_a, act_adjust.as_str(), "Adjust A4", 4),
+        (target_user_b, act_void.as_str(), "Void B5", 5),
+    ] {
+        let audit_id = db::write_audit_log(
+            &pool,
+            Some(u_id),
+            action,
+            None,
+            serde_json::json!({ "uid": uid, "seq": seq }),
+            Some(reason),
+            Some("192.168.10.25"),
+        )
+        .await?;
+        created_ids.push(audit_id);
+    }
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(20, 60),
+        rate_limiter_short_code: RateLimiter::new(20, 60),
+        rate_limiter_pair: RateLimiter::new(20, 60),
+        rate_limiter_login: RateLimiter::new(20, 60),
+    });
+
+    let admin_routes = axum::Router::new()
+        .route("/audit", get(admin::handle_admin_audit))
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::admin_auth_middleware,
+        ));
+    let app = axum::Router::new()
+        .nest("/api/admin", admin_routes)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let now_unix = Utc::now().timestamp();
+    let admin_cookie = format!(
+        "admin_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: admin_user_id,
+                display_name: format!("Admin Audit {}", uid),
+                role: "admin".to_string(),
+            },
+            now_unix + 900,
+            now_unix + 28_800,
+        )
+    );
+    let finance_cookie = format!(
+        "finance_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: target_user_a,
+                display_name: format!("Petugas Audit A {}", uid),
+                role: "finance".to_string(),
+            },
+            now_unix + 900,
+            now_unix + 28_800,
+        )
+    );
+    let finance_in_admin_cookie = format!(
+        "admin_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: target_user_a,
+                display_name: format!("Petugas Audit A {}", uid),
+                role: "finance".to_string(),
+            },
+            now_unix + 900,
+            now_unix + 28_800,
+        )
+    );
+
+    // 1. Tanpa sesi & role finance -> 401
+    let no_auth = client
+        .get(format!("http://{}/api/admin/audit", addr))
+        .send()
+        .await?;
+    assert_eq!(no_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    for bad_cookie in [&finance_cookie, &finance_in_admin_cookie] {
+        let fin_res = client
+            .get(format!("http://{}/api/admin/audit", addr))
+            .header(reqwest::header::COOKIE, bad_cookie)
+            .send()
+            .await?;
+        assert_eq!(fin_res.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    // 2. Validasi query parameter -> 400 Bad Request
+    for bad_query in [
+        "limit=101",
+        "limit=0",
+        "page=0",
+        "page=abc",
+        "from=26-10-2026",
+        "from=2026-10-28&to=2026-10-26",
+        "user_id=bukan_angka",
+    ] {
+        let r_bad = client
+            .get(format!("http://{}/api/admin/audit?{}", addr, bad_query))
+            .header(reqwest::header::COOKIE, &admin_cookie)
+            .send()
+            .await?;
+        assert_eq!(
+            r_bad.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "query {}",
+            bad_query
+        );
+    }
+
+    // 3. Filter user_id + pagination (4 baris milik target_user_a -> page 1 & page 2 masing-masing 2)
+    let r_p1 = client
+        .get(format!(
+            "http://{}/api/admin/audit?user_id={}&page=1&limit=2",
+            addr, target_user_a
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .send()
+        .await?;
+    assert_eq!(r_p1.status(), reqwest::StatusCode::OK);
+    let p1_json: serde_json::Value = r_p1.json().await?;
+    assert_eq!(p1_json["total"], 4);
+    assert_eq!(p1_json["page"], 1);
+    assert_eq!(p1_json["limit"], 2);
+    assert_eq!(p1_json["chain_status"], "valid");
+    let p1_items = p1_json["items"].as_array().unwrap();
+    assert_eq!(p1_items.len(), 2);
+    assert_eq!(p1_items[0]["id"], created_ids[0]);
+    assert_eq!(p1_items[1]["id"], created_ids[1]);
+
+    // Verifikasi format field item: hex lowercase, ip bersih, display_name, chain_valid
+    for item in p1_items {
+        assert_eq!(item["chain_valid"], true);
+        assert_eq!(item["ip"], "192.168.10.25");
+        assert_eq!(
+            item["display_name"],
+            format!("Petugas Audit A {}", uid)
+        );
+        for hash_field in ["prev_hash", "row_hash"] {
+            let h = item[hash_field].as_str().unwrap();
+            assert_eq!(h.len(), 64);
+            assert!(h.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        }
+    }
+
+    let r_p2 = client
+        .get(format!(
+            "http://{}/api/admin/audit?user_id={}&page=2&limit=2",
+            addr, target_user_a
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .send()
+        .await?;
+    assert_eq!(r_p2.status(), reqwest::StatusCode::OK);
+    let p2_json: serde_json::Value = r_p2.json().await?;
+    assert_eq!(p2_json["total"], 4);
+    assert_eq!(p2_json["page"], 2);
+    assert_eq!(p2_json["limit"], 2);
+    assert_eq!(p2_json["chain_status"], "valid");
+    let p2_items = p2_json["items"].as_array().unwrap();
+    assert_eq!(p2_items.len(), 2);
+    assert_eq!(p2_items[0]["id"], created_ids[2]);
+    assert_eq!(p2_items[1]["id"], created_ids[3]);
+    assert!(p2_items[0]["id"].as_i64().unwrap() > p1_items[1]["id"].as_i64().unwrap());
+
+    // 4. Filter action
+    let r_act = client
+        .get(format!(
+            "http://{}/api/admin/audit?action={}",
+            addr, act_void
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .send()
+        .await?;
+    assert_eq!(r_act.status(), reqwest::StatusCode::OK);
+    let act_json: serde_json::Value = r_act.json().await?;
+    assert_eq!(act_json["total"], 2);
+    assert_eq!(act_json["chain_status"], "valid");
+    let act_items = act_json["items"].as_array().unwrap();
+    assert_eq!(act_items.len(), 2);
+    assert_eq!(act_items[0]["id"], created_ids[1]);
+    assert_eq!(act_items[1]["id"], created_ids[4]);
+
+    // 5. Filter rentang tanggal from/to dalam WIB (diturunkan dari created_at baris pertama)
+    let first_ts = DateTime::parse_from_rfc3339(p1_items[0]["created_at"].as_str().unwrap())?;
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let row_date_wib = first_ts.with_timezone(&wib).date_naive();
+    let prev_date_wib = row_date_wib.pred_opt().unwrap();
+
+    let r_date_hit = client
+        .get(format!(
+            "http://{}/api/admin/audit?user_id={}&from={}&to={}",
+            addr,
+            target_user_a,
+            row_date_wib.format("%Y-%m-%d"),
+            row_date_wib.format("%Y-%m-%d"),
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .send()
+        .await?;
+    assert_eq!(r_date_hit.status(), reqwest::StatusCode::OK);
+    let date_hit_json: serde_json::Value = r_date_hit.json().await?;
+    assert_eq!(date_hit_json["total"], 4);
+    assert_eq!(date_hit_json["items"].as_array().unwrap().len(), 4);
+
+    let r_date_miss = client
+        .get(format!(
+            "http://{}/api/admin/audit?user_id={}&from={}&to={}",
+            addr,
+            target_user_a,
+            prev_date_wib.format("%Y-%m-%d"),
+            prev_date_wib.format("%Y-%m-%d"),
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .send()
+        .await?;
+    assert_eq!(r_date_miss.status(), reqwest::StatusCode::OK);
+    let date_miss_json: serde_json::Value = r_date_miss.json().await?;
+    assert_eq!(date_miss_json["total"], 0);
+    assert_eq!(date_miss_json["items"].as_array().unwrap().len(), 0);
+    assert_eq!(date_miss_json["chain_status"], "valid");
+
+    // 6. Tampering row_hash di DB -> chain_status = "broken" & chain_valid = false
+    let mut corrupted_hash = vec![0u8; 32];
+    corrupted_hash[..8].copy_from_slice(&uid.to_le_bytes());
+    sqlx::query("UPDATE audit_log SET row_hash = $1 WHERE id = $2")
+        .bind(corrupted_hash)
+        .bind(created_ids[1])
+        .execute(&pool)
+        .await?;
+
+    let r_broken = client
+        .get(format!(
+            "http://{}/api/admin/audit?user_id={}&page=1&limit=10",
+            addr, target_user_a
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .send()
+        .await?;
+    assert_eq!(r_broken.status(), reqwest::StatusCode::OK);
+    let broken_json: serde_json::Value = r_broken.json().await?;
+    assert_eq!(broken_json["chain_status"], "broken");
+    let broken_items = broken_json["items"].as_array().unwrap();
+    assert_eq!(broken_items.len(), 4);
+    assert_eq!(broken_items[0]["chain_valid"], true);
+    assert_eq!(broken_items[1]["chain_valid"], false);
+    assert_eq!(broken_items[2]["chain_valid"], false);
+    assert_eq!(broken_items[3]["chain_valid"], true);
+
+    srv.abort();
+
+    // Cleanup
+    let _ = sqlx::query("DELETE FROM audit_log WHERE id = ANY($1)")
+        .bind(created_ids.as_slice())
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind([admin_user_id, target_user_a, target_user_b])
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}

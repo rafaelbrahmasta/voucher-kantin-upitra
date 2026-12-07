@@ -50,11 +50,34 @@ fn assets_cache_control<B>(res: &axum::http::Response<B>) -> Option<header::Head
     }
 }
 
-// Router berkas statis frontend (hanya): /assets, /sw.js, dan fallback SPA.
+async fn serve_file_with_fallback(
+    primary_path: &str,
+    fallback_path: Option<&str>,
+    content_type: &'static str,
+) -> Result<Response, StatusCode> {
+    if let Ok(content) = fs::read_to_string(primary_path).await {
+        return Ok(Response::builder()
+            .header(header::CONTENT_TYPE, content_type)
+            .body(axum::body::Body::from(content))
+            .unwrap());
+    }
+    if let Some(fb) = fallback_path {
+        if let Ok(content) = fs::read_to_string(fb).await {
+            return Ok(Response::builder()
+                .header(header::CONTENT_TYPE, content_type)
+                .body(axum::body::Body::from(content))
+                .unwrap());
+        }
+    }
+    Err(StatusCode::NOT_FOUND)
+}
+
+// Router berkas statis frontend (hanya): /assets, /sw.js, /scan (scan.html), dan fallback SPA.
 // Kompresi gzip dan header Cache-Control dipasang pada layanan ini saja —
 // /api, /auth, dan respons PDF kuitansi tidak dikompresi oleh layer ini.
 pub fn static_files_router(dist_path: &str) -> Router<()> {
     let index_file = format!("{}/index.html", dist_path);
+    let scan_file = format!("{}/scan.html", dist_path);
     let sw_path = format!("{}/sw.js", dist_path);
 
     // /assets — aset berhash dari Vite: cache agresif (immutable) + gzip.
@@ -72,17 +95,37 @@ pub fn static_files_router(dist_path: &str) -> Router<()> {
         .route(
             "/sw.js",
             get(move || async move {
-                match fs::read_to_string(&sw_path).await {
-                    Ok(content) => Ok(
-                        Response::builder()
-                            .header(header::CONTENT_TYPE, "application/javascript; charset=utf-8")
-                            .body(axum::body::Body::from(content))
-                            .unwrap(),
-                    ),
-                    Err(_) => Err(StatusCode::NOT_FOUND),
-                }
+                serve_file_with_fallback(&sw_path, None, "application/javascript; charset=utf-8")
+                    .await
             }),
         )
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-cache"),
+        ))
+        .layer(CompressionLayer::new());
+
+    // Entrypoint mandiri khusus /scan -> scan.html (no-cache + gzip), fallback ke index.html bila scan.html belum ada.
+    let scan_handler = {
+        let scan_file = scan_file.clone();
+        let fallback_file = index_file.clone();
+        move || {
+            let scan_file = scan_file.clone();
+            let fallback_file = fallback_file.clone();
+            async move {
+                serve_file_with_fallback(
+                    &scan_file,
+                    Some(&fallback_file),
+                    "text/html; charset=utf-8",
+                )
+                .await
+            }
+        }
+    };
+    let scan_entry = Router::new()
+        .route("/scan", get(scan_handler.clone()))
+        .route("/scan/", get(scan_handler.clone()))
+        .route("/scan.html", get(scan_handler))
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("no-cache"),
@@ -105,7 +148,7 @@ pub fn static_files_router(dist_path: &str) -> Router<()> {
         ))
         .layer(CompressionLayer::new());
 
-    assets.merge(sw_js).merge(spa)
+    assets.merge(sw_js).merge(scan_entry).merge(spa)
 }
 
 #[tokio::main]
@@ -384,6 +427,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/voucher-preview",
             get(routes::admin::handle_admin_voucher_preview),
         )
+        .route(
+            "/payouts/:id/adjust",
+            post(routes::admin::handle_admin_payout_adjust),
+        )
+        .route("/audit", get(routes::admin::handle_admin_audit))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             routes::auth::admin_auth_middleware,
@@ -402,8 +450,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             post(routes::finance::handle_finance_payout_claim),
         )
         .route(
+            "/payouts/:id/cancel",
+            post(routes::finance::handle_finance_payout_cancel),
+        )
+        .route(
             "/payouts/:id/receipt.pdf",
             get(routes::finance::handle_finance_payout_receipt_pdf),
+        )
+        .route(
+            "/cash-report.pdf",
+            get(routes::finance::handle_finance_cash_report_pdf),
+        )
+        .route(
+            "/monthly.xlsx",
+            get(routes::finance::handle_finance_monthly_xlsx),
         )
         .route("/transactions", get(routes::admin::handle_transactions))
         .route("/export", get(routes::finance::handle_finance_export))
@@ -462,8 +522,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route_layer(middleware::from_fn(csrf::csrf_middleware));
 
     let app = Router::new()
-        // Health check (tanpa CSRF)
-        .route("/healthz", get(|| async { "ok" }))
+        // Health check (tanpa CSRF & tanpa autentikasi)
+        .route("/healthz", get(routes::healthz::handle_healthz))
         // Microsoft OAuth 2.0 SSO (GET — tidak terpengaruh CSRF)
         .route("/auth/microsoft", get(routes::auth::handle_microsoft_login))
         .route(
@@ -745,6 +805,53 @@ mod tests {
             vary.to_ascii_lowercase().contains("accept-encoding"),
             "Vary harus berisi accept-encoding, ditemukan: {vary}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scan_route_melayani_scan_html_dan_fallback_tetap_index_html() {
+        let dir = std::env::temp_dir().join(format!(
+            "vk-scan-entry-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("waktu sistem gagal dibaca")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("gagal membuat direktori uji");
+        let index_content = "<html>index spa</html>";
+        let scan_content = "<html>scan standalone</html>";
+        std::fs::write(dir.join("index.html"), index_content).expect("gagal menulis index.html");
+        std::fs::write(dir.join("scan.html"), scan_content).expect("gagal menulis scan.html");
+
+        let router = static_files_router(dir.to_str().expect("path direktori tidak valid"));
+
+        for uri in ["/scan", "/scan/", "/scan.html"] {
+            let req = Request::builder()
+                .uri(uri)
+                .body(Body::empty())
+                .expect("gagal membangun permintaan");
+            let res = router.clone().oneshot(req).await.expect("gagal melayani scan");
+            assert_eq!(res.status(), StatusCode::OK, "uri {uri}");
+            assert_eq!(
+                res.headers()
+                    .get("cache-control")
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-cache")
+            );
+            assert_eq!(body_to_vec(res).await, scan_content.as_bytes());
+        }
+
+        for spa_uri in ["/scan/masuk", "/admin", "/finance"] {
+            let req = Request::builder()
+                .uri(spa_uri)
+                .body(Body::empty())
+                .expect("gagal membangun permintaan");
+            let res = router.clone().oneshot(req).await.expect("gagal melayani spa");
+            assert_eq!(res.status(), StatusCode::OK, "uri {spa_uri}");
+            assert_eq!(body_to_vec(res).await, index_content.as_bytes());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

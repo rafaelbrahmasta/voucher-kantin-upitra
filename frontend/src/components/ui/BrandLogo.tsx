@@ -63,6 +63,28 @@ export function BrandLogo({
   const cfg = variantConfig[variant]
   const dim = cfg.sizes[size]
 
+  // Untuk halaman kasir (/scan), gunakan SVG inline agar nol request gambar PNG/JPG eksternal.
+  if (variant === 'compact' && !src) {
+    return (
+      <svg
+        viewBox="0 0 40 40"
+        width={dim.width}
+        height={dim.height}
+        role="img"
+        aria-label="Canteen UPITRA"
+        className={`shrink-0 select-none ${dim.className} ${className}`}
+      >
+        <rect x="2" y="2" width="36" height="36" rx="10" fill="#2563EB" />
+        <path
+          d="M11 20a9 9 0 0 0 18 0H11Z"
+          fill="#FFFFFF"
+        />
+        <rect x="13" y="29.5" width="14" height="2.5" rx="1.25" fill="#F59E0B" />
+        <circle cx="20" cy="13" r="3.2" fill="#F59E0B" />
+      </svg>
+    )
+  }
+
   return (
     <img
       src={src || cfg.defaultSrc}

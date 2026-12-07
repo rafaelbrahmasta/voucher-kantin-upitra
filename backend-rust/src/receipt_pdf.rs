@@ -262,6 +262,178 @@ fn draw_signatures(content: &mut Content, y: f32, data: &ReceiptData) {
     );
 }
 
+fn draw_cash_report_header(content: &mut Content, data: &CashReportData, page_no: usize) {
+    let title = if page_no <= 1 {
+        format!("Laporan Kas Harian - {}", data.report_date.format("%d/%m/%Y"))
+    } else {
+        format!(
+            "Laporan Kas Harian - {} (Lanjutan)",
+            data.report_date.format("%d/%m/%Y")
+        )
+    };
+    show_text(content, 15.0, MARGIN_LEFT, 800.0, &title);
+    show_text(
+        content,
+        9.0,
+        MARGIN_LEFT,
+        782.0,
+        &format!("Dicetak pada {} oleh {}", data.printed_at_wib, data.printed_by),
+    );
+    draw_line(content, MARGIN_LEFT, 770.0, MARGIN_RIGHT, 770.0);
+}
+
+fn draw_cash_report_table_header(content: &mut Content, y: f32) {
+    show_text(content, 9.0, MARGIN_LEFT, y, "No");
+    show_text(content, 9.0, 90.0, y, "Nama Petugas");
+    show_text_right(content, 9.0, 415.0, y, "Jumlah Payout");
+    show_text_right(content, 9.0, MARGIN_RIGHT, y, "Total Nominal");
+    draw_line(content, MARGIN_LEFT, y - 4.0, MARGIN_RIGHT, y - 4.0);
+}
+
+fn draw_cash_report_footer(content: &mut Content) {
+    show_text(
+        content,
+        9.0,
+        MARGIN_LEFT,
+        65.0,
+        "Laporan ini dicocokkan dengan uang di kas kecil. Tanda tangan: ____________",
+    );
+    show_text(
+        content,
+        8.0,
+        MARGIN_LEFT,
+        45.0,
+        "Dokumen ini dibuat otomatis oleh Sistem Voucher Kantin UPITRA.",
+    );
+}
+
+fn build_pdf_document(pages: Vec<Vec<u8>>) -> Vec<u8> {
+    let catalog_id = Ref::new(1);
+    let pages_id = Ref::new(2);
+    let font_id = Ref::new(3);
+
+    let mut pdf = Pdf::new();
+    pdf.catalog(catalog_id).pages(pages_id);
+    pdf.type1_font(font_id)
+        .base_font(Name(b"Helvetica"))
+        .encoding_predefined(Name(b"WinAnsiEncoding"));
+
+    let mut page_refs = Vec::with_capacity(pages.len());
+    let mut next_ref = 4i32;
+    for _ in &pages {
+        page_refs.push((Ref::new(next_ref), Ref::new(next_ref + 1)));
+        next_ref += 2;
+    }
+
+    pdf.pages(pages_id)
+        .kids(page_refs.iter().map(|(page_id, _)| *page_id))
+        .count(page_refs.len() as i32);
+
+    for ((page_id, content_id), stream) in page_refs.iter().zip(pages.iter()) {
+        let mut page = pdf.page(*page_id);
+        page.parent(pages_id);
+        page.media_box(Rect::new(0.0, 0.0, PAGE_WIDTH, PAGE_HEIGHT));
+        page.contents(*content_id);
+        page.resources().fonts().pair(FONT_NAME, font_id);
+        page.finish();
+        pdf.stream(*content_id, stream);
+    }
+
+    pdf.finish()
+}
+
+#[derive(Debug, Clone)]
+pub struct CashReportOfficerRow {
+    pub officer_name: String,
+    pub payout_count: i64,
+    pub total_nominal: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CashReportData {
+    pub report_date: NaiveDate,
+    pub printed_at_wib: String,
+    pub printed_by: String,
+    pub rows: Vec<CashReportOfficerRow>,
+}
+
+/// Merender PDF Laporan Kas Harian per petugas untuk dicocokkan dengan kas kecil.
+pub fn render_cash_report_pdf(data: &CashReportData) -> Vec<u8> {
+    let mut pages: Vec<Vec<u8>> = Vec::new();
+    let mut content = Content::new();
+    let mut page_no = 1usize;
+
+    draw_cash_report_header(&mut content, data, page_no);
+
+    let mut y = 744.0;
+    draw_cash_report_table_header(&mut content, y);
+    y -= 20.0;
+
+    let mut sum_count: i64 = 0;
+    let mut sum_nominal: i64 = 0;
+
+    for (idx, row) in data.rows.iter().enumerate() {
+        if y < 140.0 {
+            pages.push(content.finish());
+            page_no += 1;
+            content = Content::new();
+            draw_cash_report_header(&mut content, data, page_no);
+            y = 744.0;
+            draw_cash_report_table_header(&mut content, y);
+            y -= 20.0;
+        }
+        show_text(&mut content, 9.0, MARGIN_LEFT, y, &(idx + 1).to_string());
+        show_text(&mut content, 9.0, 90.0, y, &row.officer_name);
+        show_text_right(&mut content, 9.0, 415.0, y, &row.payout_count.to_string());
+        show_text_right(
+            &mut content,
+            9.0,
+            MARGIN_RIGHT,
+            y,
+            &format_rupiah(row.total_nominal),
+        );
+        sum_count += row.payout_count;
+        sum_nominal += row.total_nominal;
+        y -= 20.0;
+    }
+
+    if data.rows.is_empty() {
+        show_text(
+            &mut content,
+            9.0,
+            MARGIN_LEFT,
+            y,
+            "Tidak ada payout terkonfirmasi pada tanggal ini.",
+        );
+        y -= 20.0;
+    }
+
+    if y < 120.0 {
+        pages.push(content.finish());
+        page_no += 1;
+        content = Content::new();
+        draw_cash_report_header(&mut content, data, page_no);
+        y = 744.0;
+    }
+
+    draw_line(&mut content, MARGIN_LEFT, y + 10.0, MARGIN_RIGHT, y + 10.0);
+    show_text(&mut content, 10.0, MARGIN_LEFT, y - 4.0, "TOTAL");
+    show_text_right(&mut content, 10.0, 415.0, y - 4.0, &sum_count.to_string());
+    show_text_right(
+        &mut content,
+        10.0,
+        MARGIN_RIGHT,
+        y - 4.0,
+        &format_rupiah(sum_nominal),
+    );
+    draw_line(&mut content, MARGIN_LEFT, y - 10.0, MARGIN_RIGHT, y - 10.0);
+
+    draw_cash_report_footer(&mut content);
+    pages.push(content.finish());
+
+    build_pdf_document(pages)
+}
+
 pub fn render_payout_receipt_pdf(data: &ReceiptData) -> Vec<u8> {
     let mut pages: Vec<Vec<u8>> = Vec::new();
     let mut content = Content::new();
@@ -315,38 +487,7 @@ pub fn render_payout_receipt_pdf(data: &ReceiptData) -> Vec<u8> {
     draw_signatures(&mut content, y - 10.0, data);
     pages.push(content.finish());
 
-    let catalog_id = Ref::new(1);
-    let pages_id = Ref::new(2);
-    let font_id = Ref::new(3);
-
-    let mut pdf = Pdf::new();
-    pdf.catalog(catalog_id).pages(pages_id);
-    pdf.type1_font(font_id)
-        .base_font(Name(b"Helvetica"))
-        .encoding_predefined(Name(b"WinAnsiEncoding"));
-
-    let mut page_refs = Vec::with_capacity(pages.len());
-    let mut next_ref = 4i32;
-    for _ in &pages {
-        page_refs.push((Ref::new(next_ref), Ref::new(next_ref + 1)));
-        next_ref += 2;
-    }
-
-    pdf.pages(pages_id)
-        .kids(page_refs.iter().map(|(page_id, _)| *page_id))
-        .count(page_refs.len() as i32);
-
-    for ((page_id, content_id), stream) in page_refs.iter().zip(pages.iter()) {
-        let mut page = pdf.page(*page_id);
-        page.parent(pages_id);
-        page.media_box(Rect::new(0.0, 0.0, PAGE_WIDTH, PAGE_HEIGHT));
-        page.contents(*content_id);
-        page.resources().fonts().pair(FONT_NAME, font_id);
-        page.finish();
-        pdf.stream(*content_id, stream);
-    }
-
-    pdf.finish()
+    build_pdf_document(pages)
 }
 
 #[cfg(test)]
@@ -401,5 +542,66 @@ mod tests {
             "Kuitansi pembayaran sewa kantin"
         );
         assert_eq!(ascii_text("Ünïversité Ñandú"), "Universite Nandu");
+    }
+
+    #[test]
+    fn cash_report_pdf_renders_rows_totals_and_footer() {
+        let data = CashReportData {
+            report_date: NaiveDate::from_ymd_opt(2026, 10, 26).unwrap(),
+            printed_at_wib: "26/10/2026 16:30 WIB".to_string(),
+            printed_by: "Petugas Café – Rina".to_string(),
+            rows: vec![
+                CashReportOfficerRow {
+                    officer_name: "Budi Santoso".to_string(),
+                    payout_count: 3,
+                    total_nominal: 1_500_000,
+                },
+                CashReportOfficerRow {
+                    officer_name: "Siti Aminah".to_string(),
+                    payout_count: 2,
+                    total_nominal: 745_000,
+                },
+            ],
+        };
+
+        let bytes = render_cash_report_pdf(&data);
+        assert!(bytes.starts_with(b"%PDF-"));
+        assert!(bytes.ends_with(b"%%EOF\n") || bytes.ends_with(b"%%EOF"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("Laporan Kas Harian - 26/10/2026"));
+        assert!(text.contains("Dicetak pada 26/10/2026 16:30 WIB oleh Petugas Cafe - Rina"));
+        assert!(text.contains("Nama Petugas"));
+        assert!(text.contains("Jumlah Payout"));
+        assert!(text.contains("Total Nominal"));
+        assert!(text.contains("Budi Santoso"));
+        assert!(text.contains("Rp 1.500.000"));
+        assert!(text.contains("Siti Aminah"));
+        assert!(text.contains("Rp 745.000"));
+        assert!(text.contains("TOTAL"));
+        assert!(text.contains("Rp 2.245.000"));
+        assert!(text.contains(
+            "Laporan ini dicocokkan dengan uang di kas kecil. Tanda tangan: ____________"
+        ));
+    }
+
+    #[test]
+    fn cash_report_pdf_renders_empty_table_with_zero_total() {
+        let data = CashReportData {
+            report_date: NaiveDate::from_ymd_opt(2026, 10, 27).unwrap(),
+            printed_at_wib: "27/10/2026 17:00 WIB".to_string(),
+            printed_by: "Admin Kas".to_string(),
+            rows: vec![],
+        };
+
+        let bytes = render_cash_report_pdf(&data);
+        assert!(bytes.starts_with(b"%PDF-"));
+        assert!(bytes.ends_with(b"%%EOF\n") || bytes.ends_with(b"%%EOF"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("Laporan Kas Harian - 27/10/2026"));
+        assert!(text.contains("TOTAL"));
+        assert!(text.contains("Rp 0"));
+        assert!(text.contains(
+            "Laporan ini dicocokkan dengan uang di kas kecil. Tanda tangan: ____________"
+        ));
     }
 }

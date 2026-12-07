@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use time::Duration;
 
-use crate::crypto::{self, AdminSession};
+use crate::crypto::{self, AdminSession, AdminSessionDecodeError};
 use crate::AppState;
-const SLIDING_IDLE_SECS: i64 = 15 * 60;
+pub const SESSION_MAX_AGE_SECONDS: i64 = 900; // 15 * 60 detik batas tidak aktif
 const ABSOLUTE_MAX_SECS: i64 = 8 * 3600;
 const OAUTH_STATE_COOKIE: &str = "oauth_state";
 const OAUTH_VERIFIER_COOKIE: &str = "pkce_verifier";
@@ -38,7 +38,7 @@ fn build_initial_session_cookie<'c>(
     now_unix: i64,
 ) -> Cookie<'c> {
     let abs_exp_unix = now_unix + ABSOLUTE_MAX_SECS;
-    let exp_unix = (now_unix + SLIDING_IDLE_SECS).min(abs_exp_unix);
+    let exp_unix = (now_unix + SESSION_MAX_AGE_SECONDS).min(abs_exp_unix);
     let token = crypto::encode_admin_session_with_abs(&config.qr_key, sess, exp_unix, abs_exp_unix);
     let secure = crate::cookies::session_cookie_secure(config);
     let same_site = crate::cookies::session_cookie_same_site(config);
@@ -73,7 +73,7 @@ fn attach_sliding_cookie(
     decoded: &crypto::DecodedAdminSession,
     now_unix: i64,
 ) {
-    let new_exp_unix = (now_unix + SLIDING_IDLE_SECS).min(decoded.abs_exp_unix);
+    let new_exp_unix = (now_unix + SESSION_MAX_AGE_SECONDS).min(decoded.abs_exp_unix);
     let max_age_secs = (new_exp_unix - now_unix).max(0);
     let token = crypto::encode_admin_session_with_abs(
         &config.qr_key,
@@ -393,6 +393,35 @@ pub async fn handle_auth_login(
     ))
 }
 
+async fn run_with_sliding_session(
+    state: &AppState,
+    cookie_name: &str,
+    decoded: &crypto::DecodedAdminSession,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let skip_renew = is_polling_request(&req);
+    let mut res = next.run(req).await;
+    if !skip_renew && res.status() != StatusCode::UNAUTHORIZED {
+        let renew_now = Utc::now().timestamp();
+        attach_sliding_cookie(
+            res.headers_mut(),
+            &state.config,
+            cookie_name,
+            decoded,
+            renew_now,
+        );
+    }
+    res
+}
+
+fn unauthorized_json(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({ "error": msg })),
+    )
+}
+
 pub async fn admin_auth_middleware(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
@@ -401,32 +430,23 @@ pub async fn admin_auth_middleware(
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     let now_unix = Utc::now().timestamp();
     if let Some(cookie) = jar.get(ADMIN_COOKIE) {
-        if let Some(decoded) =
-            crypto::decode_admin_session_with_meta(&state.config.qr_key, cookie.value(), now_unix)
-        {
-            if decoded.session.role == "admin" {
-                let skip_renew = is_polling_request(&req);
-                let mut res = next.run(req).await;
-                if !skip_renew && res.status() != StatusCode::UNAUTHORIZED {
-                    let renew_now = Utc::now().timestamp();
-                    attach_sliding_cookie(
-                        res.headers_mut(),
-                        &state.config,
-                        ADMIN_COOKIE,
-                        &decoded,
-                        renew_now,
-                    );
-                }
-                return Ok(res);
+        match crypto::decode_admin_session_checked(&state.config.qr_key, cookie.value(), now_unix) {
+            Ok(decoded) if decoded.session.role == "admin" => {
+                return Ok(
+                    run_with_sliding_session(&state, ADMIN_COOKIE, &decoded, req, next).await,
+                );
             }
+            Err(AdminSessionDecodeError::Expired) => {
+                return Err(unauthorized_json(
+                    "Sesi Admin telah kedaluwarsa karena tidak aktif lebih dari 15 menit. Silakan login kembali.",
+                ));
+            }
+            _ => {}
         }
     }
 
-    Err((
-        StatusCode::UNAUTHORIZED,
-        Json(serde_json::json!({
-            "error": "Akses ditolak: Anda harus login sebagai Admin Super IT terlebih dahulu."
-        })),
+    Err(unauthorized_json(
+        "Akses ditolak: Anda harus login sebagai Admin Super IT terlebih dahulu.",
     ))
 }
 
@@ -437,55 +457,34 @@ pub async fn finance_auth_middleware(
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     let now_unix = Utc::now().timestamp();
-    let mut authenticated: Option<(&'static str, crypto::DecodedAdminSession)> = None;
+    let mut saw_expired = false;
 
-    // 1. Cek sesi finance
-    if let Some(cookie) = jar.get(FINANCE_COOKIE) {
-        if let Some(decoded) =
-            crypto::decode_admin_session_with_meta(&state.config.qr_key, cookie.value(), now_unix)
-        {
-            if decoded.session.role == "finance" || decoded.session.role == "admin" {
-                authenticated = Some((FINANCE_COOKIE, decoded));
-            }
-        }
-    }
-
-    // 2. Cek sesi admin (Admin Super IT juga memiliki izin audit keuangan kampus)
-    if authenticated.is_none() {
-        if let Some(cookie) = jar.get(ADMIN_COOKIE) {
-            if let Some(decoded) = crypto::decode_admin_session_with_meta(
-                &state.config.qr_key,
-                cookie.value(),
-                now_unix,
-            ) {
-                if decoded.session.role == "admin" || decoded.session.role == "finance" {
-                    authenticated = Some((ADMIN_COOKIE, decoded));
+    for (cookie_name, allowed_roles) in [
+        (FINANCE_COOKIE, ["finance", "admin"]),
+        (ADMIN_COOKIE, ["admin", "finance"]),
+    ] {
+        if let Some(cookie) = jar.get(cookie_name) {
+            match crypto::decode_admin_session_checked(&state.config.qr_key, cookie.value(), now_unix)
+            {
+                Ok(decoded) if allowed_roles.contains(&decoded.session.role.as_str()) => {
+                    return Ok(
+                        run_with_sliding_session(&state, cookie_name, &decoded, req, next).await,
+                    );
                 }
+                Err(AdminSessionDecodeError::Expired) => saw_expired = true,
+                _ => {}
             }
         }
     }
 
-    if let Some((cookie_name, decoded)) = authenticated {
-        let skip_renew = is_polling_request(&req);
-        let mut res = next.run(req).await;
-        if !skip_renew && res.status() != StatusCode::UNAUTHORIZED {
-            let renew_now = Utc::now().timestamp();
-            attach_sliding_cookie(
-                res.headers_mut(),
-                &state.config,
-                cookie_name,
-                &decoded,
-                renew_now,
-            );
-        }
-        return Ok(res);
+    if saw_expired {
+        return Err(unauthorized_json(
+            "Sesi Biro Keuangan telah kedaluwarsa karena tidak aktif lebih dari 15 menit. Silakan login kembali.",
+        ));
     }
 
-    Err((
-        StatusCode::UNAUTHORIZED,
-        Json(serde_json::json!({
-            "error": "Akses ditolak: Anda harus login sebagai Biro Keuangan atau Admin Super IT."
-        })),
+    Err(unauthorized_json(
+        "Akses ditolak: Anda harus login sebagai Biro Keuangan atau Admin Super IT.",
     ))
 }
 
@@ -1091,5 +1090,151 @@ mod tests {
         assert!(resolve_ms_redirect_target("admin", "finance", "fin@upitra.ac.id").is_err());
         // Role lain -> ditolak
         assert!(resolve_ms_redirect_target("finance", "tenant", "kasir@upitra.ac.id").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_sliding_session_15_min_middleware_admin_and_finance() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{header, Request};
+        use axum::middleware::from_fn_with_state;
+        use axum::routing::get;
+        use axum::Router;
+        use sqlx::postgres::PgPoolOptions;
+        use tower::ServiceExt;
+
+        assert_eq!(SESSION_MAX_AGE_SECONDS, 900);
+
+        let mut cfg = crate::config::test_config_for_env("dev");
+        cfg.qr_key = b"unit-test-qr-key-32-bytes-min-len".to_vec();
+        let qr_key = cfg.qr_key.clone();
+
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/dummy")
+            .expect("lazy pool gagal dibuat");
+        let state = Arc::new(AppState {
+            pool,
+            config: cfg,
+            rate_limiter_code: crate::rate_limit::RateLimiter::new(8, 60),
+            rate_limiter_short_code: crate::rate_limit::RateLimiter::new(10, 60),
+            rate_limiter_pair: crate::rate_limit::RateLimiter::new(8, 60),
+            rate_limiter_login: crate::rate_limit::RateLimiter::new(5, 60),
+        });
+
+        async fn ok_handler() -> StatusCode {
+            StatusCode::OK
+        }
+
+        let app = Router::new()
+            .route(
+                "/api/admin/protected",
+                get(ok_handler)
+                    .route_layer(from_fn_with_state(state.clone(), admin_auth_middleware)),
+            )
+            .route(
+                "/api/finance/protected",
+                get(ok_handler)
+                    .route_layer(from_fn_with_state(state.clone(), finance_auth_middleware)),
+            );
+
+        let admin_sess = AdminSession {
+            user_id: 10,
+            display_name: "Admin Test".to_string(),
+            role: "admin".to_string(),
+        };
+        let finance_sess = AdminSession {
+            user_id: 20,
+            display_name: "Finance Test".to_string(),
+            role: "finance".to_string(),
+        };
+
+        for (path, cookie_name, sess) in [
+            ("/api/admin/protected", ADMIN_COOKIE, &admin_sess),
+            ("/api/finance/protected", FINANCE_COOKIE, &finance_sess),
+        ] {
+            let now = Utc::now().timestamp();
+            let old_exp = now + 120;
+            let abs_exp = now + 7 * 3600;
+            let valid_tok =
+                crypto::encode_admin_session_with_abs(&qr_key, sess, old_exp, abs_exp);
+
+            // a) Request dengan cookie valid -> 200 OK + Set-Cookie baru Max-Age=900 & expiry diperbarui
+            let res_ok = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header(header::COOKIE, format!("{}={}", cookie_name, valid_tok))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res_ok.status(), StatusCode::OK, "path {}", path);
+
+            let set_cookie = res_ok
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .find(|s| s.starts_with(&format!("{}=", cookie_name)))
+                .expect("Set-Cookie harus dikembalikan saat cookie valid");
+            assert!(
+                set_cookie.contains(&format!("Max-Age={}", SESSION_MAX_AGE_SECONDS))
+                    || set_cookie.contains(&format!("Max-Age={}", SESSION_MAX_AGE_SECONDS - 1)),
+                "Max-Age harus diperbarui ~900 detik: {}",
+                set_cookie
+            );
+            let renewed_tok = set_cookie
+                .strip_prefix(&format!("{}=", cookie_name))
+                .and_then(|s| s.split(';').next())
+                .unwrap();
+            let decoded_renewed =
+                crypto::decode_admin_session_with_meta(&qr_key, renewed_tok, now)
+                    .expect("token baru harus valid");
+            assert!(
+                decoded_renewed.exp_unix >= now + SESSION_MAX_AGE_SECONDS - 2
+                    && decoded_renewed.exp_unix > old_exp,
+                "expiry baru harus ~15 menit dari sekarang"
+            );
+            assert_eq!(decoded_renewed.abs_exp_unix, abs_exp);
+
+            // b) Request dengan cookie expired (>15 menit) -> 401 Unauthorized dengan pesan kedaluwarsa
+            let expired_tok =
+                crypto::encode_admin_session_with_abs(&qr_key, sess, now - 901, abs_exp);
+            let res_exp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header(header::COOKIE, format!("{}={}", cookie_name, expired_tok))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res_exp.status(), StatusCode::UNAUTHORIZED);
+            assert!(res_exp.headers().get(header::SET_COOKIE).is_none());
+            let body_bytes = to_bytes(res_exp.into_body(), usize::MAX).await.unwrap();
+            let err_json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+            assert!(
+                err_json["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("kedaluwarsa"),
+                "pesan 401 harus menjelaskan sesi kedaluwarsa: {}",
+                err_json
+            );
+
+            // c) Request tanpa cookie -> 401 Unauthorized
+            let res_none = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res_none.status(), StatusCode::UNAUTHORIZED);
+            let none_bytes = to_bytes(res_none.into_body(), usize::MAX).await.unwrap();
+            let none_json: serde_json::Value = serde_json::from_slice(&none_bytes).unwrap();
+            assert!(!none_json["error"].as_str().unwrap_or("").is_empty());
+        }
     }
 }

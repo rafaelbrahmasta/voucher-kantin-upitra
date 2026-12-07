@@ -12,6 +12,7 @@ pub mod mail;
 pub mod mail_worker;
 pub mod mailer;
 pub mod models;
+pub mod monthly_xlsx;
 pub mod rate_limit;
 pub mod receipt_pdf;
 pub mod routes;

@@ -1,5 +1,5 @@
 import React, { Suspense, lazy } from 'react'
-import { Routes, Route, Link } from 'react-router-dom'
+import { Routes, Route } from 'react-router-dom'
 
 const Fallback = () => (
   <div className="min-h-screen bg-canvas flex items-center justify-center font-sans text-ink-secondary">

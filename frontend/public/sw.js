@@ -1,6 +1,8 @@
-const CACHE_NAME = 'voucher-kantin-scan-v1'
-const ASSETS_CACHE = 'voucher-kantin-assets-v1'
+const CACHE_NAME = 'voucher-kantin-scan-v3'
+const ASSETS_CACHE = 'voucher-kantin-assets-v3'
 const ASSETS_PREFIX = '/assets/'
+const SCAN_EXACT = '/scan'
+const SCAN_HTML = '/scan.html'
 const SCAN_PREFIX = '/scan/'
 const API_PREFIX = '/api/'
 
@@ -38,11 +40,18 @@ function isApi(url) {
 }
 
 function isAssets(url) {
-  return url.pathname.startsWith(ASSETS_PREFIX)
+  return url.origin === self.location.origin && url.pathname.startsWith(ASSETS_PREFIX)
 }
 
 function isScanNavigation(request) {
-  return request.mode === 'navigate' && new URL(request.url).pathname.startsWith(SCAN_PREFIX)
+  if (request.mode !== 'navigate') return false
+  const url = new URL(request.url)
+  return (
+    url.origin === self.location.origin &&
+    (url.pathname === SCAN_EXACT ||
+      url.pathname === SCAN_HTML ||
+      url.pathname.startsWith(SCAN_PREFIX))
+  )
 }
 
 async function cacheFirst(request) {
