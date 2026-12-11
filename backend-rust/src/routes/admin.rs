@@ -1,9 +1,10 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use axum_extra::extract::CookieJar;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::models::{MenuItemInput, StaffInput, TenantInput};
@@ -17,13 +18,26 @@ fn get_admin_user_id(jar: &CookieJar, key: &[u8]) -> Option<i64> {
         .map(|s| s.user_id)
 }
 
-fn get_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string())
+fn db_err_internal(
+    context: &str,
+    e: impl std::fmt::Display,
+) -> (StatusCode, Json<serde_json::Value>) {
+    tracing::error!("{}: {}", context, e);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": "Terjadi kesalahan internal pada server." })),
+    )
+}
+
+fn db_err_bad_request(
+    context: &str,
+    e: impl std::fmt::Display,
+) -> (StatusCode, Json<serde_json::Value>) {
+    tracing::warn!("{}: {}", context, e);
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": "Data yang dikirim tidak valid atau bentrok dengan data yang sudah ada." })),
+    )
 }
 
 // ── Admin Staff CRUD ──────────────────────────────────────────────
@@ -39,12 +53,7 @@ pub async fn handle_admin_staff_list(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let staff = crate::db::list_staff(&state.pool, query.q.as_deref())
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| db_err_internal("Gagal memuat daftar staf", e))?;
 
     let total = staff.len();
     let total_active = staff.iter().filter(|s| s.is_active).count();
@@ -63,12 +72,7 @@ pub async fn handle_admin_staff_get(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let staff = crate::db::get_staff(&state.pool, id)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?
+        .map_err(|e| db_err_internal("Gagal memuat detail staf", e))?
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
@@ -81,76 +85,127 @@ pub async fn handle_admin_staff_get(
 
 pub async fn handle_admin_staff_create(
     State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(payload): Json<StaffInput>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let id = crate::db::create_staff(&state.pool, &payload)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| db_err_bad_request("Gagal menambah staf", e))?;
+
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "STAFF_CREATE",
+        None,
+        serde_json::json!({
+            "staff_id": id,
+            "name": payload.name.trim(),
+            "email": payload.email.trim().to_lowercase(),
+            "unit": payload.unit.trim(),
+        }),
+        Some("Penambahan data staf oleh Admin IT"),
+        Some(&ip),
+    )
+    .await;
 
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
 
 pub async fn handle_admin_staff_update(
     State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<i64>,
     Json(payload): Json<StaffInput>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let before = crate::db::get_staff(&state.pool, id)
+        .await
+        .map_err(|e| db_err_internal("Gagal memeriksa staf sebelum update", e))?;
+
     crate::db::update_staff(&state.pool, id, &payload)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| db_err_bad_request("Gagal memperbarui staf", e))?;
+
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "STAFF_UPDATE",
+        None,
+        serde_json::json!({
+            "staff_id": id,
+            "before": before.as_ref().map(|s| serde_json::json!({
+                "name": s.name,
+                "email": s.email,
+                "unit": s.unit,
+                "is_active": s.is_active,
+            })),
+            "after": {
+                "name": payload.name.trim(),
+                "email": payload.email.trim().to_lowercase(),
+                "unit": payload.unit.trim(),
+                "is_active": payload.is_active,
+            }
+        }),
+        Some("Pembaruan data staf oleh Admin IT"),
+        Some(&ip),
+    )
+    .await;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 pub async fn handle_admin_staff_toggle(
     State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    crate::db::toggle_staff(&state.pool, id)
+    let new_active = crate::db::toggle_staff(&state.pool, id)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| db_err_bad_request("Gagal mengubah status aktif staf", e))?;
 
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "STAFF_TOGGLE",
+        None,
+        serde_json::json!({
+            "staff_id": id,
+            "is_active": new_active,
+        }),
+        Some(if new_active {
+            "Staf diaktifkan oleh Admin IT"
+        } else {
+            "Staf dinonaktifkan oleh Admin IT"
+        }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "ok": true, "isActive": new_active })))
 }
 
 pub async fn handle_admin_staff_delete(
     State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     crate::db::delete_staff(&state.pool, id)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-
-    Ok(Json(serde_json::json!({ "ok": true })))
-}
-
-pub async fn handle_admin_staff_resend_voucher(
-    State(state): State<Arc<AppState>>,
-    jar: CookieJar,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let msg = crate::issuer::resend_single_voucher(&state.pool, &state.config, id)
         .await
         .map_err(|e| {
             (
@@ -160,7 +215,42 @@ pub async fn handle_admin_staff_resend_voucher(
         })?;
 
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
-    let ip = get_ip(&headers);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "STAFF_DELETE",
+        None,
+        serde_json::json!({ "staff_id": id }),
+        Some("Penghapusan data staf tanpa riwayat voucher oleh Admin IT"),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn handle_admin_staff_resend_voucher(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let msg = crate::issuer::resend_single_voucher(&state.pool, &state.config, id)
+        .await
+        .map_err(|e| {
+            tracing::warn!("Gagal kirim ulang voucher staf id={}: {}", id, e);
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
+
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
     let _ = crate::db::write_audit_log(
         &state.pool,
         user_id,
@@ -180,28 +270,42 @@ pub async fn handle_admin_staff_resend_voucher(
 pub async fn handle_admin_tenants_list(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let tenants = crate::db::list_tenants(&state.pool).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    })?;
+    let tenants = crate::db::list_tenants(&state.pool)
+        .await
+        .map_err(|e| db_err_internal("Gagal memuat daftar tenant", e))?;
 
     Ok(Json(serde_json::json!({ "tenants": tenants })))
 }
 
 pub async fn handle_admin_tenant_create(
     State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(payload): Json<TenantInput>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let id = crate::db::create_tenant(&state.pool, &payload)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| db_err_bad_request("Gagal menambah stan kantin", e))?;
+
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "TENANT_CREATE",
+        None,
+        serde_json::json!({
+            "tenant_id": id,
+            "name": payload.name.trim(),
+            "bank_name": payload.bank_name,
+            "bank_account": payload.bank_account,
+        }),
+        Some("Penambahan stan kantin baru oleh Admin IT"),
+        Some(&ip),
+    )
+    .await;
 
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
@@ -210,21 +314,24 @@ pub async fn handle_admin_tenant_update(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<i64>,
     Json(payload): Json<TenantInput>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    crate::db::update_tenant(&state.pool, id, &payload)
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let diff = crate::db::update_tenant_with_diff(&state.pool, id, &payload, user_id)
         .await
-        .map_err(|e| {
+        .map_err(|e| db_err_bad_request("Gagal memperbarui data stan kantin", e))?
+        .ok_or_else(|| {
             (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Stan kantin tidak ditemukan." })),
             )
         })?;
 
-    // T-3: Jejak audit saat admin mengubah data rekening / info stan
-    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
-    let ip = get_ip(&headers);
+    // T-3 / A7: Jejak audit sebelum & sesudah perubahan data rekening / info stan
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
     let _ = crate::db::write_audit_log(
         &state.pool,
         user_id,
@@ -232,20 +339,33 @@ pub async fn handle_admin_tenant_update(
         None,
         serde_json::json!({
             "tenant_id": id,
-            "name": payload.name,
-            "bank_name": payload.bank_name,
-            "bank_account": payload.bank_account,
+            "name": payload.name.trim(),
+            "bank_changed": diff.bank_changed,
+            "old_bank_name": diff.old_bank_name,
+            "old_bank_account": diff.old_bank_account,
+            "new_bank_name": diff.new_bank_name,
+            "new_bank_account": diff.new_bank_account,
         }),
-        Some("Pembaruan data stan atau rekening pencairan dana kasir"),
+        Some(if diff.bank_changed {
+            "Perubahan rekening bank pencairan stan oleh Admin IT (butuh verifikasi Biro Keuangan)"
+        } else {
+            "Pembaruan profil stan kantin oleh Admin IT"
+        }),
         Some(&ip),
     )
     .await;
 
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bankChangePending": diff.bank_changed
+    })))
 }
 
 pub async fn handle_admin_tenant_delete(
     State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     crate::db::delete_tenant(&state.pool, id)
@@ -253,9 +373,23 @@ pub async fn handle_admin_tenant_delete(
         .map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
+                Json(serde_json::json!({ "error": e })),
             )
         })?;
+
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "TENANT_DELETE",
+        None,
+        serde_json::json!({ "tenant_id": id }),
+        Some("Penghapusan stan kantin tanpa transaksi oleh Admin IT"),
+        Some(&ip),
+    )
+    .await;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -264,53 +398,51 @@ pub async fn handle_admin_tenant_issue_code(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let code = crate::db::issue_pairing_code(&state.pool, id)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| db_err_bad_request("Gagal menerbitkan kode pairing stan", e))?;
 
     // T-3: Jejak audit saat kode pairing diterbitkan
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
-    let ip = get_ip(&headers);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
     let _ = crate::db::write_audit_log(
         &state.pool,
         user_id,
         "TENANT_PAIRING_CODE_ISSUED",
         None,
-        serde_json::json!({ "tenant_id": id }),
-        Some("Penerbitan kode aktivasi pairing kasir"),
+        serde_json::json!({ "tenant_id": id, "ttl_minutes": crate::db::PAIRING_CODE_TTL_MINUTES }),
+        Some("Penerbitan kode aktivasi pairing kasir (berlaku 15 menit, sekali pakai)"),
         Some(&ip),
     )
     .await;
 
     let formatted = crate::crypto::format_pairing_code(&code);
-    Ok(Json(serde_json::json!({ "ok": true, "code": formatted })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "code": formatted,
+        "expiresInMinutes": crate::db::PAIRING_CODE_TTL_MINUTES
+    })))
 }
 
 pub async fn handle_admin_tenant_revoke(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     crate::db::revoke_devices(&state.pool, id)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| db_err_bad_request("Gagal mencabut perangkat kasir stan", e))?;
 
     // T-3: Jejak audit saat seluruh perangkat kasir dicabut
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
-    let ip = get_ip(&headers);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
     let _ = crate::db::write_audit_log(
         &state.pool,
         user_id,
@@ -336,9 +468,11 @@ pub async fn handle_admin_summary(
     State(state): State<Arc<AppState>>,
     Query(query): Query<DateQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
     let date_str = query
         .tanggal
-        .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| chrono::Utc::now().with_timezone(&wib).format("%Y-%m-%d").to_string());
 
     let sum_sql = r#"
         SELECT count(*) AS issued,
@@ -352,12 +486,7 @@ pub async fn handle_admin_summary(
         .bind(&date_str)
         .fetch_one(&state.pool)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| db_err_internal("Gagal memuat ringkasan harian admin", e))?;
 
     use sqlx::Row;
     let issued: i64 = row.get("issued");
@@ -580,6 +709,7 @@ pub async fn handle_admin_issue_vouchers(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(payload): Json<Option<IssueVoucherQuery>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let target_date = payload
@@ -592,16 +722,12 @@ pub async fn handle_admin_issue_vouchers(
     let summary =
         crate::issuer::run_issue_vouchers(&state.pool, &state.config, target_date, force, resend)
             .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e })),
-                )
-            })?;
+            .map_err(|e| db_err_internal("Gagal menerbitkan voucher harian", e))?;
 
     // T-3: Jejak audit penerbitan voucher harian oleh Admin IT
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
-    let ip = get_ip(&headers);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
     let _ = crate::db::write_audit_log(
         &state.pool,
         user_id,
@@ -631,13 +757,16 @@ pub async fn handle_admin_voucher_preview(
     let today = chrono::Utc::now().with_timezone(&wib).date_naive();
     let date_str = today.format("%Y-%m-%d").to_string();
 
-    let sample_code = "UP-2026-X89K2P";
-    let sample_payload = format!("UPITRA:SAMPLE:{}", today.format("%Y%m%d"));
+    // A6: Pratinjau desain untuk Admin IT HANYA memakai data contoh palsu (tidak pernah membaca DB voucher asli).
+    let sample_code = "UP-CONTOH-0000";
+    let sample_payload = format!("UPITRA:CONTOH:TIDAK-BERLAKU:{}", today.format("%Y%m%d"));
     let qr_png_base64 = crate::mailer::generate_qr_png_base64(&sample_payload).unwrap_or_default();
 
     Ok(Json(serde_json::json!({
-        "staff_name": "Dr. Ir. Dosen UPITRA, M.Kom",
-        "staff_email": "dosen.sample@upitra.ac.id",
+        "is_sample": true,
+        "sample_notice": "Pratinjau contoh (bukan voucher aktif staf). Kode voucher asli hanya dikirim ke email masing-masing penerima.",
+        "staff_name": "Dr. Contoh Dosen UPITRA (Simulasi)",
+        "staff_email": "contoh.dosen@upitra.ac.id",
         "unit": "Fakultas Teknologi Informasi",
         "date_str": date_str,
         "amount": 5000,
@@ -649,6 +778,8 @@ pub async fn handle_admin_voucher_preview(
     })))
 }
 
+/// A6: Admin hanya boleh melihat status voucher staf (terbit, terkirim, terpakai, jam, kantin),
+/// TIDAK PERNAH boleh membaca short_code, qr_payload, maupun gambar QR asli staf.
 pub async fn handle_admin_staff_get_voucher(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
@@ -660,7 +791,7 @@ pub async fn handle_admin_staff_get_voucher(
     let sql = r#"
         SELECT s.id AS staff_id, s.name AS staff_name, s.email AS staff_email, s.unit, s.is_active,
                v.id AS voucher_id, v.amount, v.status::text AS voucher_status,
-               v.short_code, v.qr_payload, (v.email_sent_at IS NOT NULL) AS email_sent,
+               (v.email_sent_at IS NOT NULL) AS email_sent,
                v.used_at, t.name AS tenant_name
         FROM staff s
         LEFT JOIN vouchers v ON v.staff_id = s.id AND v.voucher_date = $2
@@ -673,12 +804,7 @@ pub async fn handle_admin_staff_get_voucher(
         .bind(today)
         .fetch_optional(&state.pool)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?
+        .map_err(|e| db_err_internal("Gagal memuat status voucher staf", e))?
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
@@ -725,14 +851,8 @@ pub async fn handle_admin_staff_get_voucher(
     let amount: i32 = final_row.get("amount");
     let status: String = final_row.get("voucher_status");
     let email_sent: bool = final_row.get("email_sent");
-    let short_code: Option<String> = final_row.get("short_code");
-    let qr_payload: Option<String> = final_row.get("qr_payload");
     let used_at: Option<chrono::DateTime<chrono::Utc>> = final_row.get("used_at");
     let tenant_name: Option<String> = final_row.get("tenant_name");
-
-    let short_code_val = short_code.unwrap_or_else(|| "UP-KANTIN".to_string());
-    let qr_payload_val = qr_payload.unwrap_or_else(|| format!("UPITRA:VOUCHER:{}", voucher_id));
-    let qr_png_base64 = crate::mailer::generate_qr_png_base64(&qr_payload_val).unwrap_or_default();
 
     Ok(Json(serde_json::json!({
         "staff_id": id,
@@ -744,12 +864,10 @@ pub async fn handle_admin_staff_get_voucher(
         "amount": amount,
         "status": status,
         "email_sent": email_sent,
-        "short_code": short_code_val,
-        "qr_payload": qr_payload_val,
-        "qr_png_base64": qr_png_base64,
         "valid_hours": "10.00 – 16.00 WIB",
         "used_at": used_at.map(|t| t.to_rfc3339()),
         "tenant_name": tenant_name,
+        "code_hidden": true,
     })))
 }
 
@@ -761,62 +879,107 @@ pub async fn handle_admin_tenant_menu_list(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let items = crate::db::list_menu_items(&state.pool, tenant_id, false)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| db_err_internal("Gagal memuat daftar menu stan", e))?;
 
     Ok(Json(serde_json::json!({ "items": items })))
 }
 
 pub async fn handle_admin_tenant_menu_create(
     State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(tenant_id): Path<i64>,
     Json(payload): Json<MenuItemInput>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let id = crate::db::create_menu_item(&state.pool, tenant_id, &payload)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| db_err_bad_request("Gagal menambah item menu stan", e))?;
+
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "MENU_CREATE",
+        None,
+        serde_json::json!({
+            "tenant_id": tenant_id,
+            "menu_item_id": id,
+            "name": payload.name.trim(),
+            "price": payload.price,
+        }),
+        Some("Penambahan menu stan oleh Admin IT"),
+        Some(&ip),
+    )
+    .await;
 
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
 
 pub async fn handle_admin_tenant_menu_update(
     State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path((tenant_id, id)): Path<(i64, i64)>,
     Json(payload): Json<MenuItemInput>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     crate::db::update_menu_item(&state.pool, id, tenant_id, &payload)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| db_err_bad_request("Gagal memperbarui item menu stan", e))?;
+
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "MENU_UPDATE",
+        None,
+        serde_json::json!({
+            "tenant_id": tenant_id,
+            "menu_item_id": id,
+            "name": payload.name.trim(),
+            "price": payload.price,
+            "available": payload.available,
+        }),
+        Some("Pembaruan menu stan oleh Admin IT"),
+        Some(&ip),
+    )
+    .await;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 pub async fn handle_admin_tenant_menu_delete(
     State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path((tenant_id, id)): Path<(i64, i64)>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     crate::db::delete_menu_item(&state.pool, id, tenant_id)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| db_err_bad_request("Gagal menghapus item menu stan", e))?;
+
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "MENU_DELETE",
+        None,
+        serde_json::json!({
+            "tenant_id": tenant_id,
+            "menu_item_id": id,
+        }),
+        Some("Penghapusan menu stan oleh Admin IT"),
+        Some(&ip),
+    )
+    .await;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -879,6 +1042,7 @@ pub async fn handle_admin_payout_adjust(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(payout_id): Path<i64>,
     Json(payload): Json<AdminPayoutAdjustRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -893,14 +1057,10 @@ pub async fn handle_admin_payout_adjust(
 
     let (delta, note) =
         validate_payout_adjust_input(payload.adjustment_amount, &payload.adjustment_note)?;
-    let client_ip = get_ip(&headers);
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
-    let err_internal = |e: sqlx::Error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    };
+    let err_internal = |e: sqlx::Error| db_err_internal("Gagal memproses adjustment payout", e);
 
     let mut tx = state.pool.begin().await.map_err(err_internal)?;
 
@@ -1171,20 +1331,32 @@ fn bytes_to_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_audit_row_chain(
     expected_prev_hash: &[u8],
     prev_hash: &[u8],
     action: &str,
     user_id: Option<i64>,
+    voucher_id: Option<i64>,
     created_at: chrono::DateTime<chrono::Utc>,
     detail: &serde_json::Value,
+    reason: Option<&str>,
+    ip: Option<&str>,
     row_hash: &[u8],
 ) -> bool {
     if prev_hash != expected_prev_hash {
         return false;
     }
-    let expected_row_hash =
-        crate::db::compute_audit_row_hash(prev_hash, action, user_id, created_at, detail);
+    let expected_row_hash = crate::db::compute_audit_row_hash(
+        prev_hash,
+        action,
+        user_id,
+        voucher_id,
+        created_at,
+        detail,
+        reason,
+        ip,
+    );
     row_hash == expected_row_hash.as_slice()
 }
 
@@ -1197,12 +1369,7 @@ pub async fn handle_admin_audit(
     let admin_user_id = get_admin_user_id(&jar, &state.config.qr_key);
     let validated = validate_audit_query(&query)?;
 
-    let err_internal = |e: sqlx::Error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    };
+    let err_internal = |e: sqlx::Error| db_err_internal("Gagal membaca log audit", e);
 
     let total: i64 = sqlx::query_scalar(
         r#"
@@ -1300,8 +1467,11 @@ pub async fn handle_admin_audit(
             &prev_hash,
             &action,
             user_id,
+            voucher_id,
             created_at,
             &detail,
+            reason.as_deref(),
+            ip.as_deref(),
             &row_hash,
         );
         if !chain_valid {
@@ -1390,7 +1560,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_adjust_endpoint_rejects_finance_role_and_invalid_body_with_401_400() {
+    async fn test_adjust_endpoint_rejects_finance_role_with_401() {
         let mut cfg = crate::config::test_config_for_env("dev");
         cfg.qr_key = b"admin-adjust-unit-test-key-32by!".to_vec();
         let qr_key = cfg.qr_key.clone();
@@ -1418,28 +1588,20 @@ mod tests {
             .with_state(state);
 
         let now = chrono::Utc::now().timestamp();
-        let admin_tok = crate::crypto::encode_admin_session_with_abs(
-            &qr_key,
-            &crate::crypto::AdminSession {
-                user_id: 1,
-                display_name: "Admin IT".to_string(),
-                role: "admin".to_string(),
-            },
-            now + 900,
-            now + 3600,
-        );
         let finance_tok = crate::crypto::encode_admin_session_with_abs(
             &qr_key,
             &crate::crypto::AdminSession {
                 user_id: 2,
                 display_name: "Finance Staff".to_string(),
                 role: "finance".to_string(),
+                session_version: 1,
             },
             now + 900,
             now + 3600,
         );
 
-        // 1. User role finance (pakai finance_sess atau admin_sess) ditolak -> 401
+        // A2: sesi diverifikasi ke database (fail-closed) dan peran finance ditolak -> 401.
+        // Validasi body (amount/note) diuji murni di `test_validate_payout_adjust_input_and_note_accumulation`.
         for cookie_hdr in [
             format!("finance_sess={}", finance_tok),
             format!("admin_sess={}", finance_tok),
@@ -1460,49 +1622,6 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(res_fin.status(), StatusCode::UNAUTHORIZED);
-        }
-
-        // 2. adjustment_amount = 0 -> 400
-        let res_zero = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/admin/payouts/1/adjust")
-                    .header(header::COOKIE, format!("admin_sess={}", admin_tok))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"adjustment_amount":0,"adjustment_note":"Nol"}"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res_zero.status(), StatusCode::BAD_REQUEST);
-        let zero_bytes = to_bytes(res_zero.into_body(), usize::MAX).await.unwrap();
-        let zero_json: serde_json::Value = serde_json::from_slice(&zero_bytes).unwrap();
-        assert!(!zero_json["error"].as_str().unwrap_or("").is_empty());
-
-        // 3. adjustment_note kosong -> 400
-        for body_str in [
-            r#"{"adjustment_amount":-5000,"adjustment_note":""}"#,
-            r#"{"adjustment_amount":5000,"adjustment_note":"   "}"#,
-            r#"{"adjustment_amount":5000}"#,
-        ] {
-            let res_note = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(Method::POST)
-                        .uri("/api/admin/payouts/1/adjust")
-                        .header(header::COOKIE, format!("admin_sess={}", admin_tok))
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(body_str))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(res_note.status(), StatusCode::BAD_REQUEST);
         }
 
         // 4. Validasi status payout: 'confirmed' & 'transferred' diperbolehkan; 'pending' & 'cancelled' ditolak -> 409
@@ -1589,25 +1708,23 @@ mod tests {
             ));
         let app = Router::new()
             .nest("/api/admin", admin_routes)
+            .with_state(state.clone());
+        // Validasi query diuji tanpa middleware (middleware memerlukan DB nyata pada A2).
+        let open_app = Router::new()
+            .nest(
+                "/api/admin",
+                Router::new().route("/audit", get(handle_admin_audit)),
+            )
             .with_state(state);
 
         let now = chrono::Utc::now().timestamp();
-        let admin_tok = crate::crypto::encode_admin_session_with_abs(
-            &qr_key,
-            &crate::crypto::AdminSession {
-                user_id: 1,
-                display_name: "Admin Audit Unit".to_string(),
-                role: "admin".to_string(),
-            },
-            now + 900,
-            now + 3600,
-        );
         let finance_tok = crate::crypto::encode_admin_session_with_abs(
             &qr_key,
             &crate::crypto::AdminSession {
                 user_id: 2,
                 display_name: "Finance Unit".to_string(),
                 role: "finance".to_string(),
+                session_version: 1,
             },
             now + 900,
             now + 3600,
@@ -1648,13 +1765,12 @@ mod tests {
             "/api/admin/audit?limit=xyz",
             "/api/admin/audit?user_id=notanint",
         ] {
-            let res_bad = app
+            let res_bad = open_app
                 .clone()
                 .oneshot(
                     Request::builder()
                         .method(Method::GET)
                         .uri(uri)
-                        .header(header::COOKIE, format!("admin_sess={}", admin_tok))
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -1711,16 +1827,27 @@ mod tests {
         let genesis = vec![0u8; 32];
         let ts1 = chrono::Utc::now();
         let detail1 = serde_json::json!({ "amount": 5000, "note": "row1" });
-        let hash1 =
-            crate::db::compute_audit_row_hash(&genesis, "LOGIN_SUCCESS", Some(5), ts1, &detail1);
+        let hash1 = crate::db::compute_audit_row_hash(
+            &genesis,
+            "LOGIN_SUCCESS",
+            Some(5),
+            Some(42),
+            ts1,
+            &detail1,
+            Some("alasan valid"),
+            Some("127.0.0.1"),
+        );
 
         assert!(verify_audit_row_chain(
             &genesis,
             &genesis,
             "LOGIN_SUCCESS",
             Some(5),
+            Some(42),
             ts1,
             &detail1,
+            Some("alasan valid"),
+            Some("127.0.0.1"),
             &hash1
         ));
 
@@ -1731,8 +1858,11 @@ mod tests {
             &genesis,
             "LOGIN_SUCCESS",
             Some(5),
+            Some(42),
             ts1,
             &detail1,
+            Some("alasan valid"),
+            Some("127.0.0.1"),
             &tampered_hash
         ));
 
@@ -1742,8 +1872,25 @@ mod tests {
             &genesis,
             "LOGIN_SUCCESS",
             Some(5),
+            Some(42),
             ts1,
             &tampered_detail,
+            Some("alasan valid"),
+            Some("127.0.0.1"),
+            &hash1
+        ));
+
+        // Mengubah reason atau ip atau voucher_id harus ikut mematahkan validitas baris
+        assert!(!verify_audit_row_chain(
+            &genesis,
+            &genesis,
+            "LOGIN_SUCCESS",
+            Some(5),
+            Some(42),
+            ts1,
+            &detail1,
+            Some("alasan dipalsukan"),
+            Some("127.0.0.1"),
             &hash1
         ));
 
@@ -1753,8 +1900,11 @@ mod tests {
             &genesis,
             "LOGIN_SUCCESS",
             Some(5),
+            Some(42),
             ts1,
             &detail1,
+            Some("alasan valid"),
+            Some("127.0.0.1"),
             &hash1
         ));
 

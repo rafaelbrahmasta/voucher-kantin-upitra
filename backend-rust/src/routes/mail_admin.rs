@@ -1,9 +1,10 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{middleware, Json, Router};
 use axum_extra::extract::CookieJar;
 use serde::Deserialize;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::employee_normalization::is_valid_email;
@@ -19,15 +20,6 @@ fn get_admin_session_info(jar: &CookieJar, key: &[u8]) -> Option<(i64, String)> 
     jar.get("admin_sess")
         .and_then(|c| crate::crypto::decode_admin_session(key, c.value(), now_unix))
         .map(|s| (s.user_id, s.display_name))
-}
-
-fn get_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
 fn api_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
@@ -280,17 +272,20 @@ pub async fn handle_mail_test(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(payload): Json<MailTestRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let sess = get_admin_session_info(&jar, &state.config.qr_key);
     let user_id = sess.as_ref().map(|(id, _)| *id);
     let admin_display = sess.as_ref().map(|(_, d)| d.as_str()).unwrap_or("Admin IT");
-    let ip = get_ip(&headers);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
     let provider = build_mail_provider(&state.config).map_err(|e| {
+        tracing::error!("Konfigurasi mail provider tidak valid: {}", e);
         api_err(
             StatusCode::BAD_REQUEST,
-            format!("Konfigurasi mail provider tidak valid: {}", e),
+            "Konfigurasi mail provider tidak valid.",
         )
     })?;
 
@@ -375,11 +370,18 @@ pub async fn handle_mail_outbox_retry(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let updated = crate::db::retry_failed_outbox_item(&state.pool, id)
         .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(|e| {
+            tracing::error!("Gagal retry email outbox id={}: {}", id, e);
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Gagal memproses ulang antrean email.",
+            )
+        })?
         .ok_or_else(|| {
             api_err(
                 StatusCode::BAD_REQUEST,
@@ -388,7 +390,8 @@ pub async fn handle_mail_outbox_retry(
         })?;
 
     let user_id = get_admin_session_info(&jar, &state.config.qr_key).map(|(uid, _)| uid);
-    let ip = get_ip(&headers);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
     let _ = crate::db::write_audit_log(
         &state.pool,
         user_id,

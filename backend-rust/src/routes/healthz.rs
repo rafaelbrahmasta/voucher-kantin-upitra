@@ -10,6 +10,7 @@ use std::time::Duration;
 use crate::AppState;
 
 const HEALTHZ_DB_TIMEOUT: Duration = Duration::from_secs(3);
+const HEALTHZ_GENERIC_ERROR: &str = "Layanan sedang tidak tersedia.";
 
 /// Cek konektivitas PostgreSQL memakai query `SELECT 1`.
 pub async fn check_healthz(pool: &PgPool) -> (StatusCode, Value) {
@@ -29,26 +30,24 @@ pub async fn check_healthz(pool: &PgPool) -> (StatusCode, Value) {
             }),
         ),
         Ok(Err(e)) => {
-            let err_msg = e.to_string();
-            tracing::warn!("Healthz database check gagal: {}", err_msg);
+            tracing::warn!("Healthz database check gagal: {}", e);
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({
                     "status": "error",
                     "database": "disconnected",
-                    "error": err_msg,
+                    "error": HEALTHZ_GENERIC_ERROR,
                 }),
             )
         }
         Err(_) => {
-            let err_msg = "Timeout memeriksa koneksi database".to_string();
             tracing::warn!("Healthz database check timeout ({:?})", HEALTHZ_DB_TIMEOUT);
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({
                     "status": "error",
                     "database": "disconnected",
-                    "error": err_msg,
+                    "error": HEALTHZ_GENERIC_ERROR,
                 }),
             )
         }
@@ -83,8 +82,9 @@ mod tests {
             dev_tenant_id: 1,
             dev_user_id: 1,
             cookie_samesite: "lax".to_string(),
-            cookie_secure: None,
+            cookie_secure: false,
             tenant_cookie_cross_site: false,
+            trust_proxy: false,
             allow_password_login: true,
             voucher_auto_issue_enabled: false,
             mail_provider: "dry_run".to_string(),
@@ -107,6 +107,7 @@ mod tests {
             ms_tenant_id: None,
             ms_client_id: None,
             ms_client_secret: None,
+            ms_redirect_uri: None,
             ms_mail_from: None,
         }
     }

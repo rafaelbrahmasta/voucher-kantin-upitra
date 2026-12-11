@@ -33,21 +33,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sqlx::raw_sql(&sql_0003).execute(&pool).await?;
     println!("✅ 0003_admin_login.sql selesai.");
 
-    // Jalankan seed dev data jika diperlukan
-    println!("Menjalankan deploy/dev_seed.sql...");
-    if let Ok(seed_sql) = fs::read_to_string("../deploy/dev_seed.sql")
-        .or_else(|_| fs::read_to_string("deploy/dev_seed.sql"))
-    {
-        let _ = sqlx::raw_sql(&seed_sql).execute(&pool).await;
-        println!("✅ deploy/dev_seed.sql selesai.");
-    }
+    // Seed dev data HANYA jika diizinkan secara eksplisit via argumen --seed-dev
+    // atau environment ALLOW_DEV_SEED=true (mencegah data contoh masuk database produksi).
+    let allow_dev_seed = std::env::args().any(|a| a == "--seed-dev")
+        || matches!(
+            std::env::var("ALLOW_DEV_SEED").ok().as_deref(),
+            Some("true" | "1" | "yes")
+        );
 
-    println!("Menjalankan deploy/dev_menu_seed.sql...");
-    if let Ok(menu_sql) = fs::read_to_string("../deploy/dev_menu_seed.sql")
-        .or_else(|_| fs::read_to_string("deploy/dev_menu_seed.sql"))
-    {
-        let _ = sqlx::raw_sql(&menu_sql).execute(&pool).await;
-        println!("✅ deploy/dev_menu_seed.sql selesai.");
+    if allow_dev_seed {
+        println!("Menjalankan deploy/dev_seed.sql (--seed-dev aktif)...");
+        if let Ok(seed_sql) = fs::read_to_string("../deploy/dev_seed.sql")
+            .or_else(|_| fs::read_to_string("deploy/dev_seed.sql"))
+        {
+            sqlx::raw_sql(&seed_sql).execute(&pool).await?;
+            println!("✅ deploy/dev_seed.sql selesai.");
+        }
+
+        println!("Menjalankan deploy/dev_menu_seed.sql (--seed-dev aktif)...");
+        if let Ok(menu_sql) = fs::read_to_string("../deploy/dev_menu_seed.sql")
+            .or_else(|_| fs::read_to_string("deploy/dev_menu_seed.sql"))
+        {
+            sqlx::raw_sql(&menu_sql).execute(&pool).await?;
+            println!("✅ deploy/dev_menu_seed.sql selesai.");
+        }
+    } else {
+        println!("⏭️  Data contoh (dev_seed.sql & dev_menu_seed.sql) dilewati demi keamanan produksi. Gunakan flag --seed-dev bila memang dibutuhkan.");
     }
 
     println!("============================================================");

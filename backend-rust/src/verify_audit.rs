@@ -45,7 +45,7 @@ pub async fn verify_audit_chain_from_checkpoint(
     loop {
         let rows = sqlx::query(
             r#"
-            SELECT id, created_at, user_id, action, detail, prev_hash, row_hash
+            SELECT id, created_at, user_id, action, voucher_id, detail, reason, host(ip) AS ip_str, prev_hash, row_hash
             FROM audit_log
             WHERE id > $1
             ORDER BY id ASC
@@ -67,7 +67,10 @@ pub async fn verify_audit_chain_from_checkpoint(
             let created_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
             let user_id: Option<i64> = row.get("user_id");
             let action: String = row.get("action");
+            let voucher_id: Option<i64> = row.get("voucher_id");
             let detail: serde_json::Value = row.get("detail");
+            let reason: Option<String> = row.get("reason");
+            let ip: Option<String> = row.get("ip_str");
             let prev_hash: Vec<u8> = row.get("prev_hash");
             let row_hash: Vec<u8> = row.get("row_hash");
 
@@ -87,8 +90,16 @@ pub async fn verify_audit_chain_from_checkpoint(
                 });
             }
 
-            let expected_hash =
-                compute_audit_row_hash(&prev_hash, &action, user_id, created_at, &detail);
+            let expected_hash = compute_audit_row_hash(
+                &prev_hash,
+                &action,
+                user_id,
+                voucher_id,
+                created_at,
+                &detail,
+                reason.as_deref(),
+                ip.as_deref(),
+            );
             if row_hash != expected_hash {
                 return Ok(VerifyAuditReport {
                     checked_rows,

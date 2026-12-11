@@ -175,16 +175,26 @@ fn verify_cookie_payload(secret_key: &[u8], cookie_val: &str) -> Option<String> 
     let payload = String::from_utf8(payload_bytes).ok()?;
 
     let expected = sign_cookie_payload(secret_key, &payload);
-    if expected == cookie_val {
+    if constant_time_eq(expected.as_bytes(), cookie_val.as_bytes()) {
         Some(payload)
     } else {
         None
     }
 }
 
-// Admin / Finance Session:
-// Format 5 bagian (baru): "user_id|display_name|role|exp_unix|abs_exp_unix"
-// Format 4 bagian (lama, tetap didukung): "user_id|display_name|role|exp_unix" (abs_exp_unix = exp_unix)
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+// Admin / Finance Session (A2):
+// Format 6 bagian: "user_id|display_name|role|exp_unix|abs_exp_unix|session_version"
 pub fn admin_session_key(qr_key: &[u8]) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(qr_key).expect("HMAC");
     mac.update(b"admin-session-v1");
@@ -196,6 +206,7 @@ pub struct AdminSession {
     pub user_id: i64,
     pub display_name: String,
     pub role: String,
+    pub session_version: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -218,9 +229,10 @@ pub fn encode_admin_session_with_abs(
     abs_exp_unix: i64,
 ) -> String {
     let secret = admin_session_key(key);
+    let safe_name = sess.display_name.replace('|', " ");
     let payload = format!(
-        "{}|{}|{}|{}|{}",
-        sess.user_id, sess.display_name, sess.role, exp_unix, abs_exp_unix
+        "{}|{}|{}|{}|{}|{}",
+        sess.user_id, safe_name, sess.role, exp_unix, abs_exp_unix, sess.session_version
     );
     sign_cookie_payload(&secret, &payload)
 }
@@ -237,18 +249,15 @@ pub fn decode_admin_session_checked(
     let secret = admin_session_key(key);
     let payload = verify_cookie_payload(&secret, cookie_val).ok_or(AdminSessionDecodeError::Invalid)?;
     let parts: Vec<&str> = payload.split('|').collect();
-    if parts.len() != 4 && parts.len() != 5 {
+    if parts.len() != 6 {
         return Err(AdminSessionDecodeError::Invalid);
     }
     let user_id: i64 = parts[0].parse().map_err(|_| AdminSessionDecodeError::Invalid)?;
     let display_name = parts[1].to_string();
     let role = parts[2].to_string();
     let exp_unix: i64 = parts[3].parse().map_err(|_| AdminSessionDecodeError::Invalid)?;
-    let abs_exp_unix: i64 = if parts.len() == 5 {
-        parts[4].parse().map_err(|_| AdminSessionDecodeError::Invalid)?
-    } else {
-        exp_unix
-    };
+    let abs_exp_unix: i64 = parts[4].parse().map_err(|_| AdminSessionDecodeError::Invalid)?;
+    let session_version: i32 = parts[5].parse().map_err(|_| AdminSessionDecodeError::Invalid)?;
 
     if now_unix > exp_unix || now_unix > abs_exp_unix {
         return Err(AdminSessionDecodeError::Expired);
@@ -259,6 +268,7 @@ pub fn decode_admin_session_checked(
             user_id,
             display_name,
             role,
+            session_version,
         },
         exp_unix,
         abs_exp_unix,
@@ -374,12 +384,14 @@ mod tests {
             user_id: 3,
             display_name: "Admin Super IT".to_string(),
             role: "admin".to_string(),
+            session_version: 2,
         };
 
         let encoded = encode_admin_session(key, &sess, exp);
         let decoded = decode_admin_session(key, &encoded, now).expect("Must decode");
         assert_eq!(decoded.user_id, 3);
         assert_eq!(decoded.role, "admin");
+        assert_eq!(decoded.session_version, 2);
 
         // Expired test
         let expired = decode_admin_session(key, &encoded, exp + 10);
@@ -397,6 +409,7 @@ mod tests {
             user_id: 7,
             display_name: "Finance Staff".to_string(),
             role: "finance".to_string(),
+            session_version: 1,
         };
 
         let encoded = encode_admin_session_with_abs(key, &sess, idle_exp, abs_exp);
@@ -416,32 +429,28 @@ mod tests {
     }
 
     #[test]
-    fn test_admin_session_legacy_4part_and_tampered_abs_exp() {
+    fn test_admin_session_rejects_unversioned_and_tampered_tokens() {
         let key = b"dev-only-qr-key-change-me-0123456789abcdef";
         let secret = admin_session_key(key);
         let now = 1_700_000_000;
         let legacy_exp = now + 600;
 
-        // Token 4 bagian lama harus tetap terbaca dan abs_exp_unix mengikuti exp_unix
+        // Token 4/5 bagian lama tanpa session_version wajib ditolak setelah hardening
         let legacy_payload = format!("3|Admin IT|admin|{}", legacy_exp);
         let legacy_cookie = sign_cookie_payload(&secret, &legacy_payload);
-        let decoded = decode_admin_session_with_meta(key, &legacy_cookie, now)
-            .expect("Legacy 4-part must decode");
-        assert_eq!(decoded.session.user_id, 3);
-        assert_eq!(decoded.exp_unix, legacy_exp);
-        assert_eq!(decoded.abs_exp_unix, legacy_exp);
-        assert!(decode_admin_session_with_meta(key, &legacy_cookie, legacy_exp + 1).is_none());
+        assert!(decode_admin_session_with_meta(key, &legacy_cookie, now).is_none());
 
-        // Klien memodifikasi abs_exp_unix tanpa tanda tangan HMAC baru harus ditolak
+        // Klien memodifikasi abs_exp_unix atau session_version tanpa tanda tangan HMAC baru harus ditolak
         let sess = AdminSession {
             user_id: 3,
             display_name: "Admin IT".to_string(),
             role: "admin".to_string(),
+            session_version: 1,
         };
-        let valid_5part = encode_admin_session_with_abs(key, &sess, now + 900, now + 300);
-        let dot = valid_5part.find('.').unwrap();
-        let sig_b64 = &valid_5part[dot + 1..];
-        let tampered_payload = format!("3|Admin IT|admin|{}|{}", now + 900, now + 99_999);
+        let valid_6part = encode_admin_session_with_abs(key, &sess, now + 900, now + 300);
+        let dot = valid_6part.find('.').unwrap();
+        let sig_b64 = &valid_6part[dot + 1..];
+        let tampered_payload = format!("3|Admin IT|admin|{}|{}|1", now + 900, now + 99_999);
         let tampered_cookie = format!("{}.{}", B64.encode(tampered_payload), sig_b64);
         assert!(decode_admin_session_with_meta(key, &tampered_cookie, now).is_none());
     }

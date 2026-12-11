@@ -17,10 +17,6 @@ pub struct Staff {
     #[serde(default)]
     pub today_voucher_id: Option<i64>,
     #[serde(default)]
-    pub today_voucher_code: Option<String>,
-    #[serde(default)]
-    pub today_qr_payload: Option<String>,
-    #[serde(default)]
     pub today_voucher_status: Option<String>,
     #[serde(default)]
     pub today_voucher_email_sent: Option<bool>,
@@ -84,6 +80,10 @@ pub struct Tenant {
     #[serde(default)]
     pub has_device: bool,
     pub menu_count: Option<i64>,
+    #[serde(default)]
+    pub bank_change_pending: bool,
+    #[serde(default)]
+    pub bank_changed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -110,6 +110,12 @@ pub struct User {
     pub password_hash: Option<String>,
     pub display_name: String,
     pub is_active: bool,
+    #[serde(default = "default_session_version")]
+    pub session_version: i32,
+}
+
+fn default_session_version() -> i32 {
+    1
 }
 
 // ── Menu Items ────────────────────────────────────────────────────
@@ -181,7 +187,6 @@ pub struct ScanResult {
 pub struct RecentScanItem {
     pub staff_name: String,
     pub unit: String,
-    pub short_code: Option<String>,
     pub amount: i32,
     pub used_at: String,
 }

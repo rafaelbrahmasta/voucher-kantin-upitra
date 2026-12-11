@@ -1,4 +1,4 @@
-use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+﻿use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::future::Future;
@@ -83,8 +83,9 @@ async fn get_test_pool_and_cfg() -> (PgPool, Config) {
         dev_tenant_id: 1,
         dev_user_id: 1,
         cookie_samesite: "strict".to_string(),
-        cookie_secure: None,
+        cookie_secure: false,
         tenant_cookie_cross_site: false,
+        trust_proxy: false,
         allow_password_login: true,
         voucher_auto_issue_enabled: false,
         mail_provider: "dry_run".to_string(),
@@ -107,6 +108,7 @@ async fn get_test_pool_and_cfg() -> (PgPool, Config) {
         ms_tenant_id: None,
         ms_client_id: None,
         ms_client_secret: None,
+        ms_redirect_uri: None,
         ms_mail_from: None,
     });
     cfg.database_url = test_db_url;
@@ -120,12 +122,12 @@ fn unique_id() -> i64 {
     Utc::now().timestamp_nanos_opt().unwrap_or(0).abs()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // C4.1: Outbox & Email gagal -> voucher tetap 'issued' dengan email_sent_at NULL
 //       dan outbox berstatus 'failed'; penerbitan ulang membuat token baru;
 //       saat worker berhasil ('sent'), token LAMA ditolak oleh
 //       scan_by_token_hash (bukan 'ok'), token BARU diterima ('ok').
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_c4_1_email_failure_and_token_invalidation() -> Result<(), Box<dyn std::error::Error>>
@@ -174,7 +176,7 @@ async fn test_c4_1_email_failure_and_token_invalidation() -> Result<(), Box<dyn 
     let res = run_issue_vouchers(&pool, &cfg, Some(test_date), true, false).await?;
     assert!(res.issued_count >= 1);
 
-    let row: (i64, Vec<u8>, Option<DateTime<Utc>>, String, String) = sqlx::query_as(
+    let row: (i64, Vec<u8>, Option<DateTime<Utc>>, String, Option<String>) = sqlx::query_as(
         "SELECT id, token_hash, email_sent_at, status::text, short_code FROM vouchers WHERE staff_id = $1 AND voucher_date = $2"
     )
     .bind(staff_id)
@@ -184,12 +186,15 @@ async fn test_c4_1_email_failure_and_token_invalidation() -> Result<(), Box<dyn 
 
     let voucher_id = row.0;
     let old_token_hash = row.1;
-    let short_code = row.4;
     assert!(
         row.2.is_none(),
         "email_sent_at harus NULL sebelum worker mengirim"
     );
     assert_eq!(row.3, "issued");
+    assert!(
+        row.4.is_none(),
+        "short_code polos tidak boleh disimpan di tabel vouchers"
+    );
 
     let outbox_init: (i64, String, String, String, Option<String>) = sqlx::query_as(
         "SELECT id, status::text, body, body_text, inline_cid FROM email_outbox WHERE voucher_id = $1 ORDER BY id DESC LIMIT 1"
@@ -206,9 +211,26 @@ async fn test_c4_1_email_failure_and_token_invalidation() -> Result<(), Box<dyn 
         !outbox_init.2.contains("data:image/png;base64"),
         "HTML outbox tidak boleh memakai data URI base64"
     );
+    let code_line = outbox_init
+        .3
+        .lines()
+        .find(|line| line.contains("Kode Voucher"))
+        .expect("Text cadangan wajib memuat baris Kode Voucher");
+    let short_code = code_line
+        .split(':')
+        .nth(1)
+        .expect("Baris Kode Voucher harus memakai pemisah ':'")
+        .trim();
+    assert_eq!(
+        short_code.len(),
+        9,
+        "Kode voucher harus 8 karakter + tanda hubung"
+    );
     assert!(
-        outbox_init.3.contains(&short_code),
-        "Text cadangan wajib memuat kode voucher 8 karakter"
+        short_code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-'),
+        "Kode voucher hanya boleh alfanumerik dan tanda hubung"
     );
     assert_eq!(outbox_init.4.as_deref(), Some("voucher-qr"));
 
@@ -316,11 +338,11 @@ async fn test_c4_1_email_failure_and_token_invalidation() -> Result<(), Box<dyn 
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // C4.2: Penerbitan dengan `--force` pada voucher yang emailnya sudah terkirim
 //       TIDAK mengubah token_hash & tidak menggandakan outbox;
 //       dengan `--resend` token_hash berubah dan mengantrekan email baru.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_c4_2_force_vs_resend_behavior() -> Result<(), Box<dyn std::error::Error>> {
@@ -428,10 +450,10 @@ async fn test_c4_2_force_vs_resend_behavior() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // C4.3: Satu staf yang error saat diproses tidak menghentikan staf lain;
 //       failed_count benar; transaksi rollback penuh sehingga staf error tidak meninggalkan outbox.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_c4_3_error_isolation_and_failed_count() -> Result<(), Box<dyn std::error::Error>> {
@@ -553,9 +575,9 @@ async fn test_c4_3_error_isolation_and_failed_count() -> Result<(), Box<dyn std:
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // C4.4: resend ditolak untuk staf nonaktif, voucher 'used', dan setelah 16:00 WIB.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_c4_4_resend_validation_rules() -> Result<(), Box<dyn std::error::Error>> {
@@ -614,7 +636,7 @@ async fn test_c4_4_resend_validation_rules() -> Result<(), Box<dyn std::error::E
         .and_local_timezone(wib)
         .unwrap();
 
-    // Nonaktif harus ditolak sebelum cek kedaluwarsa — simulasikan 10:00 WIB dan 17:00 WIB
+    // Nonaktif harus ditolak sebelum cek kedaluwarsa â€” simulasikan 10:00 WIB dan 17:00 WIB
     let res_na_10 = resend_single_voucher_at(&pool, &cfg, staff_nonactive, time_10_wib).await;
     assert!(
         res_na_10.is_err(),
@@ -713,11 +735,11 @@ async fn test_c4_4_resend_validation_rules() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // C4.5: claim_payout sebelum 16:00 WIB pada hari ini -> ditolak;
 //       setelah 16:00 -> berhasil; tanggal kemarin kapan saja -> berhasil;
 //       tanggal masa depan -> ditolak.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_c4_5_claim_payout_cutoff_rules() -> Result<(), Box<dyn std::error::Error>> {
@@ -870,10 +892,10 @@ async fn test_c4_5_claim_payout_cutoff_rules() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // C4.6: Dua claim_payout bersamaan (tokio::join!) untuk stan+tanggal yang sama
 //       -> tepat satu sukses, satu ditolak; hanya ada 1 baris payouts & settlements.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_c4_6_concurrent_claim_race_condition() -> Result<(), Box<dyn std::error::Error>> {
@@ -990,9 +1012,9 @@ async fn test_c4_6_concurrent_claim_race_condition() -> Result<(), Box<dyn std::
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // C4.7: receipt_no berformat KW-YYYYMMDD-XXX (tanggal hari ini WIB); input "2026-1-5" ditolak.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_c4_7_receipt_no_format_and_strict_date_parsing(
@@ -1130,10 +1152,10 @@ async fn test_c4_7_receipt_no_format_and_strict_date_parsing(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // C4.8: Voucher yang di-scan setelah settlement dibuat tidak ikut dihitung ulang
 //       (settlement_id IS NULL).
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_c4_8_vouchers_scanned_after_settlement_excluded(
@@ -1274,10 +1296,10 @@ async fn test_c4_8_vouchers_scanned_after_settlement_excluded(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Tahap A Catatan 2(b) & 2(c): Penggabungan transaksional memindahkan relasi
 // staff.employee_id & vouchers.employee_id, serta idempotensi import ulang.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_employee_merge_moves_staff_and_vouchers_and_idempotent(
@@ -1427,9 +1449,9 @@ async fn test_employee_merge_moves_staff_and_vouchers_and_idempotent(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Tahap B: PATCH employee (kategori, nidn_pinjam, perlu_tinjauan, catatan) + audit_log
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_employee_patch_updates_fields_and_writes_audit_log(
@@ -1512,10 +1534,10 @@ async fn test_employee_patch_updates_fields_and_writes_audit_log(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Tahap B HTTP End-to-End: Auth 401, POST /api/employees, PATCH /api/employees/:id
 // + audit_log user_id tercatat, filter query, summary perlu_tinjauan, & validasi
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_employee_http_endpoints_and_audit() -> Result<(), Box<dyn std::error::Error>> {
@@ -1564,6 +1586,7 @@ async fn test_employee_http_endpoints_and_audit() -> Result<(), Box<dyn std::err
             user_id: admin_user_id,
             display_name: "Admin Test HTTP".to_string(),
             role: "admin".to_string(),
+            session_version: 1,
         },
         exp,
     );
@@ -1859,9 +1882,9 @@ async fn test_employee_http_endpoints_and_audit() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Email Guard A: Migrasi staff.auto_issue idempoten & scheduler scope terisolasi
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_auto_issue_migration_idempotent_and_scheduler_scope(
@@ -1961,10 +1984,10 @@ async fn test_auto_issue_migration_idempotent_and_scheduler_scope(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Email Guard B: GET /api/admin/staff & GET /api/admin/staff/:id/voucher
 //                murni read-only (tidak pernah memicu penerbitan atau outbox)
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_get_staff_endpoints_are_strictly_readonly() -> Result<(), Box<dyn std::error::Error>>
@@ -2028,6 +2051,7 @@ async fn test_get_staff_endpoints_are_strictly_readonly() -> Result<(), Box<dyn 
             user_id: admin_user_id,
             display_name: "Admin RO Test".to_string(),
             role: "admin".to_string(),
+            session_version: 1,
         },
         exp,
     );
@@ -2084,9 +2108,9 @@ async fn test_get_staff_endpoints_are_strictly_readonly() -> Result<(), Box<dyn 
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Outbox Concurrency (SKIP LOCKED) & Pemulihan 'sending' yang macet (> 5 menit)
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_outbox_skip_locked_concurrent_claims_and_stale_recovery(
@@ -2186,10 +2210,10 @@ async fn test_outbox_skip_locked_concurrent_claims_and_stale_recovery(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Outbox Retensi (Approved E): Menghapus body & QR sensitif setelah N hari,
 // menjaga metadata & tidak menyentuh email terbaru.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_outbox_retention_purges_old_sent_bodies() -> Result<(), Box<dyn std::error::Error>> {
@@ -2263,10 +2287,10 @@ async fn test_outbox_retention_purges_old_sent_bodies() -> Result<(), Box<dyn st
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Admin Mail HTTP Endpoints (/api/admin/mail/*): status, test guards (domain,
 // checkbox manual, rate limit 5/jam, audit_log), outbox tanpa body, & retry
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_mail_admin_http_endpoints_and_test_email_guards(
@@ -2324,6 +2348,7 @@ async fn test_mail_admin_http_endpoints_and_test_email_guards(
                 user_id: admin_user_id,
                 display_name: "Admin Mail".to_string(),
                 role: "admin".to_string(),
+                session_version: 1,
             },
             exp,
         )
@@ -2456,11 +2481,11 @@ async fn test_mail_admin_http_endpoints_and_test_email_guards(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // 0008: Hash chain audit_log tetap valid setelah penulisan berurutan & paralel.
 // Jalankan dengan --test-threads=1 agar cleanup audit_log pada tes lain tidak
 // menghapus baris di tengah rantai selama pengujian ini berlangsung.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_0008_audit_hash_chain_sequential_and_parallel(
@@ -2549,10 +2574,10 @@ async fn test_0008_audit_hash_chain_sequential_and_parallel(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // 0008: next_payout_receipt_seq menghasilkan urutan unik tanpa duplikat
 // ketika dipanggil paralel untuk tanggal yang sama.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_0008_next_payout_receipt_seq_parallel_unique(
@@ -2609,9 +2634,9 @@ async fn test_0008_next_payout_receipt_seq_parallel_unique(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // 0008: unique partial index menolak dua payout pending untuk tenant yang sama.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_0008_unique_pending_payout_per_tenant() -> Result<(), Box<dyn std::error::Error>> {
@@ -2689,11 +2714,11 @@ async fn test_0008_unique_pending_payout_per_tenant() -> Result<(), Box<dyn std:
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // 0008: klaim ulang setelah payout dibatalkan/disanggah.
 // Voucher yang sudah ter-link ke settlement 'ready' dengan payout_id NULL harus
 // bisa diklaim lagi dan menghasilkan receipt baru dengan jumlah yang sama.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_0008_reclaim_after_payout_cancelled() -> Result<(), Box<dyn std::error::Error>> {
@@ -2848,9 +2873,9 @@ async fn test_0008_reclaim_after_payout_cancelled() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Endpoint tenant: confirm / dispute / pending (root /api/payout).
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_payout_confirm_dispute_pending_endpoints() -> Result<(), Box<dyn std::error::Error>> {
@@ -3190,10 +3215,10 @@ async fn test_payout_confirm_dispute_pending_endpoints() -> Result<(), Box<dyn s
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Close-day: settlement per tenant, idempotent, tidak menyentuh settlement
 // paid/punya payout, serta claim_payout tetap berhasil setelah close-day.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_close_day_settlements_idempotent_protected_and_claimable(
@@ -3599,10 +3624,10 @@ async fn test_close_day_settlements_idempotent_protected_and_claimable(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Cancel stale payouts: pending >15 menit dibatalkan & settlement bisa diklaim
 // ulang; pending <15 menit dan transferred tidak berubah; idempoten.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_cancel_stale_payouts_idempotent_and_reclaimable(
@@ -3854,10 +3879,10 @@ async fn test_cancel_stale_payouts_idempotent_and_reclaimable(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Cancel stale payouts vs konfirmasi: hanya satu pemenang, status payout dan
 // settlement harus tetap konsisten (tidak ada status ganda/tercampur).
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_cancel_stale_payouts_race_with_confirm_single_winner(
@@ -3986,11 +4011,11 @@ async fn test_cancel_stale_payouts_race_with_confirm_single_winner(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Fase 2 - Item 1: Lockout akun login (5 gagal -> kunci 15 menit, reset saat
 // sukses, pesan tetap generik, counter tidak bertambah saat terkunci, reset ke
 // 1 saat salah setelah locked_until lewat).
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_user_login_lockout_rules() -> Result<(), Box<dyn std::error::Error>> {
@@ -4199,8 +4224,9 @@ async fn test_login_lockout_audit_once_and_generic_errors() -> Result<(), Box<dy
     use voucher_kantin_backend::routes::auth;
     use voucher_kantin_backend::AppState;
 
-    let (pool, base_cfg) = get_test_pool_and_cfg().await;
+    let (pool, mut base_cfg) = get_test_pool_and_cfg().await;
     db::ensure_user_lockout_migrations(&pool).await?;
+    base_cfg.trust_proxy = true;
 
     let uid = unique_id();
     let username = format!("audit_lockout_{}", uid);
@@ -4248,7 +4274,7 @@ async fn test_login_lockout_audit_once_and_generic_errors() -> Result<(), Box<dy
         async move {
             let res = client
                 .post(format!("http://{}/api/auth/login", addr))
-                .header("x-forwarded-for", "203.0.113.77")
+                .header("x-real-ip", "203.0.113.77")
                 .json(&serde_json::json!({
                     "role": "admin",
                     "email": identifier,
@@ -4345,10 +4371,10 @@ async fn test_login_lockout_audit_once_and_generic_errors() -> Result<(), Box<dy
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Fase 2 - Item 2: Atribut cookie sesi admin/finance (COOKIE_SAMESITE=strict|lax,
 // default strict), clear-cookie-nya, oauth_state tetap Lax, Secure hanya non-dev.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_auth_cookie_samesite_and_secure_attributes() -> Result<(), Box<dyn std::error::Error>>
@@ -4387,6 +4413,7 @@ async fn test_auth_cookie_samesite_and_secure_attributes() -> Result<(), Box<dyn
         let mut cfg = base_cfg.clone();
         cfg.env = env.to_string();
         cfg.cookie_samesite = samesite.to_string();
+        cfg.cookie_secure = env != "dev";
         cfg.ms_client_id = Some("test-ms-client-id".to_string());
         let state = Arc::new(AppState {
             pool: pool.clone(),
@@ -4586,10 +4613,10 @@ async fn test_auth_cookie_samesite_and_secure_attributes() -> Result<(), Box<dyn
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Item 4: ALLOW_PASSWORD_LOGIN=false menolak login password lebih awal tanpa
 // verifikasi kredensial; saat true login normal tetap berfungsi.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_allow_password_login_disabled_rejects_without_verification(
@@ -4715,10 +4742,10 @@ async fn test_allow_password_login_disabled_rejects_without_verification(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Fase 2 - Item 3: Sliding expiry (15 menit idle, batas absolut 8 jam),
 // pengecualian endpoint polling GET & /api/auth/me, dan kompatibilitas token 4 bagian.
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_sliding_session_expiry_and_polling_exclusions(
@@ -4881,11 +4908,13 @@ async fn test_sliding_session_expiry_and_polling_exclusions(
         user_id: admin_id,
         display_name: "Sliding Admin".to_string(),
         role: "admin".to_string(),
+        session_version: 1,
     };
     let finance_sess = crypto::AdminSession {
         user_id: finance_id,
         display_name: "Sliding Finance".to_string(),
         role: "finance".to_string(),
+        session_version: 1,
     };
 
     // 2. Idle > 15 menit ditolak (401) pada endpoint admin, finance, dan auth/me=false
@@ -5109,7 +5138,7 @@ async fn test_sliding_session_expiry_and_polling_exclusions(
         .await?;
     assert_eq!(res_past_cap.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-    // 7. Token 4 bagian lama tetap terbaca dan tidak bisa diperpanjang melewati exp aslinya
+    // 7. Token 4 bagian lama tanpa session_version wajib ditolak (401) setelah hardening
     let now = Utc::now().timestamp();
     let legacy_exp = now + 240;
     let legacy_payload = format!("{}|Sliding Admin|admin|{}", admin_id, legacy_exp);
@@ -5127,19 +5156,7 @@ async fn test_sliding_session_expiry_and_polling_exclusions(
         )
         .send()
         .await?;
-    assert_eq!(res_legacy.status(), reqwest::StatusCode::OK);
-    let legacy_sc = extract_set_cookies(res_legacy.headers())
-        .into_iter()
-        .find(|s| s.starts_with("admin_sess="))
-        .expect("Token lama tetap membalas cookie");
-    let decoded_legacy_renew = crypto::decode_admin_session_with_meta(
-        &qr_key,
-        &parse_cookie_val(&legacy_sc, "admin_sess"),
-        now,
-    )
-    .expect("Harus decode");
-    assert_eq!(decoded_legacy_renew.exp_unix, legacy_exp);
-    assert_eq!(decoded_legacy_renew.abs_exp_unix, legacy_exp);
+    assert_eq!(res_legacy.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     // 8. Token dengan abs_exp_unix dimodifikasi klien ditolak (401)
     let dot = near_cap_token.find('.').unwrap();
@@ -5174,9 +5191,9 @@ async fn test_sliding_session_expiry_and_polling_exclusions(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Poin 1: Scheduler 09:55 WIB, pengecekan holidays, dan anti-terbit ganda
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_scheduler_0955_window_holidays_and_no_double_issue(
@@ -5275,9 +5292,9 @@ async fn test_scheduler_0955_window_holidays_and_no_double_issue(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Poin 2: todayCount di /api/scan & /api/scan/code (hanya untuk result "ok")
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_scan_today_count_on_ok_and_omitted_otherwise(
@@ -5500,9 +5517,9 @@ async fn test_scan_today_count_on_ok_and_omitted_otherwise(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Poin 3: GET /api/finance/payouts melaporkan status payout terbaru per tenant/hari
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_finance_payouts_reports_latest_server_status(
@@ -5578,6 +5595,7 @@ async fn test_finance_payouts_reports_latest_server_status(
                 user_id: finance_user_id,
                 display_name: "Finance UI".to_string(),
                 role: "finance".to_string(),
+                session_version: 1,
             },
             now_unix + 900,
             now_unix + 28_800,
@@ -6063,6 +6081,7 @@ async fn test_payout_receipt_pdf_status_and_auth_rules(
                 user_id: finance_user_id,
                 display_name: "Petugas PDF".to_string(),
                 role: "finance".to_string(),
+                session_version: 1,
             },
             now_unix + 900,
             now_unix + 28_800,
@@ -6371,6 +6390,7 @@ async fn test_finance_payout_cancel_manual_rules() -> Result<(), Box<dyn std::er
                 user_id: finance_user_id,
                 display_name: "Petugas Cancel".to_string(),
                 role: "finance".to_string(),
+                session_version: 1,
             },
             now_unix + 900,
             now_unix + 3600,
@@ -6384,6 +6404,7 @@ async fn test_finance_payout_cancel_manual_rules() -> Result<(), Box<dyn std::er
                 user_id: admin_user_id,
                 display_name: "Admin Cancel".to_string(),
                 role: "admin".to_string(),
+                session_version: 1,
             },
             now_unix + 900,
             now_unix + 3600,
@@ -6696,6 +6717,7 @@ async fn test_admin_payout_adjust_rules() -> Result<(), Box<dyn std::error::Erro
                 user_id: admin_user_id,
                 display_name: "Admin Adjust".to_string(),
                 role: "admin".to_string(),
+                session_version: 1,
             },
             now_unix + 900,
             now_unix + 3600,
@@ -6709,6 +6731,7 @@ async fn test_admin_payout_adjust_rules() -> Result<(), Box<dyn std::error::Erro
                 user_id: finance_user_id,
                 display_name: "Finance Adjust".to_string(),
                 role: "finance".to_string(),
+                session_version: 1,
             },
             now_unix + 900,
             now_unix + 3600,
@@ -7129,6 +7152,7 @@ async fn test_finance_cash_report_pdf_rules() -> Result<(), Box<dyn std::error::
                 user_id: officer_a_id,
                 display_name: finance_name.clone(),
                 role: "finance".to_string(),
+                session_version: 1,
             },
             now_unix + 900,
             now_unix + 28_800,
@@ -7142,6 +7166,7 @@ async fn test_finance_cash_report_pdf_rules() -> Result<(), Box<dyn std::error::
                 user_id: admin_user_id,
                 display_name: format!("Admin Kas {}", uid),
                 role: "admin".to_string(),
+                session_version: 1,
             },
             now_unix + 900,
             now_unix + 28_800,
@@ -7572,6 +7597,7 @@ async fn test_finance_monthly_xlsx_rules() -> Result<(), Box<dyn std::error::Err
                 user_id: officer_a_id,
                 display_name: finance_name.clone(),
                 role: "finance".to_string(),
+                session_version: 1,
             },
             now_unix + 900,
             now_unix + 28_800,
@@ -7585,6 +7611,7 @@ async fn test_finance_monthly_xlsx_rules() -> Result<(), Box<dyn std::error::Err
                 user_id: admin_user_id,
                 display_name: format!("Admin Xlsx {}", uid),
                 role: "admin".to_string(),
+                session_version: 1,
             },
             now_unix + 900,
             now_unix + 28_800,
@@ -7875,6 +7902,7 @@ async fn test_admin_audit_endpoint_rules() -> Result<(), Box<dyn std::error::Err
                 user_id: admin_user_id,
                 display_name: format!("Admin Audit {}", uid),
                 role: "admin".to_string(),
+                session_version: 1,
             },
             now_unix + 900,
             now_unix + 28_800,
@@ -7888,6 +7916,7 @@ async fn test_admin_audit_endpoint_rules() -> Result<(), Box<dyn std::error::Err
                 user_id: target_user_a,
                 display_name: format!("Petugas Audit A {}", uid),
                 role: "finance".to_string(),
+                session_version: 1,
             },
             now_unix + 900,
             now_unix + 28_800,
@@ -7901,6 +7930,7 @@ async fn test_admin_audit_endpoint_rules() -> Result<(), Box<dyn std::error::Err
                 user_id: target_user_a,
                 display_name: format!("Petugas Audit A {}", uid),
                 role: "finance".to_string(),
+                session_version: 1,
             },
             now_unix + 900,
             now_unix + 28_800,
@@ -8094,6 +8124,297 @@ async fn test_admin_audit_endpoint_rules() -> Result<(), Box<dyn std::error::Err
         .await;
     let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
         .bind([admin_user_id, target_user_a, target_user_b])
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A2: Admin yang dinonaktifkan langsung ditolak pada request berikutnya.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_admin_deactivated_session_rejected_on_next_request(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::get;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::{admin, auth};
+    use voucher_kantin_backend::AppState;
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let admin_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', $2, true) RETURNING id",
+    )
+    .bind(format!("adm_deact_{}", uid))
+    .bind(format!("Admin Deact {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(20, 60),
+        rate_limiter_short_code: RateLimiter::new(20, 60),
+        rate_limiter_pair: RateLimiter::new(20, 60),
+        rate_limiter_login: RateLimiter::new(20, 60),
+    });
+
+    let app = axum::Router::new()
+        .nest(
+            "/api/admin",
+            axum::Router::new()
+                .route("/staff", get(admin::handle_admin_staff_list))
+                .route_layer(from_fn_with_state(
+                    state.clone(),
+                    auth::admin_auth_middleware,
+                )),
+        )
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let now_unix = Utc::now().timestamp();
+    let cookie = format!(
+        "admin_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: admin_user_id,
+                display_name: format!("Admin Deact {}", uid),
+                role: "admin".to_string(),
+                session_version: 1,
+            },
+            now_unix + 900,
+            now_unix + 28_800,
+        )
+    );
+
+    let first = client
+        .get(format!("http://{}/api/admin/staff", addr))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+
+    sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+        .bind(admin_user_id)
+        .execute(&pool)
+        .await?;
+
+    let second = client
+        .get(format!("http://{}/api/admin/staff", addr))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(
+        second.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "sesi admin yang dinonaktifkan harus langsung ditolak"
+    );
+
+    srv.abort();
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(admin_user_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A4: Pencocokan akun SSO memakai email LENGKAP, bukan prefix sebelum '@'.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_ms_login_matches_full_email_not_prefix() -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let full_email = format!("prefix{}@upitra.ac.id", uid);
+    let same_prefix_student = format!("prefix{}@student.upitra.ac.id", uid);
+
+    let admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', $2, true) RETURNING id",
+    )
+    .bind(&full_email)
+    .bind(format!("Prefix Admin {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let exact = db::find_portal_user_by_ms(&pool, None, &full_email, "admin").await?;
+    let exact = exact.expect("email lengkap yang terdaftar harus cocok");
+    assert_eq!(exact.0, admin_id);
+    assert_eq!(exact.1, "admin");
+
+    let prefix_only =
+        db::find_portal_user_by_ms(&pool, None, &same_prefix_student, "admin").await?;
+    assert!(
+        prefix_only.is_none(),
+        "akun dengan prefix sama namun domain berbeda tidak boleh ikut cocok"
+    );
+
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(admin_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A6: Admin hanya melihat status voucher; short_code/qr_payload tidak pernah dikirim.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_admin_cannot_read_voucher_short_code_or_qr_payload(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::get;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::{admin, auth};
+    use voucher_kantin_backend::AppState;
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let admin_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', $2, true) RETURNING id",
+    )
+    .bind(format!("adm_code_{}", uid))
+    .bind(format!("Admin Code {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (name, email, unit) VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(format!("Staf Code {}", uid))
+    .bind(format!("staf_code_{}@upitra.ac.id", uid))
+    .bind("Unit Keamanan")
+    .fetch_one(&pool)
+    .await?;
+
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = Utc::now().with_timezone(&wib).date_naive();
+
+    let mut token_hash = vec![0u8; 32];
+    token_hash[..8].copy_from_slice(&uid.to_le_bytes());
+    let mut code_hash = vec![9u8; 32];
+    code_hash[..8].copy_from_slice(&uid.to_le_bytes());
+    code_hash[8] = 7;
+
+    let valid_from = Utc::now() - chrono::Duration::hours(1);
+    let valid_until = Utc::now() + chrono::Duration::hours(6);
+
+    let voucher_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO vouchers
+            (staff_id, voucher_date, amount, token_hash, short_code_hash,
+             short_code, qr_payload, valid_from, valid_until, status)
+        VALUES ($1, $2, 5000, $3, $4, $5, $6, $7, $8, 'issued')
+        RETURNING id
+        "#,
+    )
+    .bind(staff_id)
+    .bind(today)
+    .bind(&token_hash)
+    .bind(&code_hash)
+    .bind("RAHASIA-CODE")
+    .bind("UPITRA:SECRET:PAYLOAD")
+    .bind(valid_from)
+    .bind(valid_until)
+    .fetch_one(&pool)
+    .await?;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(20, 60),
+        rate_limiter_short_code: RateLimiter::new(20, 60),
+        rate_limiter_pair: RateLimiter::new(20, 60),
+        rate_limiter_login: RateLimiter::new(20, 60),
+    });
+
+    let app = axum::Router::new()
+        .nest(
+            "/api/admin",
+            axum::Router::new()
+                .route(
+                    "/staff/:id/voucher",
+                    get(admin::handle_admin_staff_get_voucher),
+                )
+                .route_layer(from_fn_with_state(
+                    state.clone(),
+                    auth::admin_auth_middleware,
+                )),
+        )
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let now_unix = Utc::now().timestamp();
+    let cookie = format!(
+        "admin_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: admin_user_id,
+                display_name: format!("Admin Code {}", uid),
+                role: "admin".to_string(),
+                session_version: 1,
+            },
+            now_unix + 900,
+            now_unix + 28_800,
+        )
+    );
+
+    let res = client
+        .get(format!("http://{}/api/admin/staff/{}/voucher", addr, staff_id))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+
+    let raw = res.text().await?;
+    assert!(
+        !raw.contains("RAHASIA-CODE") && !raw.contains("UPITRA:SECRET:PAYLOAD"),
+        "respons admin tidak boleh memuat kode pairing/QR asli: {}",
+        raw
+    );
+    let body: serde_json::Value = serde_json::from_str(&raw)?;
+    assert_eq!(body["code_hidden"], true);
+    assert_eq!(body["voucher_id"], voucher_id);
+    assert!(body.get("short_code").is_none());
+    assert!(body.get("qr_payload").is_none());
+    assert!(body.get("qr_png_base64").is_none());
+
+    srv.abort();
+    let _ = sqlx::query("DELETE FROM vouchers WHERE id = $1")
+        .bind(voucher_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = $1")
+        .bind(staff_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(admin_user_id)
         .execute(&pool)
         .await;
 

@@ -1,10 +1,11 @@
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, patch, post};
 use axum::{middleware, Json, Router};
 use axum_extra::extract::CookieJar;
 use serde::Deserialize;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -21,15 +22,6 @@ fn get_admin_user_id(jar: &CookieJar, key: &[u8]) -> Option<i64> {
     jar.get("admin_sess")
         .and_then(|c| crate::crypto::decode_admin_session(key, c.value(), now_unix))
         .map(|s| s.user_id)
-}
-
-fn get_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
 fn api_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
@@ -274,6 +266,7 @@ pub async fn handle_employees_create(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(payload): Json<EmployeeCreateInput>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
     let nama_trimmed = payload.nama_lengkap.trim();
@@ -314,7 +307,8 @@ pub async fn handle_employees_create(
         })?;
 
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
-    let ip = get_ip(&headers);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
     let _ = crate::db::write_audit_log(
         &state.pool,
         user_id,
@@ -347,6 +341,7 @@ pub async fn handle_employees_patch(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<i64>,
     Json(payload): Json<EmployeePatchInput>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -416,7 +411,8 @@ pub async fn handle_employees_patch(
         res.ok_or_else(|| api_err(StatusCode::NOT_FOUND, "Data pegawai tidak ditemukan."))?;
 
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
-    let ip = get_ip(&headers);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
     let reason = payload
         .reason
         .as_deref()
@@ -503,6 +499,7 @@ pub async fn handle_employees_import(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(query): Query<ImportConfirmQuery>,
     multipart: Multipart,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -544,7 +541,8 @@ pub async fn handle_employees_import(
     }
 
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
-    let ip = get_ip(&headers);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
     let _ = crate::db::write_audit_log(
         &state.pool,
         user_id,
@@ -574,6 +572,7 @@ pub async fn handle_employees_emails_import(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     multipart: Multipart,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let (tmp_path, original_filename, _) =
@@ -600,7 +599,8 @@ pub async fn handle_employees_emails_import(
     })?;
 
     let user_id = get_admin_user_id(&jar, &state.config.qr_key);
-    let ip = get_ip(&headers);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
     let _ = crate::db::write_audit_log(
         &state.pool,
         user_id,

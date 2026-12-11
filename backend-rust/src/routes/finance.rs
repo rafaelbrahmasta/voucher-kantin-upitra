@@ -1,11 +1,12 @@
 use crate::routes::admin::DateQuery;
 use crate::AppState;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use axum_extra::extract::cookie::CookieJar;
 use chrono::Datelike;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 pub async fn handle_finance_summary(
@@ -30,7 +31,11 @@ pub async fn handle_finance_summary(
                count(*) FILTER (WHERE status = 'used') AS used,
                count(*) FILTER (WHERE status = 'void') AS void,
                count(*) FILTER (WHERE status = 'expired') AS expired,
-               COALESCE(sum(amount) FILTER (WHERE status = 'used'), 0) AS nominal
+               COALESCE(sum(amount) FILTER (WHERE status = 'used'), 0) AS nominal,
+               COALESCE(sum(amount), 0) AS budget_issued,
+               COALESCE(sum(amount) FILTER (WHERE status = 'expired'), 0) AS budget_expired,
+               COALESCE(sum(amount) FILTER (WHERE status = 'void'), 0) AS budget_void,
+               COALESCE(sum(amount) FILTER (WHERE status = 'issued'), 0) AS budget_remaining
         FROM vouchers
         WHERE voucher_date = $1::date
     "#;
@@ -40,12 +45,7 @@ pub async fn handle_finance_summary(
         .bind(&date_str)
         .fetch_one(&state.pool)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(internal_error)?;
 
     let issued: i64 = row.get("issued");
     let used: i64 = row.get("used");
@@ -70,12 +70,12 @@ pub async fn handle_finance_summary(
         0
     };
 
-    // Budget: Rp5.000 per voucher issued (nominal subsidi per voucher)
-    let budget_issued = issued * 5000_i64;
+    // Hitung nominal anggaran aktual dari kolom `vouchers.amount` (tidak lagi hardcode Rp5.000).
+    let budget_issued: i64 = row.get("budget_issued");
     let budget_used = nominal;
-    let budget_expired = expired * 5000_i64;
-    let budget_void = void * 5000_i64;
-    let budget_remaining = unused.max(0) * 5000_i64;
+    let budget_expired: i64 = row.get("budget_expired");
+    let budget_void: i64 = row.get("budget_void");
+    let budget_remaining: i64 = row.get("budget_remaining");
 
     let per_tenant_sql = r#"
         SELECT t.name, count(v.id) AS count, COALESCE(sum(v.amount), 0)::bigint AS amount
@@ -193,6 +193,8 @@ pub async fn handle_finance_payouts(
                count(v.id) AS count,
                COALESCE(sum(v.amount), 0)::bigint AS amount,
                COALESCE(s.status = 'paid', false) AS transferred,
+               t.bank_change_pending,
+               t.bank_changed_at,
                lp.id AS payout_id,
                lp.status AS payout_status,
                lp.receipt_no AS receipt_no,
@@ -230,7 +232,8 @@ pub async fn handle_finance_payouts(
         ) lp ON true
         WHERE t.is_active
         GROUP BY t.id, t.name, t.stall_location, t.owner_name, t.bank_name, t.bank_account,
-                 t.is_active, s.status, lp.id, lp.status, lp.receipt_no, lp.dispute_reason, lp.cancelled_reason
+                 t.is_active, t.bank_change_pending, t.bank_changed_at,
+                 s.status, lp.id, lp.status, lp.receipt_no, lp.dispute_reason, lp.cancelled_reason
         ORDER BY t.name ASC
     "#;
 
@@ -239,15 +242,11 @@ pub async fn handle_finance_payouts(
         .bind(&date_str)
         .fetch_all(&state.pool)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+        .map_err(internal_error)?;
 
     let mut total_count: i64 = 0;
     let mut total_amount: i64 = 0;
+    let mut pending_bank_changes_count: usize = 0;
 
     let payouts: Vec<serde_json::Value> = rows
         .iter()
@@ -264,6 +263,11 @@ pub async fn handle_finance_payouts(
             let receipt_no: Option<String> = r.get("receipt_no");
             let dispute_reason: Option<String> = r.get("dispute_reason");
             let cancelled_reason: Option<String> = r.get("cancelled_reason");
+            let bank_change_pending: bool = r.get("bank_change_pending");
+            let bank_changed_at: Option<chrono::DateTime<chrono::Utc>> = r.get("bank_changed_at");
+            if bank_change_pending {
+                pending_bank_changes_count += 1;
+            }
             total_count += count;
             total_amount += amount;
 
@@ -274,6 +278,8 @@ pub async fn handle_finance_payouts(
                 "owner": r.get::<String, _>("owner"),
                 "bankName": r.get::<String, _>("bank_name"),
                 "bankAccount": r.get::<String, _>("bank_account"),
+                "bankChangePending": bank_change_pending,
+                "bankChangedAt": bank_changed_at.map(|t| t.to_rfc3339()),
                 "count": count,
                 "amount": amount,
                 "active": r.get::<bool, _>("active"),
@@ -293,6 +299,7 @@ pub async fn handle_finance_payouts(
         "payouts": payouts,
         "totalCount": total_count,
         "totalAmount": total_amount,
+        "pendingBankChangesCount": pending_bank_changes_count,
     })))
 }
 
@@ -360,10 +367,15 @@ impl ClaimError {
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({ "error": self.to_string() })),
             ),
-            ClaimError::DbError(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": self.to_string() })),
-            ),
+            ClaimError::DbError(msg) => {
+                tracing::error!("Database error pada proses pencairan kas: {}", msg);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "Terjadi kesalahan internal pada server saat memproses pencairan."
+                    })),
+                )
+            }
         }
     }
 }
@@ -425,19 +437,11 @@ fn conflict(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
 }
 
 fn internal_error(e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
+    tracing::error!("Kesalahan internal server (finance): {}", e);
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({ "error": e.to_string() })),
+        Json(serde_json::json!({ "error": "Terjadi kesalahan internal pada server." })),
     )
-}
-
-fn extract_client_ip(headers: &axum::http::HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
 /// Identitas tenant diambil HANYA dari cookie sesi tenant yang sah.
@@ -556,15 +560,23 @@ pub async fn claim_payout_with_ip(
         .map_err(|e| ClaimError::DbError(format!("Gagal memulai transaksi database: {}", e)))?;
 
     // 1. Kunci baris stan di tabel tenants agar serial (anti race condition / klik ganda)
-    let lock_tenant_sql = "SELECT id FROM tenants WHERE id = $1 FOR UPDATE";
-    let tenant_exists: Option<(i64,)> = sqlx::query_as(lock_tenant_sql)
+    let lock_tenant_sql =
+        "SELECT id, bank_change_pending FROM tenants WHERE id = $1 FOR UPDATE";
+    let tenant_row: Option<(i64, bool)> = sqlx::query_as(lock_tenant_sql)
         .bind(tenant_id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| ClaimError::DbError(e.to_string()))?;
+        .map_err(|e| ClaimError::DbError(format!("Gagal mengunci tenant id={}: {}", tenant_id, e)))?;
 
-    if tenant_exists.is_none() {
-        return Err(ClaimError::TenantNotFound);
+    match tenant_row {
+        None => return Err(ClaimError::TenantNotFound),
+        Some((_, true)) => {
+            return Err(ClaimError::Conflict(
+                "Rekening bank stan ini baru diubah oleh Admin IT dan belum diverifikasi oleh Biro Keuangan. Harap lakukan verifikasi rekening terlebih dahulu sebelum mencairkan dana."
+                    .to_string(),
+            ));
+        }
+        Some((_, false)) => {}
     }
 
     // 2. Kunci baris settlement jika ada dan cek status klaim (paid / sudah punya payout pending)
@@ -749,33 +761,19 @@ pub async fn handle_finance_payout_claim(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(payload): Json<PayoutClaimRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     // Dapatkan user_id dari sesi finance atau admin aktif secara ketat
-    let now_unix = chrono::Utc::now().timestamp();
-    let current_user_id = jar
-        .get("finance_sess")
-        .and_then(|c| crate::crypto::decode_admin_session(&state.config.qr_key, c.value(), now_unix))
-        .filter(|s| s.role == "finance" || s.role == "admin")
-        .or_else(|| {
-            jar.get("admin_sess")
-                .and_then(|c| crate::crypto::decode_admin_session(&state.config.qr_key, c.value(), now_unix))
-                .filter(|s| s.role == "admin" || s.role == "finance")
-        })
-        .map(|s| s.user_id)
-        .ok_or_else(|| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali." })),
-            )
-        })?;
+    let Some((current_user_id, _)) = finance_session_identity(&state, &jar) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali." })),
+        ));
+    };
 
-    let client_ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
     // B1: Parse tanggal ketat
     let claim_date = parse_strict_date(&payload.date).map_err(|e| e.to_status_and_json())?;
@@ -813,6 +811,7 @@ pub async fn handle_payout_confirm(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(payout_id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let Some(tenant_id) = tenant_id_from_session(&state, &jar).await else {
@@ -820,7 +819,8 @@ pub async fn handle_payout_confirm(
             "Sesi tenant tidak sah atau kedaluwarsa. Silakan login ulang.",
         ));
     };
-    let client_ip = extract_client_ip(&headers);
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
 
@@ -938,6 +938,7 @@ pub async fn handle_payout_dispute(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(payout_id): Path<i64>,
     Json(payload): Json<PayoutDisputeRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -946,7 +947,8 @@ pub async fn handle_payout_dispute(
             "Sesi tenant tidak sah atau kedaluwarsa. Silakan login ulang.",
         ));
     };
-    let client_ip = extract_client_ip(&headers);
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
     let reason = payload.reason.trim().to_string();
     if reason.is_empty() {
@@ -1102,8 +1104,15 @@ pub struct ExportQuery {
 
 pub async fn handle_finance_export(
     State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(query): Query<ExportQuery>,
 ) -> impl IntoResponse {
+    let user_id = finance_session_identity(&state, &jar).map(|(id, _)| id);
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+
     let today = chrono::Utc::now()
         .with_timezone(&chrono::FixedOffset::east_opt(7 * 3600).unwrap())
         .format("%Y-%m-%d")
@@ -1146,13 +1155,14 @@ pub async fn handle_finance_export(
     {
         Ok(r) => r,
         Err(e) => {
+            tracing::error!("Gagal mengekspor CSV keuangan: {}", e);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 [(
                     header::CONTENT_TYPE,
                     "text/plain; charset=utf-8".to_string(),
                 )],
-                format!("Gagal mengambil data: {}", e),
+                "Gagal mengambil data laporan keuangan.".to_string(),
             )
                 .into_response();
         }
@@ -1285,6 +1295,21 @@ pub async fn handle_finance_export(
 
     let filename = format!("rekap-voucher-kantin-{}-sd-{}.csv", dari, sampai);
 
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "FINANCE_CSV_EXPORT",
+        None,
+        serde_json::json!({
+            "dari": dari,
+            "sampai": sampai,
+            "row_count": rows.len(),
+        }),
+        Some("Ekspor rekap transaksi ke file CSV oleh Biro Keuangan"),
+        Some(&client_ip),
+    )
+    .await;
+
     (
         StatusCode::OK,
         [
@@ -1297,6 +1322,57 @@ pub async fn handle_finance_export(
         csv,
     )
         .into_response()
+}
+
+/// POST /api/finance/tenants/:id/verify-bank — Biro Keuangan menyetujui perubahan rekening bank stan.
+pub async fn handle_finance_verify_bank(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(tenant_id): Path<i64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some((user_id, finance_name)) = finance_session_identity(&state, &jar) else {
+        return Err(unauthorized(
+            "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali.",
+        ));
+    };
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+
+    let tenant = crate::db::get_tenant(&state.pool, tenant_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| not_found("Stan kantin tidak ditemukan."))?;
+
+    let updated = crate::db::verify_tenant_bank_change(&state.pool, tenant_id)
+        .await
+        .map_err(internal_error)?;
+
+    if updated {
+        let _ = crate::db::write_audit_log(
+            &state.pool,
+            Some(user_id),
+            "TENANT_BANK_VERIFIED",
+            None,
+            serde_json::json!({
+                "tenant_id": tenant_id,
+                "tenant_name": tenant.name,
+                "bank_name": tenant.bank_name,
+                "bank_account": tenant.bank_account,
+                "finance_name": finance_name,
+            }),
+            Some("Biro Keuangan memverifikasi dan menyetujui perubahan rekening bank stan"),
+            Some(&client_ip),
+        )
+        .await;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "tenantId": tenant_id,
+        "verified": true,
+    })))
 }
 
 /// Identitas pengguna Biro Keuangan/Admin dari cookie sesi yang sah.
@@ -1328,6 +1404,7 @@ pub async fn handle_finance_payout_receipt_pdf(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(payout_id): Path<i64>,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     use sqlx::Row;
@@ -1337,7 +1414,8 @@ pub async fn handle_finance_payout_receipt_pdf(
             "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali.",
         ));
     };
-    let client_ip = extract_client_ip(&headers);
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
     let payout = sqlx::query(
         r#"
@@ -1478,6 +1556,7 @@ pub async fn handle_finance_cash_report_pdf(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(query): Query<CashReportQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     use sqlx::Row;
@@ -1492,7 +1571,8 @@ pub async fn handle_finance_cash_report_pdf(
     let now_wib = chrono::Utc::now().with_timezone(&wib);
     let report_date = resolve_cash_report_date(query.date.as_deref(), now_wib.date_naive())?;
     let date_str = report_date.format("%Y-%m-%d").to_string();
-    let client_ip = extract_client_ip(&headers);
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
     let officer_rows = sqlx::query(
         r#"
@@ -1579,6 +1659,7 @@ pub async fn handle_finance_monthly_xlsx(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(query): Query<MonthlyXlsxQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     use sqlx::Row;
@@ -1594,7 +1675,8 @@ pub async fn handle_finance_monthly_xlsx(
     let month_start = resolve_monthly_report_month(query.month.as_deref(), now_wib.date_naive())?;
     let month_end = next_month_start(month_start);
     let month_str = month_start.format("%Y-%m").to_string();
-    let client_ip = extract_client_ip(&headers);
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
     let start_ts = month_start.and_hms_opt(0, 0, 0).expect("awal hari valid");
     let end_ts = month_end.and_hms_opt(0, 0, 0).expect("awal hari valid");
@@ -1688,6 +1770,7 @@ pub async fn handle_finance_payout_cancel(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(payout_id): Path<i64>,
     Json(payload): Json<PayoutCancelRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -1700,7 +1783,8 @@ pub async fn handle_finance_payout_cancel(
     };
 
     let reason = validate_cancel_reason(&payload.reason)?;
-    let client_ip = extract_client_ip(&headers);
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
 
@@ -1821,10 +1905,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cancel_endpoint_rejects_empty_reason_with_400_and_requires_finance_or_admin() {
+    async fn test_cancel_endpoint_requires_finance_or_admin_session() {
         let mut cfg = crate::config::test_config_for_env("dev");
         cfg.qr_key = b"finance-cancel-unit-test-key-32b!".to_vec();
-        let qr_key = cfg.qr_key.clone();
 
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/dummy")
@@ -1848,52 +1931,22 @@ mod tests {
             .nest("/api/finance", finance_routes)
             .with_state(state);
 
-        let now = chrono::Utc::now().timestamp();
-        let fin_tok = crate::crypto::encode_admin_session_with_abs(
-            &qr_key,
-            &crate::crypto::AdminSession {
-                user_id: 9,
-                display_name: "Petugas Kas".to_string(),
-                role: "finance".to_string(),
-            },
-            now + 900,
-            now + 3600,
-        );
-
-        // 1. Tanpa cookie -> 401
-        let res_no_auth = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/finance/payouts/1/cancel")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"reason":"Salah nominal"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res_no_auth.status(), StatusCode::UNAUTHORIZED);
-
-        // 2. Reason kosong dengan sesi finance sah -> 400 Bad Request
-        for payload in [r#"{"reason":""}"#, r#"{"reason":"   "}"#, r#"{}"#] {
-            let res_bad = app
+        // A2: middleware + handler memverifikasi sesi ke database (fail-closed).
+        // Validasi isi `reason` sendiri diuji di `test_validate_cancel_reason_rules`.
+        for cookie in [None, Some("finance_sess=token-palsu")] {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri("/api/finance/payouts/1/cancel")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(c) = cookie {
+                builder = builder.header(header::COOKIE, c);
+            }
+            let res = app
                 .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(Method::POST)
-                        .uri("/api/finance/payouts/1/cancel")
-                        .header(header::COOKIE, format!("finance_sess={}", fin_tok))
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(payload))
-                        .unwrap(),
-                )
+                .oneshot(builder.body(Body::from(r#"{"reason":"Salah nominal"}"#)).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(res_bad.status(), StatusCode::BAD_REQUEST);
-            let body = to_bytes(res_bad.into_body(), usize::MAX).await.unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert!(!json["error"].as_str().unwrap_or("").is_empty());
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         }
     }
 
@@ -1943,32 +1996,13 @@ mod tests {
             .with_state(state);
 
         let now = chrono::Utc::now().timestamp();
-        let fin_tok = crate::crypto::encode_admin_session_with_abs(
-            &qr_key,
-            &crate::crypto::AdminSession {
-                user_id: 11,
-                display_name: "Petugas Kas Unit".to_string(),
-                role: "finance".to_string(),
-            },
-            now + 900,
-            now + 3600,
-        );
-        let adm_tok = crate::crypto::encode_admin_session_with_abs(
-            &qr_key,
-            &crate::crypto::AdminSession {
-                user_id: 12,
-                display_name: "Admin Unit".to_string(),
-                role: "admin".to_string(),
-            },
-            now + 900,
-            now + 3600,
-        );
         let non_fin_tok = crate::crypto::encode_admin_session_with_abs(
             &qr_key,
             &crate::crypto::AdminSession {
                 user_id: 13,
                 display_name: "Tenant".to_string(),
                 role: "tenant".to_string(),
+                session_version: 1,
             },
             now + 900,
             now + 3600,
@@ -2002,32 +2036,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res_tenant.status(), StatusCode::UNAUTHORIZED);
-
-        // 3. Finance & admin sesi valid dengan tanggal tidak valid -> 400 Bad Request
-        for (cookie, bad_q) in [
-            (format!("finance_sess={}", fin_tok), "26-10-2026"),
-            (format!("finance_sess={}", fin_tok), "2026/10/26"),
-            (format!("finance_sess={}", fin_tok), "2026-13-01"),
-            (format!("finance_sess={}", fin_tok), ""),
-            (format!("admin_sess={}", adm_tok), "invalid-date"),
-        ] {
-            let res_bad = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(Method::GET)
-                        .uri(format!("/api/finance/cash-report.pdf?date={}", bad_q))
-                        .header(header::COOKIE, cookie)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(res_bad.status(), StatusCode::BAD_REQUEST);
-            let body = to_bytes(res_bad.into_body(), usize::MAX).await.unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert!(!json["error"].as_str().unwrap_or("").is_empty());
-        }
+        // Validasi tanggal ketat diuji murni di `test_resolve_cash_report_date_defaults_and_strict_validation`.
     }
 
     #[test]
@@ -2079,7 +2088,6 @@ mod tests {
 
         let mut cfg = crate::config::test_config_for_env("dev");
         cfg.qr_key = b"monthly-xlsx-unit-test-key-32byt".to_vec();
-        let qr_key = cfg.qr_key.clone();
 
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/dummy")
@@ -2103,29 +2111,8 @@ mod tests {
             .nest("/api/finance", finance_routes)
             .with_state(state);
 
-        let now = chrono::Utc::now().timestamp();
-        let fin_tok = crate::crypto::encode_admin_session_with_abs(
-            &qr_key,
-            &crate::crypto::AdminSession {
-                user_id: 21,
-                display_name: "Petugas Bulanan".to_string(),
-                role: "finance".to_string(),
-            },
-            now + 900,
-            now + 3600,
-        );
-        let adm_tok = crate::crypto::encode_admin_session_with_abs(
-            &qr_key,
-            &crate::crypto::AdminSession {
-                user_id: 22,
-                display_name: "Admin Bulanan".to_string(),
-                role: "admin".to_string(),
-            },
-            now + 900,
-            now + 3600,
-        );
-
-        // 1. Tanpa sesi -> 401
+        // A2: sesi diverifikasi ke database (fail-closed), termasuk untuk laporan bulanan.
+        // Validasi bulan ketat diuji murni di `test_parse_strict_month_and_default_wib_resolution`.
         let res_no_auth = app
             .clone()
             .oneshot(
@@ -2138,32 +2125,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res_no_auth.status(), StatusCode::UNAUTHORIZED);
-
-        // 2. Month invalid dengan sesi finance & admin sah -> 400 Bad Request
-        for (cookie, bad_m) in [
-            (format!("finance_sess={}", fin_tok), "2026-00"),
-            (format!("finance_sess={}", fin_tok), "2026-13"),
-            (format!("finance_sess={}", fin_tok), "2026-1"),
-            (format!("finance_sess={}", fin_tok), "2026/10"),
-            (format!("finance_sess={}", fin_tok), ""),
-            (format!("admin_sess={}", adm_tok), "2026-10-01"),
-        ] {
-            let res_bad = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(Method::GET)
-                        .uri(format!("/api/finance/monthly.xlsx?month={}", bad_m))
-                        .header(header::COOKIE, cookie)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(res_bad.status(), StatusCode::BAD_REQUEST);
-            let body = to_bytes(res_bad.into_body(), usize::MAX).await.unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert!(!json["error"].as_str().unwrap_or("").is_empty());
-        }
     }
 }

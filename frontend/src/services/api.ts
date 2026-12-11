@@ -287,13 +287,11 @@ export const api = {
     getToday: () => request<TodayData>('/today'),
     menu: () => request<{ items: MenuItemScan[] }>('/menu'),
     getMenu: () => request<{ items: MenuItemScan[] }>('/menu'),
-    pair: (codeOrTenant: { code?: string; tenant_id?: number }) =>
+    pair: (payload: { code: string }) =>
       request<{ ok: boolean; tenant_id?: number; stall?: string; error?: string }>('/scan/pair', {
         method: 'POST',
-        body: JSON.stringify(codeOrTenant),
+        body: JSON.stringify(payload),
       }),
-    getTenants: () =>
-      request<{ tenants: Array<{ id: number; name: string; stall: string }> }>('/scan/tenants'),
     logout: () => request<{ ok: boolean }>('/scan/logout', { method: 'POST' }),
 
     // Pencairan (payout) milik tenant yang sedang login

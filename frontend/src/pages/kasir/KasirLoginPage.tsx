@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
-import { ArrowRight, Loader2, KeyRound, Store, ArrowLeft } from 'lucide-react'
+import { ArrowRight, Loader2, KeyRound, ArrowLeft } from 'lucide-react'
 import { api } from '../../services/api'
 import { BrandLogo, Card, Badge } from '../../components/ui'
 
@@ -9,24 +9,6 @@ export default function KasirLoginPage() {
   const [code, setCode] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
-  const [tenantList, setTenantList] = useState<Array<{ id: number; name: string; stall: string }>>([])
-  const [loadingTenants, setLoadingTenants] = useState(false)
-
-  useEffect(() => {
-    loadTenants()
-  }, [])
-
-  const loadTenants = async () => {
-    try {
-      setLoadingTenants(true)
-      const res = await api.kasir.getTenants()
-      setTenantList(res.tenants || [])
-    } catch (err) {
-      console.error('Failed to load tenants', err)
-    } finally {
-      setLoadingTenants(false)
-    }
-  }
 
   // Format input: kode pairing 10 karakter dengan strip setelah 5 karakter (contoh: 7M4QX-P8RTK)
   const handleCodeChange = (val: string) => {
@@ -70,32 +52,6 @@ export default function KasirLoginPage() {
       setError(
         err.message || 'Gagal terhubung ke server. Pastikan HP terhubung ke jaringan kampus.'
       )
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const handleQuickLogin = async (tenantId: number, stallName: string) => {
-    setLoading(true)
-    setError('')
-    try {
-      const res = await api.kasir.pair({ tenant_id: tenantId })
-      if (res.ok) {
-        localStorage.setItem(
-          'upitra_kasir_session',
-          JSON.stringify({
-            authenticated: true,
-            role: 'tenant',
-            tenantId: res.tenant_id || tenantId,
-            stall: res.stall || stallName,
-          })
-        )
-        navigate('/scan')
-      } else {
-        setError(res.error || 'Gagal menghubungkan ke stan kantin')
-      }
-    } catch (err: any) {
-      setError(err.message || 'Gagal menghubungkan ke stan kantin')
     } finally {
       setLoading(false)
     }
@@ -177,41 +133,6 @@ export default function KasirLoginPage() {
             )}
           </button>
         </form>
-
-        {/* Quick Select for Trial / Uji Coba Langsung */}
-        {!loadingTenants && tenantList.length > 0 && (
-          <div className="mt-6 pt-5 border-t border-slate-100 text-center">
-            <span className="text-[11px] font-semibold text-ink-muted uppercase tracking-wider block mb-2.5">
-              Atau Pilih Stan Langsung (Trial / Uji Coba):
-            </span>
-            <div className="space-y-2">
-              {tenantList.map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => handleQuickLogin(t.id, t.name)}
-                  disabled={loading}
-                  className="w-full min-h-[44px] py-2.5 px-3 rounded-xl bg-subtle hover:bg-blue-50 border border-line hover:border-blue-200 text-ink text-xs font-semibold transition-colors flex items-center justify-between cursor-pointer group"
-                >
-                  <div className="flex items-center gap-2.5 text-left min-w-0">
-                    <Store className="w-4 h-4 text-brand-blue shrink-0" strokeWidth={1.5} />
-                    <div className="min-w-0">
-                      <div className="font-bold leading-tight truncate">{t.name}</div>
-                      {t.stall && (
-                        <div className="text-[11px] text-ink-muted font-normal truncate">
-                          {t.stall}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                  <span className="text-[11px] bg-surface group-hover:bg-brand-blue group-hover:text-white text-brand-blue px-2.5 py-1 rounded-lg border border-line group-hover:border-brand-blue font-semibold transition-colors shrink-0">
-                    Buka Scanner →
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
       </Card>
 
       <div className="text-center text-xs text-ink-muted pb-4 font-medium">

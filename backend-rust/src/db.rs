@@ -234,7 +234,34 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     ensure_outbox_and_auto_issue_migrations(pool).await?;
     ensure_payout_workflow_migrations(pool).await?;
     ensure_user_lockout_migrations(pool).await?;
+    ensure_security_hardening_migrations(pool).await?;
 
+    Ok(())
+}
+
+/// 0009: penguatan keamanan (masa berlaku pairing, versi sesi user, penanda ubah rekening, bersihkan kode polos).
+pub async fn ensure_security_hardening_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS pairing_expires_at timestamptz;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS bank_change_pending boolean NOT NULL DEFAULT false;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS bank_changed_at timestamptz;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS bank_changed_by bigint REFERENCES users(id);")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version integer NOT NULL DEFAULT 1;")
+        .execute(pool)
+        .await?;
+    // A6: bersihkan short_code dan qr_payload polos historis di tabel vouchers.
+    let _ = sqlx::query(
+        "UPDATE vouchers SET short_code = NULL, qr_payload = NULL WHERE short_code IS NOT NULL OR qr_payload IS NOT NULL;",
+    )
+    .execute(pool)
+    .await;
     Ok(())
 }
 
@@ -422,8 +449,6 @@ pub async fn list_staff(pool: &PgPool, q: Option<&str>) -> Result<Vec<Staff>, sq
         let sql = r#"
             SELECT s.id, s.nip, s.name, s.email, s.unit, s.is_active, s.auto_issue, s.created_at,
                    v.id AS today_voucher_id,
-                   v.short_code AS today_voucher_code,
-                   v.qr_payload AS today_qr_payload,
                    v.status::text AS today_voucher_status,
                    (v.email_sent_at IS NOT NULL) AS today_voucher_email_sent,
                    v.used_at AS today_voucher_used_at,
@@ -446,8 +471,6 @@ pub async fn list_staff(pool: &PgPool, q: Option<&str>) -> Result<Vec<Staff>, sq
         let sql = r#"
             SELECT s.id, s.nip, s.name, s.email, s.unit, s.is_active, s.auto_issue, s.created_at,
                    v.id AS today_voucher_id,
-                   v.short_code AS today_voucher_code,
-                   v.qr_payload AS today_qr_payload,
                    v.status::text AS today_voucher_status,
                    (v.email_sent_at IS NOT NULL) AS today_voucher_email_sent,
                    v.used_at AS today_voucher_used_at,
@@ -468,8 +491,6 @@ pub async fn get_staff(pool: &PgPool, id: i64) -> Result<Option<Staff>, sqlx::Er
     let sql = r#"
         SELECT id, nip, name, email, unit, is_active, auto_issue, created_at,
                NULL::bigint AS today_voucher_id,
-               NULL::varchar AS today_voucher_code,
-               NULL::text AS today_qr_payload,
                NULL::text AS today_voucher_status,
                NULL::boolean AS today_voucher_email_sent,
                NULL::timestamptz AS today_voucher_used_at,
@@ -550,7 +571,10 @@ pub async fn delete_staff(pool: &PgPool, id: i64) -> Result<(), String> {
         .bind(id)
         .fetch_one(pool)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            tracing::error!("Gagal memeriksa riwayat voucher staf id={}: {}", id, e);
+            "Gagal memeriksa riwayat transaksi staf di database.".to_string()
+        })?;
 
     if count.0 > 0 {
         return Err(format!(
@@ -563,7 +587,10 @@ pub async fn delete_staff(pool: &PgPool, id: i64) -> Result<(), String> {
         .bind(id)
         .execute(pool)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            tracing::error!("Gagal menghapus staf id={}: {}", id, e);
+            "Gagal menghapus data staf dari database.".to_string()
+        })?;
 
     Ok(())
 }
@@ -576,7 +603,9 @@ pub async fn list_tenants(pool: &PgPool) -> Result<Vec<Tenant>, sqlx::Error> {
                t.owner_name, t.bank_name, t.bank_account,
                t.is_active,
                (t.access_hash IS NOT NULL) AS has_device,
-               COALESCE((SELECT count(*) FROM menu_items m WHERE m.tenant_id = t.id), 0) AS menu_count
+               COALESCE((SELECT count(*) FROM menu_items m WHERE m.tenant_id = t.id), 0) AS menu_count,
+               t.bank_change_pending,
+               t.bank_changed_at
         FROM tenants t
         ORDER BY t.is_active DESC, t.name ASC
     "#;
@@ -589,7 +618,9 @@ pub async fn get_tenant(pool: &PgPool, id: i64) -> Result<Option<Tenant>, sqlx::
                t.owner_name, t.bank_name, t.bank_account,
                t.is_active,
                (t.access_hash IS NOT NULL) AS has_device,
-               COALESCE((SELECT count(*) FROM menu_items m WHERE m.tenant_id = t.id), 0) AS menu_count
+               COALESCE((SELECT count(*) FROM menu_items m WHERE m.tenant_id = t.id), 0) AS menu_count,
+               t.bank_change_pending,
+               t.bank_changed_at
         FROM tenants t
         WHERE t.id = $1
     "#;
@@ -640,11 +671,21 @@ pub async fn create_tenant(pool: &PgPool, in_data: &TenantInput) -> Result<i64, 
     Ok(row.get("tenant_id"))
 }
 
-pub async fn update_tenant(
+#[derive(Clone, Debug)]
+pub struct TenantBankDiff {
+    pub old_bank_name: Option<String>,
+    pub old_bank_account: Option<String>,
+    pub new_bank_name: Option<String>,
+    pub new_bank_account: Option<String>,
+    pub bank_changed: bool,
+}
+
+pub async fn update_tenant_with_diff(
     pool: &PgPool,
     id: i64,
     in_data: &TenantInput,
-) -> Result<(), sqlx::Error> {
+    changed_by: Option<i64>,
+) -> Result<Option<TenantBankDiff>, sqlx::Error> {
     let stall_val = in_data
         .stall
         .as_deref()
@@ -653,20 +694,39 @@ pub async fn update_tenant(
     let bank_name_val = in_data
         .bank_name
         .as_deref()
-        .map(|s| s.trim())
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let bank_account_val = in_data
         .bank_account
         .as_deref()
-        .map(|s| s.trim())
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    let mut tx = pool.begin().await?;
+    let prev: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT bank_name, bank_account FROM tenants WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    let Some((old_bank_name, old_bank_account)) = prev else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+
+    let norm = |s: &Option<String>| s.as_deref().unwrap_or("").trim().to_string();
+    let bank_changed =
+        norm(&old_bank_name) != norm(&bank_name_val) || norm(&old_bank_account) != norm(&bank_account_val);
 
     let sql = r#"
         UPDATE tenants
         SET name = $2, stall_location = $3, owner_name = $4,
             bank_name = $5, bank_account = $6, is_active = $7,
             updated_at = now(),
-            session_version = session_version + CASE WHEN is_active AND NOT $7 THEN 1 ELSE 0 END
+            session_version = session_version + CASE WHEN is_active AND NOT $7 THEN 1 ELSE 0 END,
+            bank_change_pending = CASE WHEN $8 THEN true ELSE bank_change_pending END,
+            bank_changed_at = CASE WHEN $8 THEN now() ELSE bank_changed_at END,
+            bank_changed_by = CASE WHEN $8 THEN $9 ELSE bank_changed_by END
         WHERE id = $1
     "#;
     sqlx::query(sql)
@@ -674,13 +734,46 @@ pub async fn update_tenant(
         .bind(in_data.name.trim())
         .bind(stall_val)
         .bind(in_data.owner.trim())
-        .bind(bank_name_val)
-        .bind(bank_account_val)
+        .bind(bank_name_val.as_deref())
+        .bind(bank_account_val.as_deref())
         .bind(in_data.active)
-        .execute(pool)
+        .bind(bank_changed)
+        .bind(changed_by)
+        .execute(&mut *tx)
         .await?;
 
+    tx.commit().await?;
+
+    Ok(Some(TenantBankDiff {
+        old_bank_name,
+        old_bank_account,
+        new_bank_name: bank_name_val,
+        new_bank_account: bank_account_val,
+        bank_changed,
+    }))
+}
+
+pub async fn update_tenant(
+    pool: &PgPool,
+    id: i64,
+    in_data: &TenantInput,
+) -> Result<(), sqlx::Error> {
+    let _ = update_tenant_with_diff(pool, id, in_data, None).await?;
     Ok(())
+}
+
+pub async fn verify_tenant_bank_change(pool: &PgPool, tenant_id: i64) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        r#"
+        UPDATE tenants
+        SET bank_change_pending = false, updated_at = now()
+        WHERE id = $1 AND bank_change_pending = true
+        "#,
+    )
+    .bind(tenant_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
 }
 
 pub async fn delete_tenant(pool: &PgPool, id: i64) -> Result<(), String> {
@@ -690,7 +783,10 @@ pub async fn delete_tenant(pool: &PgPool, id: i64) -> Result<(), String> {
             .bind(id)
             .fetch_one(pool)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                tracing::error!("Gagal memeriksa transaksi tenant id={}: {}", id, e);
+                "Gagal memeriksa riwayat transaksi stan di database.".to_string()
+            })?;
 
     if count.0 > 0 {
         return Err(format!(
@@ -709,10 +805,15 @@ pub async fn delete_tenant(pool: &PgPool, id: i64) -> Result<(), String> {
         .bind(id)
         .execute(pool)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            tracing::error!("Gagal menghapus tenant id={}: {}", id, e);
+            "Gagal menghapus data stan dari database.".to_string()
+        })?;
 
     Ok(())
 }
+
+pub const PAIRING_CODE_TTL_MINUTES: i64 = 15;
 
 pub async fn issue_pairing_code(pool: &PgPool, tenant_id: i64) -> Result<String, sqlx::Error> {
     let code = generate_pairing_code();
@@ -720,7 +821,9 @@ pub async fn issue_pairing_code(pool: &PgPool, tenant_id: i64) -> Result<String,
 
     let sql = r#"
         UPDATE tenants
-        SET access_hash = $2, updated_at = now()
+        SET access_hash = $2,
+            pairing_expires_at = now() + interval '15 minutes',
+            updated_at = now()
         WHERE id = $1 AND is_active
     "#;
     sqlx::query(sql)
@@ -735,39 +838,111 @@ pub async fn issue_pairing_code(pool: &PgPool, tenant_id: i64) -> Result<String,
 pub async fn revoke_devices(pool: &PgPool, tenant_id: i64) -> Result<(), sqlx::Error> {
     let sql = r#"
         UPDATE tenants
-        SET access_hash = NULL, session_version = session_version + 1, updated_at = now()
+        SET access_hash = NULL,
+            pairing_expires_at = NULL,
+            session_version = session_version + 1,
+            updated_at = now()
         WHERE id = $1
     "#;
     sqlx::query(sql).bind(tenant_id).execute(pool).await?;
     Ok(())
 }
 
+/// Putus sesi kasir saat logout (naikkan session_version tanpa menghapus info lain).
+pub async fn revoke_tenant_session(pool: &PgPool, tenant_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE tenants
+        SET session_version = session_version + 1, updated_at = now()
+        WHERE id = $1
+        "#,
+    )
+    .bind(tenant_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedeemPairingResult {
+    Paired { tenant_id: i64, session_version: i32 },
+    Expired,
+    Invalid,
+}
+
 pub async fn redeem_pairing_code(
     pool: &PgPool,
     raw_code: &str,
-) -> Result<Option<(i64, i32)>, sqlx::Error> {
+) -> Result<RedeemPairingResult, sqlx::Error> {
     let normalized = match crypto::normalize_pairing_code(raw_code) {
         Some(c) => c,
-        None => return Ok(None),
+        None => return Ok(RedeemPairingResult::Invalid),
     };
     let hash = hash_pairing_code(&normalized);
-    // Sekali pakai (one-time use): hapus access_hash setelah dipakai dan naikkan session_version
-    // sehingga HP lama otomatis terputus dan kode tidak bisa dipakai ulang.
-    let sql = r#"
+
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query(
+        r#"
+        SELECT id, is_active, pairing_expires_at
+        FROM tenants
+        WHERE access_hash = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(&hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(r) = row else {
+        tx.rollback().await?;
+        return Ok(RedeemPairingResult::Invalid);
+    };
+
+    let tenant_id: i64 = r.get("id");
+    let is_active: bool = r.get("is_active");
+    let expires_at: Option<DateTime<Utc>> = r.get("pairing_expires_at");
+
+    if !is_active {
+        tx.rollback().await?;
+        return Ok(RedeemPairingResult::Invalid);
+    }
+
+    if let Some(exp) = expires_at {
+        if Utc::now() > exp {
+            // Hapus kode kedaluwarsa agar benar-benar sekali pakai & tidak menumpuk
+            let _ = sqlx::query(
+                "UPDATE tenants SET access_hash = NULL, pairing_expires_at = NULL, updated_at = now() WHERE id = $1",
+            )
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await;
+            tx.commit().await?;
+            return Ok(RedeemPairingResult::Expired);
+        }
+    }
+
+    // Sekali pakai (one-time use): hapus access_hash + pairing_expires_at dan naikkan session_version.
+    let updated = sqlx::query(
+        r#"
         UPDATE tenants
         SET access_hash = NULL,
+            pairing_expires_at = NULL,
             session_version = session_version + 1,
             updated_at = now()
-        WHERE access_hash = $1 AND is_active
+        WHERE id = $1 AND access_hash = $2 AND is_active
         RETURNING id, session_version
-    "#;
-    let row = sqlx::query(sql).bind(hash).fetch_optional(pool).await?;
+        "#,
+    )
+    .bind(tenant_id)
+    .bind(&hash)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
 
-    if let Some(r) = row {
-        Ok(Some((r.get("id"), r.get("session_version"))))
-    } else {
-        Ok(None)
-    }
+    Ok(RedeemPairingResult::Paired {
+        tenant_id: updated.get("id"),
+        session_version: updated.get("session_version"),
+    })
 }
 
 pub async fn get_tenant_version(pool: &PgPool, tenant_id: i64) -> Result<Option<i32>, sqlx::Error> {
@@ -795,13 +970,13 @@ pub async fn is_session_valid(
     Ok(row.get(0))
 }
 
-pub async fn get_tenant_user_id(pool: &PgPool, tenant_id: i64, dev_user_id: i64) -> i64 {
-    let sql = "SELECT id FROM users WHERE tenant_id = $1 AND role = 'tenant' LIMIT 1";
-    if let Ok(Some(row)) = sqlx::query(sql).bind(tenant_id).fetch_optional(pool).await {
-        row.get("id")
-    } else {
-        dev_user_id
-    }
+pub async fn get_tenant_user_id(pool: &PgPool, tenant_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    let sql = "SELECT id FROM users WHERE tenant_id = $1 AND role = 'tenant' AND is_active = true ORDER BY id ASC LIMIT 1";
+    let row = sqlx::query(sql)
+        .bind(tenant_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|r| r.get("id")))
 }
 
 // ── Menu Queries ──────────────────────────────────────────────────
@@ -1155,7 +1330,18 @@ async fn record_order_items_tx(
         return None;
     }
 
-    let pay = if total > 5000 { total - 5000 } else { 0 };
+    let voucher_amount: i32 = sqlx::query_scalar("SELECT amount FROM vouchers WHERE id = $1")
+        .bind(voucher_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(5000);
+    let pay = if total > voucher_amount {
+        total - voucher_amount
+    } else {
+        0
+    };
     Some(OrderOut {
         items: out_items,
         total,
@@ -1215,6 +1401,75 @@ impl PartialEq<&str> for LoginError {
     }
 }
 
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct AuthUserState {
+    pub id: i64,
+    pub role: String,
+    pub display_name: String,
+    pub is_active: bool,
+    pub session_version: i32,
+}
+
+/// Cari akun portal Admin/Keuangan untuk login Microsoft SSO.
+///
+/// Pencocokan HANYA memakai `microsoft_oid` atau alamat email LENGKAP persis
+/// (`LOWER(username) = LOWER(email)`) — tidak pernah memotong bagian sebelum `@`
+/// sehingga akun dengan prefix sama (mis. `admin@upitra.ac.id` vs
+/// `admin@student.upitra.ac.id`) tidak dapat saling masuk.
+pub async fn find_portal_user_by_ms(
+    pool: &PgPool,
+    ms_oid: Option<&str>,
+    ms_email: &str,
+    requested_role: &str,
+) -> Result<Option<(i64, String, String, i32)>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT id, role::text AS role, display_name, session_version
+        FROM users
+        WHERE is_active = true
+          AND role::text IN ('admin', 'finance')
+          AND (
+              ($1::text IS NOT NULL AND microsoft_oid::text = LOWER($1))
+              OR LOWER(username) = LOWER($2)
+          )
+        ORDER BY
+            CASE WHEN $1::text IS NOT NULL AND microsoft_oid::text = LOWER($1) THEN 0 ELSE 1 END,
+            CASE WHEN role::text = $3 THEN 0 ELSE 1 END,
+            id ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(ms_oid)
+    .bind(ms_email)
+    .bind(requested_role)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn get_auth_user_state(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Option<AuthUserState>, sqlx::Error> {
+    sqlx::query_as::<_, AuthUserState>(
+        r#"
+        SELECT id, role::text AS role, display_name, is_active, session_version
+        FROM users
+        WHERE id = $1
+        "#,
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn bump_user_session_version(pool: &PgPool, user_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE users SET session_version = session_version + 1 WHERE id = $1")
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn verify_user_login(
     pool: &PgPool,
     role: &str,
@@ -1230,6 +1485,7 @@ pub async fn verify_user_login(
         display_name: String,
         is_active: bool,
         is_locked: bool,
+        session_version: i32,
     }
 
     let id_clean = identifier.trim();
@@ -1238,18 +1494,19 @@ pub async fn verify_user_login(
     if id_clean.is_empty() {
         return Err(LoginError::UsernameRequired);
     }
-    if password.trim().is_empty() {
+    // Jangan trim password agar spasi yang disengaja tetap diverifikasi persis.
+    if password.is_empty() {
         return Err(LoginError::PasswordRequired);
     }
 
-    // Query TANPA fallback "OR $2 = ''" — identifier harus cocok persis
+    // Hanya cocokkan kolom username yang unik (BUKAN display_name).
     let sql = r#"
         SELECT id, role::text AS role, username, password_hash, display_name, is_active,
-               (locked_until IS NOT NULL AND locked_until > now()) AS is_locked
+               (locked_until IS NOT NULL AND locked_until > now()) AS is_locked,
+               session_version
         FROM users
         WHERE role::text = $1
-          AND (LOWER(username) = LOWER($2) OR LOWER(display_name) = LOWER($2))
-          AND is_active = true
+          AND LOWER(username) = LOWER($2)
         LIMIT 1
     "#;
 
@@ -1261,18 +1518,13 @@ pub async fn verify_user_login(
         .map_err(|_| LoginError::Server)?;
 
     let u = match user {
-        Some(u) => u,
-        None => {
+        Some(u) if u.is_active && !u.is_locked => u,
+        _ => {
+            // Samakan waktu respons saat akun tidak ada, nonaktif, atau terkunci.
             let _ = crate::crypto::verify_password(password, crate::crypto::dummy_password_hash());
             return Err(LoginError::InvalidCredentials);
         }
     };
-
-    // Akun masih dalam masa kunci -> tolak dengan pesan generik tanpa menambah failed_logins
-    if u.is_locked {
-        let _ = crate::crypto::verify_password(password, crate::crypto::dummy_password_hash());
-        return Err(LoginError::InvalidCredentials);
-    }
 
     let hash = u.password_hash.as_deref().unwrap_or("");
 
@@ -1336,6 +1588,7 @@ pub async fn verify_user_login(
         password_hash: u.password_hash,
         display_name: u.display_name,
         is_active: u.is_active,
+        session_version: u.session_version,
     })
 }
 
@@ -1383,17 +1636,17 @@ pub async fn get_tenant_today_stats(
                COALESCE(sum(amount), 0) AS total
         FROM vouchers
         WHERE used_by_tenant_id = $1
-          AND used_at >= CURRENT_DATE
+          AND (used_at AT TIME ZONE 'Asia/Jakarta')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
           AND status = 'used'
     "#;
     let row = sqlx::query(sql).bind(tenant_id).fetch_one(pool).await?;
 
     let recent_sql = r#"
-        SELECT s.name AS staff_name, s.unit, v.short_code, v.amount, v.used_at
+        SELECT s.name AS staff_name, s.unit, v.amount, v.used_at
         FROM vouchers v
         JOIN staff s ON s.id = v.staff_id
         WHERE v.used_by_tenant_id = $1
-          AND v.used_at >= CURRENT_DATE
+          AND (v.used_at AT TIME ZONE 'Asia/Jakarta')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
           AND v.status = 'used'
         ORDER BY v.used_at DESC
         LIMIT 10
@@ -1410,7 +1663,6 @@ pub async fn get_tenant_today_stats(
             crate::models::RecentScanItem {
                 staff_name: r.get("staff_name"),
                 unit: r.get("unit"),
-                short_code: r.get("short_code"),
                 amount: r.get("amount"),
                 used_at: used_at.to_rfc3339(),
             }
@@ -1424,30 +1676,64 @@ pub async fn get_tenant_today_stats(
     })
 }
 
-// ── Audit Log (T-3: Jejak Audit Kriptografis / Tamper-Evident) ────
+// ── Audit Log (T-3 / A7: Jejak Audit Kriptografis / Tamper-Evident) ──
 
 /// Kunci advisory untuk menyerialkan penulis hash chain audit_log.
 /// Dipakai sebagai pg_advisory_xact_lock sehingga lepas otomatis saat transaksi selesai.
 const AUDIT_CHAIN_ADVISORY_LOCK: i64 = 0x4155_4449_545F_4348; // "AUDIT_CH"
 
+fn update_hash_opt_str(hasher: &mut sha2::Sha256, val: Option<&str>) {
+    use sha2::Digest;
+    match val {
+        Some(s) => {
+            hasher.update([1u8]);
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
 /// Rumus tunggal hash berantai untuk entri `audit_log`.
-/// Dipakai oleh penulis (`write_audit_log_tx`) dan verifier (`verify_audit`)
-/// agar perhitungan SHA-256 selalu identik.
+/// Menyertakan prev_hash, action, user_id, voucher_id, created_at (mikrodetik UTC),
+/// detail, reason, dan ip agar seluruh field audit tidak dapat dimanipulasi diam-diam.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_audit_row_hash(
     prev_hash: &[u8],
     action: &str,
     user_id: Option<i64>,
+    voucher_id: Option<i64>,
     created_at: chrono::DateTime<chrono::Utc>,
     detail: &serde_json::Value,
+    reason: Option<&str>,
+    ip: Option<&str>,
 ) -> Vec<u8> {
     use sha2::{Digest, Sha256};
 
     let mut hasher = Sha256::new();
     hasher.update(prev_hash);
+    hasher.update((action.len() as u64).to_le_bytes());
     hasher.update(action.as_bytes());
-    hasher.update(user_id.unwrap_or(0).to_le_bytes());
-    hasher.update(created_at.timestamp().to_le_bytes());
-    hasher.update(detail.to_string().as_bytes());
+    match user_id {
+        Some(uid) => {
+            hasher.update([1u8]);
+            hasher.update(uid.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    match voucher_id {
+        Some(vid) => {
+            hasher.update([1u8]);
+            hasher.update(vid.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    hasher.update(created_at.timestamp_micros().to_le_bytes());
+    let detail_str = detail.to_string();
+    hasher.update((detail_str.len() as u64).to_le_bytes());
+    hasher.update(detail_str.as_bytes());
+    update_hash_opt_str(&mut hasher, reason);
+    update_hash_opt_str(&mut hasher, ip);
     hasher.finalize().to_vec()
 }
 
@@ -1480,20 +1766,30 @@ pub async fn write_audit_log_tx(
         None => vec![0u8; 32],
     };
 
-    let now = chrono::Utc::now();
-    let row_hash = compute_audit_row_hash(&prev_hash, action, user_id, now, &detail);
+    // Samakan presisi mikrodetik dengan tipe timestamptz PostgreSQL.
+    let now_raw = chrono::Utc::now();
+    let now = chrono::DateTime::from_timestamp_micros(now_raw.timestamp_micros()).unwrap_or(now_raw);
 
-    // Parse IP agar aman disimpan ke tipe inet PostgreSQL (T-3)
-    let valid_ip = ip_str.and_then(|s| {
-        let clean = s.split(':').next().unwrap_or(s).trim();
-        if clean.is_empty() || clean == "localhost" {
-            Some("127.0.0.1")
-        } else if clean.contains('.') || clean.contains(':') {
-            Some(clean)
+    // Kanonisasi IP sebelum hashing dan penyimpanan inet agar hasil roundtrip host(ip) identik.
+    let valid_ip: Option<String> = ip_str.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("localhost") {
+            Some("127.0.0.1".to_string())
         } else {
-            None
+            crate::net::parse_canonical_ip(trimmed)
         }
     });
+
+    let row_hash = compute_audit_row_hash(
+        &prev_hash,
+        action,
+        user_id,
+        voucher_id,
+        now,
+        &detail,
+        reason,
+        valid_ip.as_deref(),
+    );
 
     let sql = r#"
         INSERT INTO audit_log (
@@ -1510,7 +1806,7 @@ pub async fn write_audit_log_tx(
         .bind(voucher_id)
         .bind(detail)
         .bind(reason)
-        .bind(valid_ip)
+        .bind(valid_ip.as_deref())
         .bind(prev_hash)
         .bind(row_hash)
         .fetch_one(&mut **tx)
@@ -2519,55 +2815,99 @@ pub async fn count_admin_mail_tests_last_hour(
 mod audit_hash_tests {
     use super::compute_audit_row_hash;
     use chrono::TimeZone;
-    use sha2::{Digest, Sha256};
-
-    fn legacy_audit_row_hash(
-        prev_hash: &[u8],
-        action: &str,
-        user_id: Option<i64>,
-        created_at: chrono::DateTime<chrono::Utc>,
-        detail: &serde_json::Value,
-    ) -> Vec<u8> {
-        let mut hasher = Sha256::new();
-        hasher.update(prev_hash);
-        hasher.update(action.as_bytes());
-        hasher.update(user_id.unwrap_or(0).to_le_bytes());
-        hasher.update(created_at.timestamp().to_le_bytes());
-        hasher.update(detail.to_string().as_bytes());
-        hasher.finalize().to_vec()
-    }
 
     #[test]
-    fn hash_identik_dengan_rumus_lama() {
-        let created_at = chrono::Utc.timestamp_opt(1_700_000_000, 0).single().unwrap();
+    fn hash_audit_menyertakan_semua_kolom_penting_dan_deterministik() {
+        let created_at = chrono::Utc
+            .timestamp_opt(1_700_000_000, 123_456_000)
+            .single()
+            .unwrap();
         let zero_prev = [0u8; 32];
-        let other_prev = [7u8; 32];
+        let detail = serde_json::json!({
+            "nested": { "angka": 42, "teks": "Kafé ☕ ñ" },
+            "aktif": true
+        });
 
-        let cases = [
-            (
-                zero_prev.to_vec(),
-                "VOUCHER_ISSUED",
-                None,
-                serde_json::json!({
-                    "nested": { "angka": 42, "teks": "Kafé ☕ ñ" },
-                    "aktif": true
-                }),
-            ),
-            (
-                other_prev.to_vec(),
-                "PAYOUT_TRANSFERRED",
-                Some(123),
-                serde_json::json!({
-                    "jumlah": 1_250_000,
-                    "catatan": "Kantin “Bu Sri” – Stan 1"
-                }),
-            ),
-        ];
+        let base = compute_audit_row_hash(
+            &zero_prev,
+            "PAYOUT_ADJUST",
+            Some(5),
+            Some(99),
+            created_at,
+            &detail,
+            Some("Koreksi scan ganda"),
+            Some("10.0.0.5"),
+        );
 
-        for (prev_hash, action, user_id, detail) in cases {
-            let expected = legacy_audit_row_hash(&prev_hash, action, user_id, created_at, &detail);
-            let actual = compute_audit_row_hash(&prev_hash, action, user_id, created_at, &detail);
-            assert_eq!(actual, expected, "hash berbeda untuk action {action}");
-        }
+        assert_eq!(base.len(), 32);
+        assert_eq!(
+            base,
+            compute_audit_row_hash(
+                &zero_prev,
+                "PAYOUT_ADJUST",
+                Some(5),
+                Some(99),
+                created_at,
+                &detail,
+                Some("Koreksi scan ganda"),
+                Some("10.0.0.5"),
+            )
+        );
+        assert_ne!(
+            base,
+            compute_audit_row_hash(
+                &zero_prev,
+                "PAYOUT_ADJUST",
+                Some(5),
+                Some(99),
+                created_at,
+                &detail,
+                Some("Alasan diubah"),
+                Some("10.0.0.5"),
+            ),
+            "perubahan reason wajib mengubah row_hash"
+        );
+        assert_ne!(
+            base,
+            compute_audit_row_hash(
+                &zero_prev,
+                "PAYOUT_ADJUST",
+                Some(5),
+                Some(100),
+                created_at,
+                &detail,
+                Some("Koreksi scan ganda"),
+                Some("10.0.0.5"),
+            ),
+            "perubahan voucher_id wajib mengubah row_hash"
+        );
+        assert_ne!(
+            base,
+            compute_audit_row_hash(
+                &zero_prev,
+                "PAYOUT_ADJUST",
+                Some(5),
+                Some(99),
+                created_at,
+                &detail,
+                Some("Koreksi scan ganda"),
+                Some("10.0.0.6"),
+            ),
+            "perubahan ip wajib mengubah row_hash"
+        );
+        assert_ne!(
+            base,
+            compute_audit_row_hash(
+                &zero_prev,
+                "PAYOUT_ADJUST",
+                Some(5),
+                Some(99),
+                created_at + chrono::Duration::microseconds(1),
+                &detail,
+                Some("Koreksi scan ganda"),
+                Some("10.0.0.5"),
+            ),
+            "perubahan created_at wajib mengubah row_hash"
+        );
     }
 }

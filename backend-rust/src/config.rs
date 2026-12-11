@@ -13,10 +13,12 @@ pub struct Config {
     pub dev_tenant_id: i64,
     pub dev_user_id: i64,
     pub cookie_samesite: String,
-    // None = ikut default (dev: tidak Secure, non-dev: Secure).
-    pub cookie_secure: Option<bool>,
-    // Hanya untuk frontend & backend beda domain: tenant_sess menjadi SameSite=None;Secure.
+    // Ditentukan secara eksplisit via COOKIE_SECURE (default true di non-dev, false hanya jika APP_ENV=dev).
+    pub cookie_secure: bool,
+    // Dipertahankan untuk kompatibilitas pembacaan env lama; single-origin tidak lagi memakai SameSite=None.
     pub tenant_cookie_cross_site: bool,
+    // TRUST_PROXY=true: baca X-Real-IP dari reverse proxy tepercaya; false: pakai alamat socket ConnectInfo.
+    pub trust_proxy: bool,
     // TODO: matikan (false) sebelum pilot produksi setelah izin Admin IT dan
     // MFA Microsoft siap. Default: true saat APP_ENV=dev, false saat non-dev.
     pub allow_password_login: bool,
@@ -49,6 +51,7 @@ pub struct Config {
     pub ms_tenant_id: Option<String>,
     pub ms_client_id: Option<String>,
     pub ms_client_secret: Option<String>,
+    pub ms_redirect_uri: Option<String>,
     pub ms_mail_from: Option<String>,
 }
 
@@ -58,6 +61,8 @@ impl fmt::Debug for Config {
             .field("env", &self.env)
             .field("addr", &self.addr)
             .field("cookie_samesite", &self.cookie_samesite)
+            .field("cookie_secure", &self.cookie_secure)
+            .field("trust_proxy", &self.trust_proxy)
             .field("mail_provider", &self.mail_provider)
             .field("mail_sender", &self.mail_sender)
             .field("mail_sender_name", &self.mail_sender_name)
@@ -67,6 +72,13 @@ impl fmt::Debug for Config {
                 "graph_client_secret",
                 &self.graph_client_secret.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("ms_tenant_id", &self.ms_tenant_id)
+            .field("ms_client_id", &self.ms_client_id)
+            .field(
+                "ms_client_secret",
+                &self.ms_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("ms_redirect_uri", &self.ms_redirect_uri)
             .field("mail_rate_per_minute", &self.mail_rate_per_minute)
             .field("mail_max_attempts", &self.mail_max_attempts)
             .field(
@@ -129,6 +141,65 @@ pub fn get_allowed_origins() -> Option<String> {
 }
 
 impl Config {
+    pub fn resolve_env_mode(raw: Option<String>) -> String {
+        match raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+        {
+            Some(v) => v,
+            // Default aman: bila APP_ENV tidak diisi, anggap PRODUKSI.
+            None => "prod".to_string(),
+        }
+    }
+
+    pub fn is_valid_ms_tenant(tid: &str) -> bool {
+        let lower = tid.trim().to_ascii_lowercase();
+        !lower.is_empty()
+            && !matches!(lower.as_str(), "common" | "organizations" | "consumers" | "changeme")
+            && !lower.starts_with("your-")
+    }
+
+    pub fn ms_sso_config_issue(&self) -> Option<&'static str> {
+        let tid = match self.ms_tenant_id.as_deref().map(str::trim) {
+            Some(v) if Self::is_valid_ms_tenant(v) => v,
+            Some(_) => {
+                return Some(
+                    "MS_TENANT_ID tidak valid (tidak boleh placeholder, 'common', 'organizations', atau 'consumers')",
+                )
+            }
+            None => return Some("MS_TENANT_ID belum diisi"),
+        };
+        let _ = tid;
+        if self.ms_client_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            return Some("MS_CLIENT_ID belum diisi");
+        }
+        if self
+            .ms_client_secret
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            return Some("MS_CLIENT_SECRET belum diisi");
+        }
+        let redirect_ok = self
+            .ms_redirect_uri
+            .as_deref()
+            .map(str::trim)
+            .and_then(|u| reqwest::Url::parse(u).ok())
+            .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+        if !redirect_ok {
+            return Some("MS_REDIRECT_URI belum diisi atau bukan URL http/https yang valid");
+        }
+        None
+    }
+
+    pub fn is_ms_sso_enabled(&self) -> bool {
+        self.ms_sso_config_issue().is_none()
+    }
+
     pub fn validate_cookie_samesite(&self) -> Result<(), String> {
         match self.cookie_samesite.as_str() {
             "strict" | "lax" => Ok(()),
@@ -227,7 +298,7 @@ impl Config {
         let _ = dotenvy::from_filename("../.env");
         let _ = dotenvy::dotenv();
 
-        let env_mode = get_env_val("APP_ENV").unwrap_or_else(|| "dev".to_string());
+        let env_mode = Self::resolve_env_mode(get_env_val("APP_ENV"));
         let addr = get_env_val("APP_ADDR").unwrap_or_else(|| {
             let port = get_env_val("PORT").unwrap_or_else(|| "8080".to_string());
             format!("0.0.0.0:{}", port)
@@ -265,13 +336,11 @@ impl Config {
             .unwrap_or_else(|| "strict".to_string())
             .to_lowercase();
 
-        // None = default otomatis: dev tanpa Secure, non-dev dengan Secure.
-        // Set COOKIE_SECURE=false HANYA untuk pilot http://IP-KAMPUS di jaringan
-        // kampus tertutup (server akan mencatat peringatan saat start).
-        let cookie_secure =
-            get_env_val("COOKIE_SECURE").map(|v| parse_bool_env(Some(v), true));
+        // Secure ditentukan oleh COOKIE_SECURE secara eksplisit (default true di non-dev, false hanya jika APP_ENV=dev).
+        let cookie_secure = parse_bool_env(get_env_val("COOKIE_SECURE"), env_mode != "dev");
         let tenant_cookie_cross_site =
             parse_bool_env(get_env_val("TENANT_COOKIE_CROSS_SITE"), false);
+        let trust_proxy = parse_bool_env(get_env_val("TRUST_PROXY"), false);
         // TODO: matikan login kata sandi (ALLOW_PASSWORD_LOGIN=false) sebelum
         // pilot produksi setelah izin Admin IT dan MFA Microsoft siap.
         let allow_password_login =
@@ -336,6 +405,7 @@ impl Config {
         let ms_tenant_id = filter_placeholder(get_env_val("MS_TENANT_ID"));
         let ms_client_id = filter_placeholder(get_env_val("MS_CLIENT_ID"));
         let ms_client_secret = filter_placeholder(get_env_val("MS_CLIENT_SECRET"));
+        let ms_redirect_uri = filter_placeholder(get_env_val("MS_REDIRECT_URI"));
         let ms_mail_from = get_env_val("MS_MAIL_FROM");
 
         let cfg = Config {
@@ -349,6 +419,7 @@ impl Config {
             cookie_samesite,
             cookie_secure,
             tenant_cookie_cross_site,
+            trust_proxy,
             allow_password_login,
             voucher_auto_issue_enabled,
             mail_provider,
@@ -371,6 +442,7 @@ impl Config {
             ms_tenant_id,
             ms_client_id,
             ms_client_secret,
+            ms_redirect_uri,
             ms_mail_from,
         };
 
@@ -395,8 +467,9 @@ pub(crate) fn test_config_for_env(env: &str) -> Config {
         dev_tenant_id: 1,
         dev_user_id: 1,
         cookie_samesite: "strict".to_string(),
-        cookie_secure: None,
+        cookie_secure: env != "dev",
         tenant_cookie_cross_site: false,
+        trust_proxy: false,
         allow_password_login: env == "dev",
         voucher_auto_issue_enabled: false,
         mail_provider: "dry_run".to_string(),
@@ -419,6 +492,7 @@ pub(crate) fn test_config_for_env(env: &str) -> Config {
         ms_tenant_id: None,
         ms_client_id: None,
         ms_client_secret: None,
+        ms_redirect_uri: None,
         ms_mail_from: None,
     }
 }
@@ -507,5 +581,24 @@ mod tests {
 
         cfg.cookie_samesite = "invalid".to_string();
         assert!(cfg.validate_cookie_samesite().is_err());
+    }
+
+    #[test]
+    fn test_app_env_defaults_to_prod_and_sso_requires_tenant_id() {
+        assert_eq!(Config::resolve_env_mode(None), "prod");
+        assert_eq!(Config::resolve_env_mode(Some("   ".to_string())), "prod");
+        assert_eq!(Config::resolve_env_mode(Some("dev".to_string())), "dev");
+
+        let mut cfg = base_test_cfg();
+        assert!(!cfg.is_ms_sso_enabled());
+        cfg.ms_tenant_id = Some("common".to_string());
+        cfg.ms_client_id = Some("cid".to_string());
+        cfg.ms_client_secret = Some("secret".to_string());
+        cfg.ms_redirect_uri = Some("https://voucher.upitra.ac.id/auth/microsoft/callback".to_string());
+        assert!(!cfg.is_ms_sso_enabled());
+
+        cfg.ms_tenant_id = Some("11111111-2222-3333-4444-555555555555".to_string());
+        assert!(cfg.is_ms_sso_enabled());
+        assert!(!cfg.trust_proxy);
     }
 }

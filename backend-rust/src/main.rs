@@ -163,17 +163,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cfg = config::Config::from_env().map_err(|e| format!("Konfigurasi gagal: {}", e))?;
 
-    if cfg.env != "dev" && cfg.cookie_secure == Some(false) {
+    if cfg.env != "dev" && !cfg.cookie_secure {
         tracing::warn!(
             "⚠️ COOKIE_SECURE=false di APP_ENV={}: cookie sesi dikirim TANPA atribut Secure. \
              Ini kurang aman dan hanya boleh dipakai untuk pilot http://IP-KAMPUS di jaringan kampus tertutup.",
             cfg.env
         );
     }
-    if cfg.env != "dev" && cfg.tenant_cookie_cross_site && cfg.cookie_secure == Some(false) {
+    if let Some(issue) = cfg.ms_sso_config_issue() {
         tracing::warn!(
-            "TENANT_COOKIE_CROSS_SITE=true memaksa tenant_sess SameSite=None;Secure, \
-             sehingga COOKIE_SECURE=false tidak berlaku untuk cookie tenant."
+            "⚠️ Login Microsoft SSO DINONAKTIFKAN ({}). Rute /auth/microsoft dan /api/auth/microsoft* mengembalikan 503.",
+            issue
+        );
+    }
+    if cfg.trust_proxy {
+        tracing::warn!(
+            "🛡️ TRUST_PROXY=true: IP klien dibaca dari header X-Real-IP reverse proxy tepercaya (X-Forwarded-For diabaikan)."
+        );
+    } else {
+        tracing::info!(
+            "🛡️ TRUST_PROXY=false: IP klien dibaca langsung dari alamat socket TCP (X-Forwarded-For diabaikan)."
         );
     }
     if !cfg.allow_password_login {
@@ -349,6 +358,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             axum::http::header::AUTHORIZATION,
             axum::http::header::CONTENT_TYPE,
             axum::http::header::ACCEPT,
+            axum::http::HeaderName::from_static("x-requested-with"),
         ])
         .allow_credentials(true)
         .allow_origin(tower_http::cors::AllowOrigin::list(allowed_origins));
@@ -467,29 +477,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route("/transactions", get(routes::admin::handle_transactions))
         .route("/export", get(routes::finance::handle_finance_export))
+        .route(
+            "/tenants/:id/verify-bank",
+            post(routes::finance::handle_finance_verify_bank),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             routes::auth::finance_auth_middleware,
         ));
 
+    let sso_enabled = state.config.is_ms_sso_enabled();
+    let disabled_sso = || async {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "error": "Login Microsoft SSO dinonaktifkan karena konfigurasi Entra ID (MS_TENANT_ID / CLIENT / REDIRECT_URI) belum lengkap."
+            })),
+        )
+    };
+
     // Seluruh rute API (termasuk auth, employees, payout, scan) melewati
     // middleware CSRF. Layer ini berada di luar route_layer autentikasi,
     // sehingga pemeriksaan Origin/Referer berjalan SEBELUM cek sesi.
     // Layanan file statis sengaja TIDAK memakai layer ini.
-    let api_routes = Router::new()
+    let mut api_routes = Router::new()
         // Auth API publik
         .route("/api/auth/me", get(routes::auth::handle_auth_me))
         .route("/api/auth/login", post(routes::auth::handle_auth_login))
-        .route("/api/auth/logout", post(routes::auth::handle_auth_logout))
-        // Microsoft OAuth 2.0 SSO (GET — tidak terpengaruh CSRF)
-        .route(
-            "/api/auth/microsoft",
-            get(routes::auth::handle_microsoft_login),
-        )
-        .route(
-            "/api/auth/microsoft/callback",
-            get(routes::auth::handle_microsoft_callback),
-        )
+        .route("/api/auth/logout", post(routes::auth::handle_auth_logout));
+
+    if sso_enabled {
+        api_routes = api_routes
+            .route(
+                "/api/auth/microsoft",
+                get(routes::auth::handle_microsoft_login),
+            )
+            .route(
+                "/api/auth/microsoft/callback",
+                get(routes::auth::handle_microsoft_callback),
+            );
+    } else {
+        api_routes = api_routes
+            .route("/api/auth/microsoft", get(disabled_sso))
+            .route("/api/auth/microsoft/callback", get(disabled_sso));
+    }
+
+    let api_routes = api_routes
         // Scan / Kasir API
         .route("/api/scan/me", get(routes::scan::handle_scan_me))
         .route("/api/scan/pair", post(routes::scan::handle_scan_pair))
@@ -498,7 +531,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/scan/code", post(routes::scan::handle_scan_code))
         .route("/api/today", get(routes::scan::handle_today))
         .route("/api/menu", get(routes::scan::handle_menu))
-        // Logout kasir — hapus cookie tenant_sess
+        // Logout kasir — hapus cookie tenant_sess & putus sesi di server
         .route("/keluar", post(routes::scan::handle_scan_logout))
         .route("/api/scan/logout", post(routes::scan::handle_scan_logout))
         // Payout tenant (proteksi sesi tenant di dalam handler)
@@ -521,19 +554,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nest("/api/finance", finance_routes)
         .route_layer(middleware::from_fn(csrf::csrf_middleware));
 
-    let app = Router::new()
+    let mut app_base = Router::new()
         // Health check (tanpa CSRF & tanpa autentikasi)
-        .route("/healthz", get(routes::healthz::handle_healthz))
-        // Microsoft OAuth 2.0 SSO (GET — tidak terpengaruh CSRF)
-        .route("/auth/microsoft", get(routes::auth::handle_microsoft_login))
-        .route(
-            "/auth/microsoft/callback",
-            get(routes::auth::handle_microsoft_callback),
-        )
+        .route("/healthz", get(routes::healthz::handle_healthz));
+
+    if sso_enabled {
+        app_base = app_base
+            .route("/auth/microsoft", get(routes::auth::handle_microsoft_login))
+            .route(
+                "/auth/microsoft/callback",
+                get(routes::auth::handle_microsoft_callback),
+            );
+    } else {
+        app_base = app_base
+            .route("/auth/microsoft", get(disabled_sso))
+            .route("/auth/microsoft/callback", get(disabled_sso));
+    }
+
+    let app = app_base
         .merge(api_routes)
         // File statis frontend (kompresi gzip + Cache-Control hanya di sini;
         // /api, /auth, dan PDF kuitansi tidak melalui layanan ini)
         .merge(static_files_router(dist_path).with_state(()))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_CONTENT_TYPE_OPTIONS,
+            header::HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_FRAME_OPTIONS,
+            header::HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::HeaderName::from_static("referrer-policy"),
+            header::HeaderValue::from_static("strict-origin-when-cross-origin"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::HeaderName::from_static("content-security-policy"),
+            header::HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            ),
+        ))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state);
@@ -551,7 +611,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }

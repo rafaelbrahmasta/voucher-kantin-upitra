@@ -1,21 +1,11 @@
-//! Proteksi CSRF berbasis pemeriksaan `Origin`/`Referer` untuk metode yang
+//! Proteksi CSRF berbasis pemeriksaan `Origin`/`Referer` untuk semua metode yang
 //! mengubah state (POST, PUT, PATCH, DELETE).
 //!
-//! Alasan tidak memakai double-submit token / `X-CSRF-Token`:
-//! - Sesi sudah memakai cookie `HttpOnly` + `SameSite` (Lax/Strict), sehingga
-//!   request lintas situs tidak membawa cookie sesi pada umumnya.
-//! - Pemeriksaan Origin/Referer terhadap whitelist CORS yang sama menutup
-//!   celah request lintas origin yang tetap mengirim cookie (mis. SameSite=None
-//!   untuk tenant di domain terpisah).
-//! - Menambah token khusus akan menambah kompleksitas dan titik gagal di
-//!   frontend tanpa manfaat berarti untuk aplikasi ini.
-//!
-//! Pengecualian terdokumentasi:
-//! - GET/HEAD/OPTIONS tidak mengubah state.
-//! - Endpoint awal tanpa sesi cookie (`POST /api/auth/login` untuk login awal
-//!   admin/finance, dan `POST /api/scan/pair` untuk pairing kasir) boleh tanpa
-//!   Origin/Referer karena tidak bisa dibedakan dari klien non-browser. Namun
-//!   bila Origin/Referer ADA, tetap wajib lolos whitelist/same-origin.
+//! Seluruh endpoint pengubah state — termasuk login (`/api/auth/login`),
+//! pairing kasir (`/api/scan/pair`), logout (`/api/auth/logout`, `/api/scan/logout`, `/keluar`),
+//! dan POST tanpa body (`/toggle`, `/revoke`, `/resend-voucher`, `/code`) — WAJIB membawa header
+//! `Origin` atau `Referer` yang sah (sama dengan `Host` atau terdaftar di `ALLOWED_ORIGINS`).
+//! Header `Origin: null` atau header tidak ditemukan ditolak dengan HTTP 403.
 
 use axum::{
     extract::Request,
@@ -118,23 +108,6 @@ pub fn is_allowed_origin(
     host_header.is_some_and(|host| url_matches_host(&url, host))
 }
 
-fn request_path(req: &Request) -> String {
-    req.extensions()
-        .get::<axum::extract::OriginalUri>()
-        .map(|uri| uri.0.path().to_string())
-        .unwrap_or_else(|| req.uri().path().to_string())
-}
-
-fn is_sessionless_endpoint(method: &Method, path: &str) -> bool {
-    if method != Method::POST {
-        return false;
-    }
-    matches!(
-        path.trim_end_matches('/'),
-        "/api/auth/login" | "/api/scan/pair"
-    )
-}
-
 fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
@@ -156,8 +129,6 @@ pub async fn csrf_middleware(req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
 
-    let path = request_path(&req);
-    let sessionless = is_sessionless_endpoint(&method, &path);
     let origin = header_str(req.headers(), header::ORIGIN).map(str::to_string);
     let referer = header_str(req.headers(), header::REFERER).map(str::to_string);
     let host = header_str(req.headers(), header::HOST).map(str::to_string);
@@ -165,9 +136,6 @@ pub async fn csrf_middleware(req: Request, next: Next) -> Response {
     let candidate = match origin.as_deref().or(referer.as_deref()) {
         Some(value) => value,
         None => {
-            if sessionless {
-                return next.run(req).await;
-            }
             return forbidden("Permintaan ditolak: header Origin/Referer tidak ditemukan.");
         }
     };
@@ -193,8 +161,15 @@ mod tests {
     fn app() -> Router {
         Router::new()
             .route("/api/admin/staff", post(|| async { "ok" }))
+            .route("/api/admin/staff/1/toggle", post(|| async { "ok" }))
+            .route("/api/admin/tenants/1/revoke", post(|| async { "ok" }))
+            .route("/api/admin/staff/1/resend-voucher", post(|| async { "ok" }))
+            .route("/api/admin/tenants/1/code", post(|| async { "ok" }))
             .route("/api/auth/login", post(|| async { "ok" }))
+            .route("/api/auth/logout", post(|| async { "ok" }))
             .route("/api/scan/pair", post(|| async { "ok" }))
+            .route("/api/scan/logout", post(|| async { "ok" }))
+            .route("/keluar", post(|| async { "ok" }))
             .route("/api/admin/summary", get(|| async { "ok" }))
             .route_layer(axum::middleware::from_fn(csrf_middleware))
     }
@@ -268,20 +243,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sessionless_endpoint_allows_missing_origin_but_rejects_foreign_origin() {
-        let no_headers = send("POST", "/api/auth/login", &[("host", "localhost:8080")]).await;
-        assert_eq!(no_headers, StatusCode::OK);
-
-        let foreign = send(
-            "POST",
+    async fn all_post_endpoints_reject_missing_or_foreign_or_null_origin() {
+        for path in [
+            "/api/admin/staff",
+            "/api/admin/staff/1/toggle",
+            "/api/admin/tenants/1/revoke",
+            "/api/admin/staff/1/resend-voucher",
+            "/api/admin/tenants/1/code",
             "/api/auth/login",
-            &[("host", "localhost:8080"), ("origin", "https://evil.example")],
-        )
-        .await;
-        assert_eq!(foreign, StatusCode::FORBIDDEN);
+            "/api/auth/logout",
+            "/api/scan/pair",
+            "/api/scan/logout",
+            "/keluar",
+        ] {
+            let missing = send("POST", path, &[("host", "localhost:8080")]).await;
+            assert_eq!(missing, StatusCode::FORBIDDEN, "{path} missing Origin must 403");
 
-        let pairing = send("POST", "/api/scan/pair", &[("host", "localhost:8080")]).await;
-        assert_eq!(pairing, StatusCode::OK);
+            let null_orig = send(
+                "POST",
+                path,
+                &[("host", "localhost:8080"), ("origin", "null")],
+            )
+            .await;
+            assert_eq!(null_orig, StatusCode::FORBIDDEN, "{path} null Origin must 403");
+
+            let foreign = send(
+                "POST",
+                path,
+                &[("host", "localhost:8080"), ("origin", "https://evil.example")],
+            )
+            .await;
+            assert_eq!(foreign, StatusCode::FORBIDDEN, "{path} foreign Origin must 403");
+
+            let valid = send(
+                "POST",
+                path,
+                &[("host", "localhost:8080"), ("origin", "http://localhost:8080")],
+            )
+            .await;
+            assert_eq!(valid, StatusCode::OK, "{path} same-origin POST must 200");
+        }
     }
 
     #[tokio::test]
