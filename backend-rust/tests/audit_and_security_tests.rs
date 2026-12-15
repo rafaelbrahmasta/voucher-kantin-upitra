@@ -4424,6 +4424,9 @@ async fn test_auth_cookie_samesite_and_secure_attributes() -> Result<(), Box<dyn
         cfg.cookie_samesite = samesite.to_string();
         cfg.cookie_secure = env != "dev";
         cfg.ms_client_id = Some("test-ms-client-id".to_string());
+        cfg.ms_tenant_id = Some("11111111-1111-1111-1111-111111111111".into());
+        cfg.ms_client_secret = Some("test-secret".into());
+        cfg.ms_redirect_uri = Some("http://localhost:8080/auth/microsoft/callback".into());
         let state = Arc::new(AppState {
             pool: pool.clone(),
             config: cfg,
