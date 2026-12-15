@@ -110,6 +110,7 @@ export interface MenuItemScan {
 
 export interface ScanResult {
   result: 'ok' | 'invalid' | 'used' | 'expired' | 'void'
+  success?: boolean
   amount?: number
   staff?: string
   unit?: string

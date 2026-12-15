@@ -163,6 +163,8 @@ pub struct OrderOut {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScanResult {
     pub result: String, // "ok" | "invalid" | "used" | "expired" | "void"
+    #[serde(default)]
+    pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub staff: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

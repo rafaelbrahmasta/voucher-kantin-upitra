@@ -293,6 +293,7 @@ pub async fn handle_scan_logout(
 fn invalid_scan_result(message: impl Into<String>) -> ScanResult {
     ScanResult {
         result: "invalid".to_string(),
+        success: false,
         staff: None,
         unit: None,
         amount: None,
@@ -305,9 +306,130 @@ fn invalid_scan_result(message: impl Into<String>) -> ScanResult {
     }
 }
 
+fn is_plaintext_token(input: &str) -> bool {
+    input.len() == 22
+        && input
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+enum ScanInput {
+    Token(String),
+    ShortCode(String),
+}
+
+fn parse_scan_input(qr_key: &[u8], raw: &str) -> Result<ScanInput, &'static str> {
+    if raw.is_empty() {
+        return Err("Input QR/token/kode voucher wajib diisi");
+    }
+    match crypto::parse_qr_payload(qr_key, raw) {
+        Ok(token) => Ok(ScanInput::Token(token)),
+        Err(err) => {
+            if is_plaintext_token(raw) {
+                Ok(ScanInput::Token(raw.to_string()))
+            } else if let Some(normalized) = crypto::normalize_short_code(raw) {
+                Ok(ScanInput::ShortCode(normalized))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn parse_code_input(qr_key: &[u8], raw: &str) -> Result<ScanInput, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Kode voucher wajib diisi");
+    }
+    match crypto::normalize_short_code(trimmed) {
+        Some(normalized) => Ok(ScanInput::ShortCode(normalized)),
+        None => match crypto::parse_qr_payload(qr_key, trimmed) {
+            Ok(token) => Ok(ScanInput::Token(token)),
+            Err(_) if is_plaintext_token(trimmed) => Ok(ScanInput::Token(trimmed.to_string())),
+            Err(_) => Err("Format kode voucher tidak valid"),
+        },
+    }
+}
+
+async fn resolve_cashier_user_id(
+    state: &AppState,
+    tenant_id: i64,
+) -> Result<i64, (StatusCode, Json<ScanResult>)> {
+    match crate::db::get_tenant_user_id(&state.pool, tenant_id).await {
+        Ok(Some(uid)) => Ok(uid),
+        Ok(None) => {
+            tracing::error!("Tenant id={} tidak memiliki operator kasir aktif", tenant_id);
+            Err((
+                StatusCode::FORBIDDEN,
+                Json(invalid_scan_result(
+                    "Akun operator kasir stan ini belum tersedia atau tidak aktif.",
+                )),
+            ))
+        }
+        Err(err) => {
+            tracing::error!("Gagal mencari operator kasir tenant_id={}: {}", tenant_id, err);
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(invalid_scan_result("Gagal memverifikasi akun kasir.")),
+            ))
+        }
+    }
+}
+
+async fn run_token_scan(
+    state: &Arc<AppState>,
+    tenant_id: i64,
+    user_id: i64,
+    token: &str,
+    items: Option<&[OrderLineIn]>,
+) -> Result<ScanResult, sqlx::Error> {
+    let token_hash = crypto::hash_token(token);
+    crate::db::scan_by_token_hash(&state.pool, &token_hash, tenant_id, user_id, items).await
+}
+
+async fn run_short_code_scan(
+    state: &Arc<AppState>,
+    tenant_id: i64,
+    user_id: i64,
+    normalized_code: &str,
+    items: Option<&[OrderLineIn]>,
+) -> Result<ScanResult, sqlx::Error> {
+    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = Utc::now().with_timezone(&wib).date_naive();
+    let date_str = today.format("%Y-%m-%d").to_string();
+    let code_hash = crypto::short_code_hash(&state.config.short_key, &date_str, normalized_code);
+    crate::db::scan_by_short_code(&state.pool, &code_hash, today, tenant_id, user_id, items).await
+}
+
+async fn finish_scan(
+    rate_limiter: &crate::rate_limit::RateLimiter,
+    rate_keys: &[String],
+    res: Result<ScanResult, sqlx::Error>,
+) -> Result<Json<ScanResult>, (StatusCode, Json<ScanResult>)> {
+    match res {
+        Ok(r) => {
+            if r.result == "ok" {
+                rate_limiter.reset_keys(rate_keys).await;
+            } else if r.result == "invalid" {
+                rate_limiter.record_failure_keys(rate_keys).await;
+            }
+            Ok(Json(r))
+        }
+        Err(err) => {
+            tracing::error!("Scan error: {:?}", err);
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(invalid_scan_result("Gagal memproses voucher di database")),
+            ))
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ScanPayloadRequest {
+    #[serde(default, alias = "token", alias = "short_code", alias = "code", alias = "payload")]
     pub qr: String,
+    #[serde(default)]
     pub items: Option<Vec<OrderLineIn>>,
 }
 
@@ -342,67 +464,35 @@ pub async fn handle_scan_qr(
         )));
     }
 
-    let tok = match crypto::parse_qr_payload(&state.config.qr_key, &payload.qr) {
-        Ok(t) => t,
+    let parsed = match parse_scan_input(&state.config.qr_key, payload.qr.trim()) {
+        Ok(p) => p,
         Err(msg) => {
             state.rate_limiter_code.record_failure_keys(&rate_keys).await;
             return Ok(Json(invalid_scan_result(msg)));
         }
     };
-
-    let token_hash = crypto::hash_token(&tok);
-    let user_id = match crate::db::get_tenant_user_id(&state.pool, tenant_id).await {
-        Ok(Some(uid)) => uid,
-        Ok(None) => {
-            tracing::error!("Tenant id={} tidak memiliki operator kasir aktif", tenant_id);
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(invalid_scan_result(
-                    "Akun operator kasir stan ini belum tersedia atau tidak aktif.",
-                )),
-            ));
+    let user_id = match resolve_cashier_user_id(&state, tenant_id).await {
+        Ok(uid) => uid,
+        Err(err) => return Err(err),
+    };
+    let res = match parsed {
+        ScanInput::Token(token) => {
+            run_token_scan(&state, tenant_id, user_id, &token, payload.items.as_deref()).await
         }
-        Err(err) => {
-            tracing::error!("Gagal mencari operator kasir tenant_id={}: {}", tenant_id, err);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(invalid_scan_result("Gagal memverifikasi akun kasir.")),
-            ));
+        ScanInput::ShortCode(code) => {
+            run_short_code_scan(&state, tenant_id, user_id, &code, payload.items.as_deref()).await
         }
     };
-
-    let res = crate::db::scan_by_token_hash(
-        &state.pool,
-        &token_hash,
-        tenant_id,
-        user_id,
-        payload.items.as_deref(),
-    )
-    .await;
-    match res {
-        Ok(r) => {
-            if r.result == "ok" {
-                state.rate_limiter_code.reset_keys(&rate_keys).await;
-            } else if r.result == "invalid" {
-                state.rate_limiter_code.record_failure_keys(&rate_keys).await;
-            }
-            Ok(Json(r))
-        }
-        Err(err) => {
-            tracing::error!("Scan token error: {:?}", err);
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(invalid_scan_result("Gagal memproses voucher di database")),
-            ))
-        }
-    }
+    finish_scan(&state.rate_limiter_code, &rate_keys, res).await
 }
 
 // ── Scan Short Code Endpoint ──────────────────────────────────────
 
 #[derive(Deserialize)]
 pub struct ScanCodeRequest {
+    #[serde(default, alias = "short_code", alias = "qr", alias = "token", alias = "payload")]
     pub code: String,
+    #[serde(default)]
     pub items: Option<Vec<OrderLineIn>>,
 }
 
@@ -437,70 +527,29 @@ pub async fn handle_scan_code(
         )));
     }
 
-    let normalized = match crypto::normalize_short_code(&payload.code) {
-        Some(c) => c,
-        None => {
+    let parsed = match parse_code_input(&state.config.qr_key, &payload.code) {
+        Ok(p) => p,
+        Err(msg) => {
             state
                 .rate_limiter_short_code
                 .record_failure_keys(&rate_keys)
                 .await;
-            return Ok(Json(invalid_scan_result("Format kode voucher tidak valid")));
+            return Ok(Json(invalid_scan_result(msg)));
         }
     };
-
-    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
-    let today = Utc::now().with_timezone(&wib).date_naive();
-    let date_str = today.format("%Y-%m-%d").to_string();
-    let code_hash = crypto::short_code_hash(&state.config.short_key, &date_str, &normalized);
-    let user_id = match crate::db::get_tenant_user_id(&state.pool, tenant_id).await {
-        Ok(Some(uid)) => uid,
-        Ok(None) => {
-            tracing::error!("Tenant id={} tidak memiliki operator kasir aktif", tenant_id);
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(invalid_scan_result(
-                    "Akun operator kasir stan ini belum tersedia atau tidak aktif.",
-                )),
-            ));
+    let user_id = match resolve_cashier_user_id(&state, tenant_id).await {
+        Ok(uid) => uid,
+        Err(err) => return Err(err),
+    };
+    let res = match parsed {
+        ScanInput::ShortCode(code) => {
+            run_short_code_scan(&state, tenant_id, user_id, &code, payload.items.as_deref()).await
         }
-        Err(err) => {
-            tracing::error!("Gagal mencari operator kasir tenant_id={}: {}", tenant_id, err);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(invalid_scan_result("Gagal memverifikasi akun kasir.")),
-            ));
+        ScanInput::Token(token) => {
+            run_token_scan(&state, tenant_id, user_id, &token, payload.items.as_deref()).await
         }
     };
-
-    let res = crate::db::scan_by_short_code(
-        &state.pool,
-        &code_hash,
-        today,
-        tenant_id,
-        user_id,
-        payload.items.as_deref(),
-    )
-    .await;
-    match res {
-        Ok(r) => {
-            if r.result == "ok" {
-                state.rate_limiter_short_code.reset_keys(&rate_keys).await;
-            } else if r.result == "invalid" {
-                state
-                    .rate_limiter_short_code
-                    .record_failure_keys(&rate_keys)
-                    .await;
-            }
-            Ok(Json(r))
-        }
-        Err(err) => {
-            tracing::error!("Scan short code error: {:?}", err);
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(invalid_scan_result("Gagal memproses voucher di database")),
-            ))
-        }
-    }
+    finish_scan(&state.rate_limiter_short_code, &rate_keys, res).await
 }
 
 // ── Ringkasan Hari Ini & Menu ─────────────────────────────────────
@@ -619,5 +668,43 @@ mod tests {
             }
             Ok(_) => panic!("pairing dengan kode kosong harus ditolak"),
         }
+    }
+
+    #[test]
+    fn scan_qr_payload_dan_token_plaintext_menghasilkan_hash_yang_sama() {
+        let key = b"unit-test-scan-key-32-bytes-min-len";
+        let token = crypto::generate_token();
+        let qr_payload = crypto::create_qr_payload(key, &token);
+
+        let from_qr = match parse_scan_input(key, &qr_payload).expect("QR valid harus bisa diparse") {
+            ScanInput::Token(t) => t,
+            ScanInput::ShortCode(_) => panic!("QR harus terdeteksi sebagai token"),
+        };
+        let from_plain = match parse_scan_input(key, &token).expect("token plaintext harus diterima") {
+            ScanInput::Token(t) => t,
+            ScanInput::ShortCode(_) => panic!("token harus terdeteksi sebagai token"),
+        };
+
+        assert_eq!(from_qr, token);
+        assert_eq!(from_plain, token);
+        assert_eq!(crypto::hash_token(&from_qr), crypto::hash_token(&from_plain));
+    }
+
+    #[test]
+    fn scan_short_code_plaintext_memakai_hash_yang_sama_dengan_penerbitan() {
+        let key = b"unit-test-short-key-32-bytes-min-len";
+        let short_code = crypto::generate_short_code();
+        let raw_code = short_code.replace(['-', ' '], "");
+        let date = "2026-12-15";
+        let issuer_hash = crypto::short_code_hash(key, date, &raw_code);
+
+        let normalized = match parse_scan_input(b"qr-key", &short_code)
+            .expect("kode pendek plaintext harus diterima")
+        {
+            ScanInput::ShortCode(c) => c,
+            ScanInput::Token(_) => panic!("kode pendek harus terdeteksi sebagai short code"),
+        };
+
+        assert_eq!(issuer_hash, crypto::short_code_hash(key, date, &normalized));
     }
 }

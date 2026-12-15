@@ -1090,13 +1090,14 @@ async fn finalize_ok_scan_tx(
 
     Ok(ScanResult {
         result: "ok".to_string(),
+        success: true,
         staff: Some(row.get("staff")),
         unit: Some(row.get("unit")),
         amount: Some(row.get("amount")),
         at: Some(used_at.to_rfc3339()),
         used_at: Some(used_at.to_rfc3339()),
         tenant: None,
-        message: None,
+        message: Some("Voucher Valid".to_string()),
         order,
         today_count: Some(today_count),
     })
@@ -1192,7 +1193,8 @@ async fn diagnose_voucher(
 ) -> Result<ScanResult, sqlx::Error> {
     let diag_sql = format!(
         r#"
-        SELECT v.status::text AS status, v.used_at, t.name AS tenant, s.name AS staff
+        SELECT v.status::text AS status, v.used_at, v.valid_from, v.valid_until,
+               t.name AS tenant, s.name AS staff
         FROM vouchers v
         JOIN staff s ON s.id = v.staff_id
         LEFT JOIN tenants t ON t.id = v.used_by_tenant_id
@@ -1209,12 +1211,15 @@ async fn diagnose_voucher(
         Some(r) => {
             let status: String = r.get("status");
             let used_at: Option<DateTime<Utc>> = r.get("used_at");
+            let valid_from: DateTime<Utc> = r.get("valid_from");
+            let valid_until: DateTime<Utc> = r.get("valid_until");
             let tenant: Option<String> = r.get("tenant");
             let staff: Option<String> = r.get("staff");
 
             match status.as_str() {
                 "used" => Ok(ScanResult {
                     result: "used".to_string(),
+                    success: false,
                     staff,
                     unit: None,
                     amount: None,
@@ -1227,6 +1232,7 @@ async fn diagnose_voucher(
                 }),
                 "void" => Ok(ScanResult {
                     result: "void".to_string(),
+                    success: false,
                     staff: None,
                     unit: None,
                     amount: None,
@@ -1237,15 +1243,39 @@ async fn diagnose_voucher(
                     order: None,
                     today_count: None,
                 }),
+                "issued" => {
+                    let now = Utc::now();
+                    let message = if now < valid_from {
+                        "Voucher belum berlaku (di luar jam makan siang)".to_string()
+                    } else if now > valid_until {
+                        "Voucher sudah kedaluwarsa (di luar jam makan siang)".to_string()
+                    } else {
+                        "Voucher sudah di luar jam berlaku".to_string()
+                    };
+                    Ok(ScanResult {
+                        result: "expired".to_string(),
+                        success: false,
+                        staff: None,
+                        unit: None,
+                        amount: None,
+                        at: None,
+                        used_at: None,
+                        tenant: None,
+                        message: Some(message),
+                        order: None,
+                        today_count: None,
+                    })
+                }
                 _ => Ok(ScanResult {
                     result: "expired".to_string(),
+                    success: false,
                     staff: None,
                     unit: None,
                     amount: None,
                     at: None,
                     used_at: None,
                     tenant: None,
-                    message: Some("Voucher sudah di luar jam berlaku".to_string()),
+                    message: Some("Voucher sudah tidak berlaku".to_string()),
                     order: None,
                     today_count: None,
                 }),
@@ -1253,6 +1283,7 @@ async fn diagnose_voucher(
         }
         None => Ok(ScanResult {
             result: "invalid".to_string(),
+            success: false,
             staff: None,
             unit: None,
             amount: None,
