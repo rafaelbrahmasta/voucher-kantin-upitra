@@ -1,4 +1,4 @@
-﻿use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::future::Future;
@@ -12,7 +12,7 @@ use voucher_kantin_backend::config::Config;
 use voucher_kantin_backend::crypto;
 use voucher_kantin_backend::db::{self, scan_by_token_hash};
 use voucher_kantin_backend::issuer::{
-    resend_single_voucher_at, run_auto_issue_vouchers, run_issue_vouchers,
+    resend_single_voucher_at, run_auto_issue_vouchers, run_issue_vouchers, run_simpeg_preview,
 };
 use voucher_kantin_backend::mail::{
     DryRunMailProvider, MailPayload, MailProvider, MailSendError, MailSendOutcome,
@@ -88,6 +88,12 @@ async fn get_test_pool_and_cfg() -> (PgPool, Config) {
         trust_proxy: false,
         allow_password_login: true,
         voucher_auto_issue_enabled: false,
+        simpeg_base_url: "http://127.0.0.1:5000".to_string(),
+        simpeg_api_key: String::new(),
+        simpeg_enabled: false,
+        simpeg_fail_open: true,
+        simpeg_timeout_secs: 10,
+        simpeg_retry_count: 1,
         mail_provider: "dry_run".to_string(),
         mail_sender: Some("test@upitra.ac.id".to_string()),
         mail_sender_name: "Voucher Kantin UPITRA".to_string(),
@@ -115,6 +121,9 @@ async fn get_test_pool_and_cfg() -> (PgPool, Config) {
     cfg.mail_provider = "dry_run".to_string();
     cfg.mail_dry_run_log = false;
 
+    // Jangan memanggil server SIMPEG sungguhan dalam tes otomatis; tes SIMPEG khusus menyalakannya dengan server tiruan lokal.
+    cfg.simpeg_enabled = false;
+    cfg.simpeg_base_url = "http://127.0.0.1:5000".to_string();
     (pool, cfg)
 }
 
@@ -8415,6 +8424,234 @@ async fn test_admin_cannot_read_voucher_short_code_or_qr_payload(
         .await;
     let _ = sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(admin_user_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Integrasi SIMPEG: preview tidak menulis DB, run_issue_vouchers memfilter
+// staff berdasarkan HashSet NIK eligible, memakai email/nominal SIMPEG,
+// serta menghormati simpeg_fail_open=true vs false.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_simpeg_issuance_filtering_preview_and_fail_modes(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let _guard = OUTBOX_TEST_LOCK.lock().await;
+    let (pool, base_cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id() % 1_000_000_000_000;
+
+    // Bersihkan sisa baris uji SIMPEG jika test sebelumnya gagal di tengah jalan
+    let _ = sqlx::query(
+        "DELETE FROM staff WHERE (nip LIKE 'SIMPEG-OK-%' OR nip LIKE 'SOK-%' OR nip LIKE 'SLAT-%' OR nip LIKE 'SABS-%') AND name IN ('Dosen Tepat SIMPEG', 'Tendik Telat SIMPEG', 'Staf Tanpa Presensi')",
+    )
+    .execute(&pool)
+    .await;
+
+    let nip_ok = format!("SOK-{}", uid);
+    let nip_late = format!("SLAT-{}", uid);
+    let nip_absent = format!("SABS-{}", uid);
+    let email_override = format!("simpeg.override.{}@upitra.ac.id", uid);
+
+    let staff_ok: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active, auto_issue) VALUES ($1, 'Dosen Tepat SIMPEG', $2, 'FTI', true, true) RETURNING id",
+    )
+    .bind(&nip_ok)
+    .bind(format!("lokal.ok.{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_late: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active, auto_issue) VALUES ($1, 'Tendik Telat SIMPEG', $2, 'BAAK', true, true) RETURNING id",
+    )
+    .bind(&nip_late)
+    .bind(format!("lokal.late.{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_absent: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active, auto_issue) VALUES ($1, 'Staf Tanpa Presensi', $2, 'Umum', true, true) RETURNING id",
+    )
+    .bind(&nip_absent)
+    .bind(format!("lokal.absent.{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    // Senin 2024-01-15 agar dijamin hari kerja dan terpisah dari tanggal tes lain
+    let test_date = NaiveDate::from_ymd_opt(2024, 1, 15).unwrap();
+    let test_date_fallback = NaiveDate::from_ymd_opt(2024, 1, 16).unwrap();
+    let _ = sqlx::query("DELETE FROM vouchers WHERE staff_id = ANY($1)")
+        .bind([staff_ok, staff_late, staff_absent])
+        .execute(&pool)
+        .await;
+
+    // Server mock SIMPEG lokal untuk menangani 2 request:
+    // 1) preview (/api/integration/canteen/voucher-harian)
+    // 2) issue (?only_eligible=true)
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let payload_body = serde_json::json!({
+        "success": true,
+        "data": {
+            "config": {
+                "aktif": true,
+                "nominal_per_hari": 5000,
+                "jam_batas_masuk": "08:00:00"
+            },
+            "summary": {
+                "total_pegawai": 3,
+                "eligible_voucher": 1,
+                "terlambat": 1,
+                "belum_hadir_atau_izin": 1
+            },
+            "items": [
+                {
+                    "karyawan_id": 1,
+                    "nama_lengkap": "Dosen Tepat SIMPEG",
+                    "email": email_override,
+                    "nik": nip_ok,
+                    "dapat_voucher": true,
+                    "nominal_voucher": 7500,
+                    "status_presensi": "HADIR",
+                    "alasan": "Hadir tepat waktu"
+                },
+                {
+                    "karyawan_id": 2,
+                    "nama_lengkap": "Tendik Telat SIMPEG",
+                    "email": format!("lokal.late.{}@upitra.ac.id", uid),
+                    "nik": nip_late,
+                    "dapat_voucher": false,
+                    "nominal_voucher": 0,
+                    "status_presensi": "TERLAMBAT",
+                    "alasan": "Terlambat (+25 menit lewat 08:00 WIB)"
+                }
+            ]
+        }
+    })
+    .to_string();
+
+    let body_clone = payload_body.clone();
+    let mock_srv = tokio::spawn(async move {
+        for expected_idx in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("x-api-key: simpeg-canteen-upitra-2026"),
+                "Header X-API-Key wajib dikirim"
+            );
+            if expected_idx == 0 {
+                assert!(req.starts_with("GET /api/integration/canteen/voucher-harian "));
+            } else {
+                assert!(req.starts_with("GET /api/integration/canteen/voucher-harian?only_eligible=true "));
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_clone.len(),
+                body_clone
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let mut cfg = base_cfg.clone();
+    cfg.simpeg_enabled = true;
+    cfg.simpeg_base_url = format!("http://{}", addr);
+    cfg.simpeg_api_key = "simpeg-canteen-upitra-2026".to_string();
+    cfg.simpeg_fail_open = false;
+    cfg.simpeg_retry_count = 0;
+
+    // 1. Preview tidak menulis voucher sama sekali & menampilkan status skip
+    let preview = run_simpeg_preview(&pool, &cfg, Some(test_date), false).await?;
+    assert!(preview.message.contains("PREVIEW"));
+    assert!(preview.details.iter().any(|d| d.contains(&nip_ok) && d.contains("7.500")));
+    assert!(preview.details.iter().any(|d| d.contains(&nip_late) && d.contains("Terlambat")));
+    assert!(preview.details.iter().any(|d| d.contains(&nip_absent)));
+
+    let preview_db_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM vouchers WHERE staff_id = ANY($1) AND voucher_date = $2",
+    )
+    .bind([staff_ok, staff_late, staff_absent])
+    .bind(test_date)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(preview_db_count, 0, "Preview tidak boleh menulis voucher ke DB");
+
+    // 2. Terbit dengan SIMPEG aktif: hanya staff_ok terbit, pakai email & nominal SIMPEG
+    let issued_summary = run_issue_vouchers(&pool, &cfg, Some(test_date), true, false).await?;
+    assert!(issued_summary.issued_count >= 1);
+
+    let ok_voucher: (i32, String) = sqlx::query_as(
+        r#"
+        SELECT v.amount, eo.to_email
+        FROM vouchers v
+        JOIN email_outbox eo ON eo.voucher_id = v.id
+        WHERE v.staff_id = $1 AND v.voucher_date = $2
+        ORDER BY eo.id DESC LIMIT 1
+        "#,
+    )
+    .bind(staff_ok)
+    .bind(test_date)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(ok_voucher.0, 7500);
+    assert_eq!(ok_voucher.1, email_override);
+
+    let skipped_vouchers: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM vouchers WHERE staff_id = ANY($1) AND voucher_date = $2",
+    )
+    .bind([staff_late, staff_absent])
+    .bind(test_date)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        skipped_vouchers, 0,
+        "Staf terlambat/absen tidak boleh diterbitkan voucher saat SIMPEG sukses"
+    );
+
+    mock_srv.await?;
+
+    // 3. Jika SIMPEG unreachable dan fail_open=false -> gagal keras & 0 voucher terbit
+    cfg.simpeg_base_url = "http://127.0.0.1:1".to_string();
+    cfg.simpeg_fail_open = false;
+    assert!(
+        run_issue_vouchers(&pool, &cfg, Some(test_date_fallback), true, false)
+            .await
+            .is_err()
+    );
+
+    // 4. Jika fail_open=true -> log warning dan fallback ke staf aktif lokal
+    cfg.simpeg_fail_open = true;
+    let fallback_summary =
+        run_issue_vouchers(&pool, &cfg, Some(test_date_fallback), true, false).await?;
+    assert!(
+        fallback_summary.message.contains("Fallback fail-open"),
+        "Ringkasan fallback harus transparan: {}",
+        fallback_summary.message
+    );
+    let fallback_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM vouchers WHERE staff_id = ANY($1) AND voucher_date = $2",
+    )
+    .bind([staff_ok, staff_late, staff_absent])
+    .bind(test_date_fallback)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(fallback_count, 3);
+
+    // Cleanup
+    let _ = sqlx::query("DELETE FROM vouchers WHERE staff_id = ANY($1)")
+        .bind([staff_ok, staff_late, staff_absent])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = ANY($1)")
+        .bind([staff_ok, staff_late, staff_absent])
         .execute(&pool)
         .await;
 

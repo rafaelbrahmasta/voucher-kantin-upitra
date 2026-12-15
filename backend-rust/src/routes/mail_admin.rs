@@ -413,6 +413,63 @@ pub async fn handle_mail_outbox_retry(
     })))
 }
 
+// ── POST /api/admin/email/flush ───────────────────────────────────
+/// Kirim semua email_outbox berstatus 'pending' sekarang juga (demo/manual).
+pub async fn handle_email_flush(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let provider = crate::mail::build_mail_provider(&state.config).map_err(|e| {
+        tracing::error!("Konfigurasi mail provider tidak valid saat flush: {}", e);
+        api_err(
+            StatusCode::BAD_REQUEST,
+            "Konfigurasi mail provider tidak valid.",
+        )
+    })?;
+
+    let stats = crate::mail_worker::flush_pending_outbox(&state.pool, provider.as_ref())
+        .await
+        .map_err(|e| {
+            tracing::error!("Flush email outbox gagal: {}", e);
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Gagal memproses antrean email.",
+            )
+        })?;
+
+    let user_id = get_admin_session_info(&jar, &state.config.qr_key).map(|(id, _)| id);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "MAIL_OUTBOX_FLUSH",
+        None,
+        serde_json::json!({
+            "provider": provider.provider_name(),
+            "claimed": stats.claimed,
+            "sent": stats.sent,
+            "failed": stats.failed,
+            "recovered_stale": stats.recovered_stale,
+        }),
+        Some("Admin memicu pengiriman manual antrean email outbox"),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "provider": provider.provider_name(),
+        "claimed": stats.claimed,
+        "sent": stats.sent,
+        "failed": stats.failed,
+        "recovered_stale": stats.recovered_stale,
+        "message": format!("{} email terkirim, {} gagal.", stats.sent, stats.failed),
+    })))
+}
+
 pub fn mail_admin_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/admin/mail/status", get(handle_mail_status))
@@ -422,6 +479,7 @@ pub fn mail_admin_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/admin/mail/outbox/:id/retry",
             post(handle_mail_outbox_retry),
         )
+        .route("/api/admin/email/flush", post(handle_email_flush))
         .route_layer(middleware::from_fn_with_state(
             state,
             crate::routes::auth::admin_auth_middleware,

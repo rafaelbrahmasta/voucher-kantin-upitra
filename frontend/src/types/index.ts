@@ -33,6 +33,15 @@ export interface StaffVoucherData {
   tenant_name?: string
 }
 
+export interface IssueVoucherResponse {
+  success: boolean
+  voucher_id: number
+  short_code_plaintext: string
+  qr_payload_plaintext: string
+  staff_id: number
+  email_queued: boolean
+}
+
 export interface Tenant {
   id: number
   name: string

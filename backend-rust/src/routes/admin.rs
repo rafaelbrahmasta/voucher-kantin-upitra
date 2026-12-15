@@ -750,6 +750,112 @@ pub async fn handle_admin_issue_vouchers(
     Ok(Json(serde_json::to_value(summary).unwrap()))
 }
 
+#[derive(Deserialize)]
+pub struct IssueSingleVoucherRequest {
+    #[serde(alias = "staffId")]
+    pub staff_id: i64,
+    pub date: Option<String>,
+}
+
+/// POST /api/admin/vouchers/issue
+/// Menerbitkan voucher untuk satu staf dan mengembalikan kode pendek + payload QR dalam bentuk PLAINTEXT
+/// agar bisa langsung ditampilkan pada modal UI admin.
+pub async fn handle_admin_issue_single_voucher(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(payload): Json<IssueSingleVoucherRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let target_date = match payload
+        .date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "Format tanggal tidak valid. Gunakan YYYY-MM-DD."
+                    })),
+                )
+            })?,
+        ),
+        None => None,
+    };
+
+    let outcome =
+        crate::issuer::issue_single_voucher(&state.pool, &state.config, payload.staff_id, target_date)
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    "Gagal menerbitkan voucher untuk staff_id={}: {}",
+                    payload.staff_id,
+                    e
+                );
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e })),
+                )
+            })?;
+
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "VOUCHER_ISSUED_SINGLE",
+        Some(outcome.voucher_id),
+        serde_json::json!({
+            "staff_id": payload.staff_id,
+            "voucher_id": outcome.voucher_id,
+            "date": target_date.map(|d| d.to_string()),
+            "email_queued": outcome.queued_ok,
+        }),
+        Some("Penerbitan voucher untuk satu staf oleh Admin IT"),
+        Some(&ip),
+    )
+    .await;
+
+    // Kirim email voucher segera (tanpa menunggu siklus worker 2 detik).
+    // Kegagalan SMTP tidak boleh menggagalkan penerbitan voucher.
+    let mut email_sent = 0usize;
+    let mut email_failed = 0usize;
+    match crate::mail::build_mail_provider(&state.config) {
+        Ok(provider) => {
+            match crate::mail_worker::flush_pending_outbox(&state.pool, provider.as_ref()).await {
+                Ok(stats) => {
+                    email_sent = stats.sent;
+                    email_failed = stats.failed;
+                    if stats.failed > 0 {
+                        tracing::warn!(
+                            "Flush email setelah terbit voucher: {} terkirim, {} gagal",
+                            stats.sent,
+                            stats.failed
+                        );
+                    }
+                }
+                Err(e) => tracing::error!("Flush email setelah terbit voucher gagal: {}", e),
+            }
+        }
+        Err(e) => tracing::error!("Provider email tidak valid saat flush otomatis: {}", e),
+    }
+
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "voucher_id": outcome.voucher_id,
+        "short_code_plaintext": outcome.short_code,
+        "qr_payload_plaintext": outcome.qr_payload,
+        "staff_id": payload.staff_id,
+        "email_queued": outcome.queued_ok,
+        "email_sent": email_sent,
+        "email_failed": email_failed,
+    })))
+}
+
 pub async fn handle_admin_voucher_preview(
     State(_state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -1522,7 +1628,7 @@ pub async fn handle_admin_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::{to_bytes, Body};
+    use axum::body::Body;
     use axum::http::{header, Method, Request};
     use axum::middleware::from_fn_with_state;
     use axum::routing::post;

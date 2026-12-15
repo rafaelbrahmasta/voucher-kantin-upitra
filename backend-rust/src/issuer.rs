@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Timelike, Utc};
 use sqlx::{PgPool, Row};
 
@@ -8,6 +10,7 @@ use crate::employee_normalization::is_valid_email;
 use crate::mail::template::{
     build_voucher_email_html, build_voucher_email_text, generate_qr_png_base64, VoucherEmailData,
 };
+use crate::simpeg_client::{SimpegClient, SimpegVoucherHarianData};
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct IssueSummary {
@@ -80,40 +83,61 @@ fn generate_voucher_crypto(cfg: &Config, date_str: &str) -> GeneratedVoucher {
     }
 }
 
+struct IssueVoucherTarget<'a> {
+    existing_voucher_id: Option<i64>,
+    explicit_resend: bool,
+    employee_id: Option<i64>,
+    staff_id: i64,
+    staff_name: &'a str,
+    staff_email: &'a str,
+    date: NaiveDate,
+    amount: i32,
+}
+
+/// Hasil penerbitan voucher yang menyertakan nilai PLAINTEXT (kode pendek & payload QR)
+/// agar dapat langsung ditampilkan oleh UI admin sesaat setelah diterbitkan.
+#[derive(Clone, Debug)]
+pub struct IssueOutcome {
+    pub voucher_id: i64,
+    pub queued_ok: bool,
+    pub short_code: String,
+    pub qr_payload: String,
+}
+
 /// Helper privat terpusat: membuat/memutar token voucher di DB dan memasukkan tugas pengiriman ke `email_outbox`
 /// dalam satu transaksi database (cepat, tidak memanggil Graph API di dalam transaksi).
 async fn issue_or_regenerate_voucher_to_outbox(
     pool: &PgPool,
     cfg: &Config,
-    existing_voucher_id: Option<i64>,
-    explicit_resend: bool,
-    employee_id: Option<i64>,
-    staff_id: i64,
-    staff_name: &str,
-    staff_email: &str,
-    date: NaiveDate,
-) -> Result<(i64, bool, bool), String> {
-    let date_str = date.format("%Y-%m-%d").to_string();
-    let (valid_from, valid_until) = calculate_voucher_validity(date);
+    target: IssueVoucherTarget<'_>,
+) -> Result<IssueOutcome, String> {
+    let date_str = target.date.format("%Y-%m-%d").to_string();
+    let (valid_from, valid_until) = calculate_voucher_validity(target.date);
     let g = generate_voucher_crypto(cfg, &date_str);
+    let safe_amount = if target.amount > 0 {
+        target.amount
+    } else {
+        5000
+    };
 
     let mut tx = pool
         .begin()
         .await
         .map_err(|e| format!("Gagal memulai transaksi penerbitan voucher: {}", e))?;
 
-    let voucher_id = if let Some(target_id) = existing_voucher_id {
+    let voucher_id = if let Some(target_id) = target.existing_voucher_id {
         let upd_sql = r#"
             UPDATE vouchers
             SET token_hash = $1, short_code_hash = $2, short_code = NULL, qr_payload = NULL,
-                valid_from = $3, valid_until = $4, email_sent_at = NULL
-            WHERE id = $5 AND status = 'issued'
+                valid_from = $3, valid_until = $4, email_sent_at = NULL, amount = $5
+            WHERE id = $6 AND status = 'issued'
         "#;
         let res = sqlx::query(upd_sql)
             .bind(&g.token_hash)
             .bind(&g.short_code_hash)
             .bind(valid_from)
             .bind(valid_until)
+            .bind(safe_amount)
             .bind(target_id)
             .execute(&mut *tx)
             .await
@@ -129,13 +153,14 @@ async fn issue_or_regenerate_voucher_to_outbox(
                 staff_id, employee_id, voucher_date, amount, token_hash, short_code_hash,
                 short_code, qr_payload, valid_from, valid_until, status, email_sent_at
             )
-            VALUES ($1, $2, $3, 5000, $4, $5, NULL, NULL, $6, $7, 'issued', NULL)
+            VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7, $8, 'issued', NULL)
             RETURNING id
         "#;
         sqlx::query_scalar(ins_sql)
-            .bind(staff_id)
-            .bind(employee_id)
-            .bind(date)
+            .bind(target.staff_id)
+            .bind(target.employee_id)
+            .bind(target.date)
+            .bind(safe_amount)
             .bind(&g.token_hash)
             .bind(&g.short_code_hash)
             .bind(valid_from)
@@ -147,7 +172,7 @@ async fn issue_or_regenerate_voucher_to_outbox(
 
     // Jika ini pengiriman ulang / retry token baru, batalkan antrean lama yang belum sent
     // agar tidak mengirim token lama yang sudah tidak valid.
-    if existing_voucher_id.is_some() {
+    if target.existing_voucher_id.is_some() {
         sqlx::query(
             r#"
             UPDATE email_outbox
@@ -164,7 +189,7 @@ async fn issue_or_regenerate_voucher_to_outbox(
         .map_err(|e| format!("Gagal menandai outbox lama: {}", e))?;
     }
 
-    let trimmed_email = staff_email.trim().to_lowercase();
+    let trimmed_email = target.staff_email.trim().to_lowercase();
     let email_valid = is_valid_email(&trimmed_email);
 
     let (
@@ -180,7 +205,7 @@ async fn issue_or_regenerate_voucher_to_outbox(
     ) = if email_valid {
         let qr_b64 = generate_qr_png_base64(&g.qr_payload)?;
         let data = VoucherEmailData {
-            staff_name,
+            staff_name: target.staff_name,
             staff_email: &trimmed_email,
             date_str: &date_str,
             qr_payload: &g.qr_payload,
@@ -218,9 +243,9 @@ async fn issue_or_regenerate_voucher_to_outbox(
         )
     };
 
-    let idempotency_key = if existing_voucher_id.is_none() {
+    let idempotency_key = if target.existing_voucher_id.is_none() {
         format!("voucher:{}:init", voucher_id)
-    } else if explicit_resend {
+    } else if target.explicit_resend {
         let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
         format!("voucher:{}:resend:{}", voucher_id, nanos)
     } else {
@@ -229,8 +254,8 @@ async fn issue_or_regenerate_voucher_to_outbox(
     };
 
     let outbox_in = EnqueueOutboxInput {
-        employee_id,
-        staff_id: Some(staff_id),
+        employee_id: target.employee_id,
+        staff_id: Some(target.staff_id),
         voucher_id: Some(voucher_id),
         to_email,
         subject,
@@ -252,7 +277,440 @@ async fn issue_or_regenerate_voucher_to_outbox(
         .await
         .map_err(|e| format!("Gagal commit transaksi voucher & outbox: {}", e))?;
 
-    Ok((voucher_id, queued_ok, inserted_id.is_some()))
+    let _ = inserted_id;
+
+    Ok(IssueOutcome {
+        voucher_id,
+        queued_ok,
+        short_code: g.short_code,
+        qr_payload: g.qr_payload,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StaffCandidate {
+    id: i64,
+    employee_id: Option<i64>,
+    nip: String,
+    name: String,
+    email: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlannedIssueTarget {
+    staff_id: i64,
+    employee_id: Option<i64>,
+    nip: String,
+    display_name: String,
+    target_email: String,
+    nominal: i32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SimpegIssuancePlan {
+    Disabled {
+        total_items: usize,
+        message: String,
+    },
+    Active {
+        total_items: usize,
+        targets: Vec<PlannedIssueTarget>,
+        skip_logs: Vec<String>,
+    },
+}
+
+fn format_rupiah(amount: i32) -> String {
+    let neg = amount < 0;
+    let digits = amount.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    let formatted: String = out.chars().rev().collect();
+    if neg {
+        format!("-Rp {}", formatted)
+    } else {
+        format!("Rp {}", formatted)
+    }
+}
+
+fn format_skip_log(nama: &str, nik: Option<&str>, alasan: &str) -> String {
+    let nik_label = nik
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("null");
+    format!(
+        "⏭️ SKIP [{}] (NIK: {})\n   Alasan: {}",
+        nama, nik_label, alasan
+    )
+}
+
+fn format_issue_log(nama: &str, nik: &str, email: &str, nominal: i32) -> String {
+    format!(
+        "✅ ISSUE [{}] (NIK: {})\n   Email: {} | Nominal: {}",
+        nama,
+        nik,
+        email,
+        format_rupiah(nominal)
+    )
+}
+
+/// Mengambil data voucher harian dari SIMPEG sesuai kebijakan fail-open/fail-closed.
+/// Mengembalikan `(Some(data), None)` jika SIMPEG berhasil, `(None, None)` jika nonaktif,
+/// atau `(None, Some(peringatan))` jika gagal dalam mode `fail_open = true`.
+async fn load_simpeg_voucher_harian(
+    cfg: &Config,
+) -> Result<(Option<SimpegVoucherHarianData>, Option<String>), String> {
+    if !cfg.simpeg_enabled {
+        return Ok((None, None));
+    }
+
+    tracing::info!(
+        "📡 SIMPEG enabled, mengambil data dari {}",
+        cfg.simpeg_base_url
+    );
+
+    let result = match SimpegClient::from_config(cfg) {
+        Ok(client) => client.get_voucher_harian().await,
+        Err(e) => Err(e),
+    };
+
+    match result {
+        Ok(data) => {
+            tracing::info!(
+                "✅ SIMPEG: {} pegawai, {} eligible (tanggal={}, aktif={}, items={})",
+                data.summary.total_pegawai,
+                data.summary.eligible_voucher,
+                data.tanggal,
+                data.config.aktif,
+                data.items.len()
+            );
+            Ok((Some(data), None))
+        }
+        Err(e) if cfg.simpeg_fail_open => {
+            let warn_msg = format!(
+                "⚠️ SIMPEG error: {}. Fallback fail-open: terbitkan semua staf aktif lokal.",
+                e
+            );
+            tracing::warn!("{}", warn_msg);
+            Ok((None, Some(warn_msg)))
+        }
+        Err(e) => {
+            tracing::error!("❌ SIMPEG error dan FAIL_OPEN=false: {}", e);
+            Err(format!("SIMPEG error dan FAIL_OPEN=false: {}", e))
+        }
+    }
+}
+
+/// Memetakan dan memfilter item SIMPEG terhadap daftar staf lokal (`staff.nip` ada di `HashSet` NIK eligible SIMPEG).
+fn plan_simpeg_issuance(
+    data: &SimpegVoucherHarianData,
+    staff_rows: &[StaffCandidate],
+) -> SimpegIssuancePlan {
+    if !data.config.aktif {
+        return SimpegIssuancePlan::Disabled {
+            total_items: data.items.len(),
+            message: "SIMPEG voucher dinonaktifkan".to_string(),
+        };
+    }
+
+    let mut staff_by_nip: HashMap<&str, &StaffCandidate> = HashMap::new();
+    for s in staff_rows {
+        let nip = s.nip.trim();
+        if !nip.is_empty() {
+            staff_by_nip.insert(nip, s);
+        }
+    }
+
+    let mut eligible_niks: HashSet<String> = HashSet::new();
+    let mut eligible_item_by_nik: HashMap<&str, &crate::simpeg_client::SimpegVoucherItem> =
+        HashMap::new();
+    let mut skip_logs = Vec::new();
+
+    for item in &data.items {
+        let nama = if item.nama_lengkap.trim().is_empty() {
+            "Tanpa Nama"
+        } else {
+            item.nama_lengkap.trim()
+        };
+
+        let Some(nik) = item.nik.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            skip_logs.push(format_skip_log(nama, None, "NIK tidak ada di SIMPEG"));
+            continue;
+        };
+
+        if !item.dapat_voucher {
+            let alasan = item
+                .alasan
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Tidak memenuhi syarat voucher di SIMPEG");
+            skip_logs.push(format_skip_log(nama, Some(nik), alasan));
+            continue;
+        }
+
+        if !staff_by_nip.contains_key(nik) {
+            skip_logs.push(format_skip_log(
+                nama,
+                Some(nik),
+                "Staf tidak terdaftar di voucher kantin",
+            ));
+            continue;
+        }
+
+        if !eligible_niks.insert(nik.to_string()) {
+            skip_logs.push(format_skip_log(
+                nama,
+                Some(nik),
+                "Duplikat NIK pada respons SIMPEG",
+            ));
+            continue;
+        }
+
+        eligible_item_by_nik.insert(nik, item);
+    }
+
+    let mut seen_staff_ids: HashSet<i64> = HashSet::new();
+    let mut targets = Vec::new();
+
+    // Filter loop staf lokal menggunakan HashSet NIK eligible dari SIMPEG
+    for staff in staff_rows {
+        let nip = staff.nip.trim();
+        if nip.is_empty() || !eligible_niks.contains(nip) {
+            continue;
+        }
+        let Some(item) = eligible_item_by_nik.get(nip).copied() else {
+            continue;
+        };
+        if !seen_staff_ids.insert(staff.id) {
+            continue;
+        }
+
+        let nama = if item.nama_lengkap.trim().is_empty() {
+            staff.name.trim()
+        } else {
+            item.nama_lengkap.trim()
+        };
+
+        let target_email = item
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && is_valid_email(e))
+            .unwrap_or(staff.email.trim())
+            .to_string();
+
+        let nominal = if item.nominal_voucher > 0 {
+            item.nominal_voucher
+        } else if data.config.nominal_per_hari > 0 {
+            data.config.nominal_per_hari
+        } else {
+            5000
+        };
+
+        targets.push(PlannedIssueTarget {
+            staff_id: staff.id,
+            employee_id: staff.employee_id,
+            nip: nip.to_string(),
+            display_name: nama.to_string(),
+            target_email,
+            nominal,
+        });
+    }
+
+    SimpegIssuancePlan::Active {
+        total_items: data.items.len(),
+        targets,
+        skip_logs,
+    }
+}
+
+type ExistingVoucherRow = Option<(i64, Option<DateTime<Utc>>, String)>;
+
+#[derive(Default)]
+struct IssueRunStats {
+    issued_count: usize,
+    skipped_count: usize,
+    failed_count: usize,
+    details: Vec<String>,
+}
+
+async fn process_issue_target(
+    pool: &PgPool,
+    cfg: &Config,
+    date: NaiveDate,
+    resend: bool,
+    target: &PlannedIssueTarget,
+    from_simpeg: bool,
+    stats: &mut IssueRunStats,
+) {
+    let existing_res: Result<ExistingVoucherRow, _> = sqlx::query_as(
+        "SELECT id, email_sent_at, status::text FROM vouchers WHERE staff_id = $1 AND voucher_date = $2",
+    )
+    .bind(target.staff_id)
+    .bind(date)
+    .fetch_optional(pool)
+    .await;
+
+    let existing = match existing_res {
+        Ok(opt) => opt,
+        Err(e) => {
+            stats.failed_count += 1;
+            stats.details.push(format!(
+                "Gagal: {} - Gagal cek voucher: {}",
+                target.display_name, e
+            ));
+            return;
+        }
+    };
+
+    let (target_voucher_id, is_retry) = if let Some((vid, email_sent_at, status_str)) = existing {
+        if status_str != "issued" {
+            stats.skipped_count += 1;
+            let msg = if from_simpeg {
+                format_skip_log(
+                    &target.display_name,
+                    Some(&target.nip),
+                    &format!("Voucher hari ini sudah berstatus '{}'", status_str),
+                )
+            } else {
+                format!(
+                    "Lewati: {} ({}) voucher hari ini berstatus '{}'",
+                    target.display_name, target.target_email, status_str
+                )
+            };
+            if from_simpeg {
+                tracing::info!("{}", msg);
+            }
+            stats.details.push(msg);
+            return;
+        }
+        if email_sent_at.is_some() {
+            if !resend {
+                stats.skipped_count += 1;
+                let msg = if from_simpeg {
+                    format_skip_log(
+                        &target.display_name,
+                        Some(&target.nip),
+                        "Sudah menerima voucher aktif hari ini",
+                    )
+                } else {
+                    format!(
+                        "Lewati: {} ({}) sudah menerima voucher aktif hari ini",
+                        target.display_name, target.target_email
+                    )
+                };
+                if from_simpeg {
+                    tracing::info!("{}", msg);
+                }
+                stats.details.push(msg);
+                return;
+            }
+            (Some(vid), true)
+        } else {
+            // Jangan menggandakan email jika sudah ada baris outbox 'pending'/'sending'/'sent' untuk voucher ini,
+            // kecuali explicit resend=true atau sebelumnya gagal permanen ('failed').
+            let active_outbox: Option<String> = sqlx::query_scalar(
+                r#"
+                SELECT status::text
+                FROM email_outbox
+                WHERE voucher_id = $1
+                  AND status IN ('pending', 'sending', 'sent')
+                ORDER BY id DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(vid)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
+
+            if let Some(st) = active_outbox {
+                if !resend {
+                    stats.skipped_count += 1;
+                    let msg = if from_simpeg {
+                        format_skip_log(
+                            &target.display_name,
+                            Some(&target.nip),
+                            &format!("Email voucher sudah dalam status '{}'", st),
+                        )
+                    } else {
+                        format!(
+                            "Lewati: {} ({}) email voucher sudah dalam status '{}'",
+                            target.display_name, target.target_email, st
+                        )
+                    };
+                    if from_simpeg {
+                        tracing::info!("{}", msg);
+                    }
+                    stats.details.push(msg);
+                    return;
+                }
+            }
+            (Some(vid), true)
+        }
+    } else {
+        (None, false)
+    };
+
+    match issue_or_regenerate_voucher_to_outbox(
+        pool,
+        cfg,
+        IssueVoucherTarget {
+            existing_voucher_id: target_voucher_id,
+            explicit_resend: resend,
+            employee_id: target.employee_id,
+            staff_id: target.staff_id,
+            staff_name: &target.display_name,
+            staff_email: &target.target_email,
+            date,
+            amount: target.nominal,
+        },
+    )
+    .await
+    {
+        Ok(outcome) => {
+            let voucher_id = outcome.voucher_id;
+            let queued_ok = outcome.queued_ok;
+            stats.issued_count += 1;
+            if from_simpeg {
+                let msg = format_issue_log(
+                    &target.display_name,
+                    &target.nip,
+                    &target.target_email,
+                    target.nominal,
+                );
+                tracing::info!("{}", msg);
+                stats.details.push(msg);
+            } else {
+                let action_tag = if is_retry { "Kirim Ulang" } else { "Terbit" };
+                let mail_note = if queued_ok {
+                    "Masuk Antrean Outbox"
+                } else {
+                    "Email Dilewati (alamat kosong/tidak valid)"
+                };
+                stats.details.push(format!(
+                    "Voucher #{} [{}] ({}, {}) -> {} ({})",
+                    voucher_id,
+                    format_rupiah(target.nominal),
+                    action_tag,
+                    mail_note,
+                    target.display_name,
+                    target.target_email
+                ));
+            }
+        }
+        Err(e) => {
+            stats.failed_count += 1;
+            stats
+                .details
+                .push(format!("Gagal: {} - {}", target.display_name, e));
+        }
+    }
 }
 
 pub async fn run_issue_vouchers(
@@ -335,152 +793,357 @@ pub async fn run_issue_vouchers_with_scope(
         });
     }
 
-    // 3. Ambil penerima sesuai scope (AutoSchedulerOnly memfilter auto_issue = true)
+    // 3. Jika integrasi SIMPEG aktif, ambil data voucher harian dari SIMPEG di awal
+    let (simpeg_data, simpeg_fallback_warning) = load_simpeg_voucher_harian(cfg).await?;
+
+    // 4. Ambil penerima dari tabel staff sesuai scope (AutoSchedulerOnly memfilter auto_issue = true)
     let staff_sql = match scope {
         IssueScope::AutoSchedulerOnly => {
-            "SELECT id, employee_id, COALESCE(nip, '') AS nip, name, email, unit FROM staff WHERE is_active = true AND auto_issue = true ORDER BY id"
+            "SELECT id, employee_id, COALESCE(nip, '') AS nip, name, email FROM staff WHERE is_active = true AND auto_issue = true ORDER BY id"
         }
         IssueScope::ManualAllActive => {
-            "SELECT id, employee_id, COALESCE(nip, '') AS nip, name, email, unit FROM staff WHERE is_active = true ORDER BY id"
+            "SELECT id, employee_id, COALESCE(nip, '') AS nip, name, email FROM staff WHERE is_active = true ORDER BY id"
         }
     };
 
-    let staff_rows = sqlx::query(staff_sql)
+    let staff_rows: Vec<StaffCandidate> = sqlx::query(staff_sql)
         .fetch_all(pool)
         .await
-        .map_err(|e| format!("Gagal membaca data staff: {}", e))?;
+        .map_err(|e| format!("Gagal membaca data staff: {}", e))?
+        .into_iter()
+        .map(|s| StaffCandidate {
+            id: s.get("id"),
+            employee_id: s.get("employee_id"),
+            nip: s.get("nip"),
+            name: s.get("name"),
+            email: s.get("email"),
+        })
+        .collect();
 
-    let total_staff = staff_rows.len();
-    let mut issued_count = 0;
-    let mut skipped_count = 0;
-    let mut failed_count = 0;
-    let mut details = Vec::new();
+    let mut stats = IssueRunStats::default();
+    if let Some(ref warn_msg) = simpeg_fallback_warning {
+        stats.details.push(warn_msg.clone());
+    }
+    let total_staff: usize;
 
-    for s in &staff_rows {
-        let staff_id: i64 = s.get("id");
-        let employee_id: Option<i64> = s.get("employee_id");
-        let staff_name: String = s.get("name");
-        let staff_email: String = s.get("email");
-
-        let existing_res: Result<Option<(i64, Option<DateTime<Utc>>, String)>, _> = sqlx::query_as(
-            "SELECT id, email_sent_at, status::text FROM vouchers WHERE staff_id = $1 AND voucher_date = $2",
-        )
-        .bind(staff_id)
-        .bind(date)
-        .fetch_optional(pool)
-        .await;
-
-        let existing = match existing_res {
-            Ok(opt) => opt,
-            Err(e) => {
-                failed_count += 1;
-                details.push(format!("Gagal: {} - Gagal cek voucher: {}", staff_name, e));
-                continue;
+    if let Some(ref data) = simpeg_data {
+        match plan_simpeg_issuance(data, &staff_rows) {
+            SimpegIssuancePlan::Disabled {
+                total_items,
+                message,
+            } => {
+                tracing::info!("⏸️ SIMPEG voucher dinonaktifkan. Skip semua penerbitan.");
+                return Ok(IssueSummary {
+                    date: date_str,
+                    total_staff: total_items,
+                    issued_count: 0,
+                    skipped_count: total_items,
+                    failed_count: 0,
+                    skipped_holiday_or_weekend: false,
+                    message: message.clone(),
+                    details: vec![message],
+                });
             }
-        };
-
-        let (target_voucher_id, is_retry) = if let Some((vid, email_sent_at, status_str)) = existing
-        {
-            if status_str != "issued" {
-                skipped_count += 1;
-                details.push(format!(
-                    "Lewati: {} ({}) voucher hari ini berstatus '{}'",
-                    staff_name, staff_email, status_str
-                ));
-                continue;
-            }
-            if email_sent_at.is_some() {
-                if !resend {
-                    skipped_count += 1;
-                    details.push(format!(
-                        "Lewati: {} ({}) sudah menerima voucher aktif hari ini",
-                        staff_name, staff_email
-                    ));
-                    continue;
+            SimpegIssuancePlan::Active {
+                total_items,
+                targets,
+                skip_logs,
+            } => {
+                total_staff = total_items;
+                for log_line in skip_logs {
+                    tracing::info!("{}", log_line);
+                    stats.skipped_count += 1;
+                    stats.details.push(log_line);
                 }
-                (Some(vid), true)
-            } else {
-                // Jangan menggandakan email jika sudah ada baris outbox 'pending'/'sending'/'sent' untuk voucher ini,
-                // kecuali explicit resend=true atau sebelumnya gagal permanen ('failed').
-                let active_outbox: Option<String> = sqlx::query_scalar(
-                    r#"
-                    SELECT status::text
-                    FROM email_outbox
-                    WHERE voucher_id = $1
-                      AND status IN ('pending', 'sending', 'sent')
-                    ORDER BY id DESC
-                    LIMIT 1
-                    "#,
-                )
-                .bind(vid)
-                .fetch_optional(pool)
-                .await
-                .unwrap_or(None);
 
-                if let Some(st) = active_outbox {
-                    if !resend {
-                        skipped_count += 1;
-                        details.push(format!(
-                            "Lewati: {} ({}) email voucher sudah dalam status '{}'",
-                            staff_name, staff_email, st
-                        ));
-                        continue;
-                    }
+                for target in &targets {
+                    process_issue_target(pool, cfg, date, resend, target, true, &mut stats).await;
                 }
-                (Some(vid), true)
             }
-        } else {
-            (None, false)
-        };
-
-        match issue_or_regenerate_voucher_to_outbox(
-            pool,
-            cfg,
-            target_voucher_id,
-            resend,
-            employee_id,
-            staff_id,
-            &staff_name,
-            &staff_email,
-            date,
-        )
-        .await
-        {
-            Ok((voucher_id, queued_ok, _)) => {
-                issued_count += 1;
-                let action_tag = if is_retry { "Kirim Ulang" } else { "Terbit" };
-                let mail_note = if queued_ok {
-                    "Masuk Antrean Outbox"
-                } else {
-                    "Email Dilewati (alamat kosong/tidak valid)"
-                };
-                details.push(format!(
-                    "Voucher #{} [Rp5.000] ({}, {}) -> {} ({})",
-                    voucher_id, action_tag, mail_note, staff_name, staff_email
-                ));
-            }
-            Err(e) => {
-                failed_count += 1;
-                details.push(format!("Gagal: {} - {}", staff_name, e));
-            }
+        }
+    } else {
+        total_staff = staff_rows.len();
+        for s in &staff_rows {
+            let target = PlannedIssueTarget {
+                staff_id: s.id,
+                employee_id: s.employee_id,
+                nip: s.nip.clone(),
+                display_name: s.name.clone(),
+                target_email: s.email.clone(),
+                nominal: 5000,
+            };
+            process_issue_target(pool, cfg, date, resend, &target, false, &mut stats).await;
         }
     }
 
-    let message = format!(
-        "Penerbitan voucher selesai untuk tanggal {}: {} diterbitkan, {} dilewati, {} gagal (total {} staf target).",
-        date_str, issued_count, skipped_count, failed_count, total_staff
-    );
+    let message = match simpeg_fallback_warning {
+        Some(warn_msg) => format!(
+            "{} -> {} diterbitkan, {} dilewati, {} gagal (total {} staf lokal).",
+            warn_msg, stats.issued_count, stats.skipped_count, stats.failed_count, total_staff
+        ),
+        None => format!(
+            "Penerbitan voucher selesai untuk tanggal {}: {} diterbitkan, {} dilewati, {} gagal (total {} staf target).",
+            date_str, stats.issued_count, stats.skipped_count, stats.failed_count, total_staff
+        ),
+    };
 
     Ok(IssueSummary {
         date: date_str,
         total_staff,
-        issued_count,
-        skipped_count,
-        failed_count,
+        issued_count: stats.issued_count,
+        skipped_count: stats.skipped_count,
+        failed_count: stats.failed_count,
         skipped_holiday_or_weekend: false,
         message,
-        details,
+        details: stats.details,
     })
+}
+
+/// Preview / dry-run integrasi SIMPEG terhadap daftar staf aktif lokal tanpa menulis ke database.
+/// Dipakai oleh CLI `issue_vouchers --simpeg-preview`.
+pub async fn run_simpeg_preview(
+    pool: &PgPool,
+    cfg: &Config,
+    target_date: Option<NaiveDate>,
+    resend: bool,
+) -> Result<IssueSummary, String> {
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let date = target_date.unwrap_or_else(|| Utc::now().with_timezone(&wib).date_naive());
+    let date_str = date.format("%Y-%m-%d").to_string();
+
+    if !cfg.simpeg_enabled {
+        tracing::warn!(
+            "⚠️ SIMPEG_ENABLED=false di .env, namun --simpeg-preview tetap menguji koneksi ke {}",
+            cfg.simpeg_base_url
+        );
+    }
+
+    tracing::info!(
+        "📡 SIMPEG enabled, mengambil seluruh data harian dari {} (mode preview / dry-run)",
+        cfg.simpeg_base_url
+    );
+
+    let client = SimpegClient::from_config(cfg)?;
+    let data = client.get_voucher_harian_all().await?;
+
+    tracing::info!(
+        "✅ SIMPEG: {} pegawai, {} eligible, {} terlambat, {} belum hadir/izin (tanggal={}, aktif={}, items={})",
+        data.summary.total_pegawai,
+        data.summary.eligible_voucher,
+        data.summary.terlambat,
+        data.summary.belum_hadir_atau_izin,
+        data.tanggal,
+        data.config.aktif,
+        data.items.len()
+    );
+
+    let staff_rows: Vec<StaffCandidate> = sqlx::query(
+        "SELECT id, employee_id, COALESCE(nip, '') AS nip, name, email FROM staff WHERE is_active = true ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Gagal membaca data staff: {}", e))?
+    .into_iter()
+    .map(|s| StaffCandidate {
+        id: s.get("id"),
+        employee_id: s.get("employee_id"),
+        nip: s.get("nip"),
+        name: s.get("name"),
+        email: s.get("email"),
+    })
+    .collect();
+
+    let local_with_nip = staff_rows.iter().filter(|s| !s.nip.trim().is_empty()).count();
+    tracing::info!(
+        "👥 Staf aktif lokal di database: {} total ({} memiliki NIP/NIK)",
+        staff_rows.len(),
+        local_with_nip
+    );
+
+    match plan_simpeg_issuance(&data, &staff_rows) {
+        SimpegIssuancePlan::Disabled {
+            total_items,
+            message,
+        } => {
+            tracing::info!("⏸️ SIMPEG voucher dinonaktifkan. Skip semua penerbitan.");
+            Ok(IssueSummary {
+                date: date_str,
+                total_staff: total_items,
+                issued_count: 0,
+                skipped_count: total_items,
+                failed_count: 0,
+                skipped_holiday_or_weekend: false,
+                message: format!("[SIMPEG PREVIEW] {}", message),
+                details: vec![message],
+            })
+        }
+        SimpegIssuancePlan::Active {
+            total_items,
+            targets,
+            skip_logs,
+        } => {
+            let mut stats = IssueRunStats::default();
+            for log_line in skip_logs {
+                tracing::info!("{}", log_line);
+                stats.skipped_count += 1;
+                stats.details.push(log_line);
+            }
+
+            let matched_staff_ids: HashSet<i64> = targets.iter().map(|t| t.staff_id).collect();
+            let simpeg_niks: HashSet<String> = data
+                .items
+                .iter()
+                .filter_map(|it| it.nik.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect();
+
+            for local in &staff_rows {
+                if matched_staff_ids.contains(&local.id) {
+                    continue;
+                }
+                let local_nip = local.nip.trim();
+                if local_nip.is_empty() {
+                    let msg = format_skip_log(
+                        &local.name,
+                        None,
+                        "Staf lokal tidak memiliki NIP/NIK untuk dicocokkan dengan SIMPEG",
+                    );
+                    tracing::info!("{}", msg);
+                    stats.skipped_count += 1;
+                    stats.details.push(msg);
+                } else if !simpeg_niks.contains(local_nip) {
+                    let msg = format_skip_log(
+                        &local.name,
+                        Some(local_nip),
+                        "Tidak ada pada daftar eligible SIMPEG hari ini",
+                    );
+                    tracing::info!("{}", msg);
+                    stats.skipped_count += 1;
+                    stats.details.push(msg);
+                }
+            }
+
+            for target in &targets {
+                let existing_res: Result<ExistingVoucherRow, _> = sqlx::query_as(
+                    "SELECT id, email_sent_at, status::text FROM vouchers WHERE staff_id = $1 AND voucher_date = $2",
+                )
+                .bind(target.staff_id)
+                .bind(date)
+                .fetch_optional(pool)
+                .await;
+
+                match existing_res {
+                    Err(e) => {
+                        stats.failed_count += 1;
+                        stats.details.push(format!(
+                            "Gagal: {} - Gagal cek voucher: {}",
+                            target.display_name, e
+                        ));
+                    }
+                    Ok(Some((vid, email_sent_at, status_str))) => {
+                        if status_str != "issued" {
+                            stats.skipped_count += 1;
+                            let msg = format_skip_log(
+                                &target.display_name,
+                                Some(&target.nip),
+                                &format!("Voucher hari ini sudah berstatus '{}'", status_str),
+                            );
+                            tracing::info!("{}", msg);
+                            stats.details.push(msg);
+                        } else if email_sent_at.is_some() && !resend {
+                            stats.skipped_count += 1;
+                            let msg = format_skip_log(
+                                &target.display_name,
+                                Some(&target.nip),
+                                "Sudah menerima voucher aktif hari ini",
+                            );
+                            tracing::info!("{}", msg);
+                            stats.details.push(msg);
+                        } else {
+                            let active_outbox: Option<String> = if email_sent_at.is_none() && !resend
+                            {
+                                sqlx::query_scalar(
+                                    r#"
+                                    SELECT status::text
+                                    FROM email_outbox
+                                    WHERE voucher_id = $1
+                                      AND status IN ('pending', 'sending', 'sent')
+                                    ORDER BY id DESC
+                                    LIMIT 1
+                                    "#,
+                                )
+                                .bind(vid)
+                                .fetch_optional(pool)
+                                .await
+                                .unwrap_or(None)
+                            } else {
+                                None
+                            };
+
+                            if let Some(st) = active_outbox {
+                                stats.skipped_count += 1;
+                                let msg = format_skip_log(
+                                    &target.display_name,
+                                    Some(&target.nip),
+                                    &format!("Email voucher sudah dalam status '{}'", st),
+                                );
+                                tracing::info!("{}", msg);
+                                stats.details.push(msg);
+                            } else {
+                                stats.issued_count += 1;
+                                let msg = format!(
+                                    "[PREVIEW] {}",
+                                    format_issue_log(
+                                        &target.display_name,
+                                        &target.nip,
+                                        &target.target_email,
+                                        target.nominal,
+                                    )
+                                );
+                                tracing::info!("{}", msg);
+                                stats.details.push(msg);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        stats.issued_count += 1;
+                        let msg = format!(
+                            "[PREVIEW] {}",
+                            format_issue_log(
+                                &target.display_name,
+                                &target.nip,
+                                &target.target_email,
+                                target.nominal,
+                            )
+                        );
+                        tracing::info!("{}", msg);
+                        stats.details.push(msg);
+                    }
+                }
+            }
+
+            let message = format!(
+                "[SIMPEG PREVIEW - TANPA MENULIS DB] Tanggal {}: {} akan diterbitkan, {} dilewati, {} gagal (total {} item SIMPEG, {} cocok staf lokal).",
+                date_str,
+                stats.issued_count,
+                stats.skipped_count,
+                stats.failed_count,
+                total_items,
+                targets.len()
+            );
+
+            Ok(IssueSummary {
+                date: date_str,
+                total_staff: total_items,
+                issued_count: stats.issued_count,
+                skipped_count: stats.skipped_count,
+                failed_count: stats.failed_count,
+                skipped_holiday_or_weekend: false,
+                message,
+                details: stats.details,
+            })
+        }
+    }
 }
 
 // ── Kirim Ulang / Buat Ulang Voucher Tunggal ────────────────────────────
@@ -505,7 +1168,7 @@ pub async fn resend_single_voucher_at(
 
     let q = r#"
         SELECT s.id AS staff_id, s.employee_id, s.name AS staff_name, s.email AS staff_email, s.is_active,
-               v.id AS voucher_id, v.status::text AS voucher_status
+               v.id AS voucher_id, v.status::text AS voucher_status, COALESCE(v.amount, 5000) AS voucher_amount
         FROM staff s
         LEFT JOIN vouchers v ON v.staff_id = s.id AND v.voucher_date = $2
         WHERE s.id = $1
@@ -548,6 +1211,7 @@ pub async fn resend_single_voucher_at(
     })?;
 
     let voucher_status: Option<String> = row.get("voucher_status");
+    let voucher_amount: i32 = row.get("voucher_amount");
     let status = voucher_status.unwrap_or_default();
     if status != "issued" {
         return Err(format!(
@@ -556,18 +1220,23 @@ pub async fn resend_single_voucher_at(
         ));
     }
 
-    let (_, queued_ok, _) = issue_or_regenerate_voucher_to_outbox(
+    let outcome = issue_or_regenerate_voucher_to_outbox(
         pool,
         cfg,
-        Some(voucher_id),
-        true,
-        employee_id,
-        staff_id,
-        &staff_name,
-        &staff_email,
-        date,
+        IssueVoucherTarget {
+            existing_voucher_id: Some(voucher_id),
+            explicit_resend: true,
+            employee_id,
+            staff_id,
+            staff_name: &staff_name,
+            staff_email: &staff_email,
+            date,
+            amount: voucher_amount,
+        },
     )
     .await?;
+
+    let queued_ok = outcome.queued_ok;
 
     if queued_ok {
         Ok(format!(
@@ -580,6 +1249,85 @@ pub async fn resend_single_voucher_at(
             staff_email
         ))
     }
+}
+
+/// Menerbitkan voucher untuk SATU staf (dipanggil tombol "Terbitkan Voucher" di UI admin).
+///
+/// - `staff_id` wajib merujuk staf aktif.
+/// - `voucher_date` default = hari ini (WIB); nominal tetap Rp 5.000.
+/// - Token QR & kode pendek dibuat dengan fungsi kriptografi yang sama seperti penerbitan massal.
+/// - Mengembalikan nilai PLAINTEXT (`short_code` & `qr_payload`) agar UI bisa menampilkannya langsung.
+/// - Jika voucher staf tersebut untuk tanggal ini sudah ada dan masih `issued`, token dibuat ulang;
+///   jika sudah `used`/`void`/`expired`, penerbitan ditolak.
+pub async fn issue_single_voucher(
+    pool: &PgPool,
+    cfg: &Config,
+    staff_id: i64,
+    target_date: Option<NaiveDate>,
+) -> Result<IssueOutcome, String> {
+    if staff_id <= 0 {
+        return Err("staff_id tidak valid.".to_string());
+    }
+
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let date = target_date.unwrap_or_else(|| Utc::now().with_timezone(&wib).date_naive());
+
+    let row = sqlx::query("SELECT id, employee_id, name, email, is_active FROM staff WHERE id = $1")
+        .bind(staff_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("Gagal memeriksa data staf: {}", e))?
+        .ok_or_else(|| "Staf tidak ditemukan.".to_string())?;
+
+    let staff_name: String = row.get("name");
+    let staff_email: String = row.get("email");
+    let employee_id: Option<i64> = row.get("employee_id");
+    let is_active: bool = row.get("is_active");
+
+    if !is_active {
+        return Err(format!(
+            "Staf {} berstatus nonaktif, voucher tidak dapat diterbitkan.",
+            staff_name
+        ));
+    }
+
+    let existing: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, status::text FROM vouchers WHERE staff_id = $1 AND voucher_date = $2",
+    )
+    .bind(staff_id)
+    .bind(date)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("Gagal memeriksa voucher staf: {}", e))?;
+
+    let existing_voucher_id = match existing {
+        None => None,
+        Some((voucher_id, status)) if status == "issued" => Some(voucher_id),
+        Some((_, status)) => {
+            return Err(format!(
+                "Voucher staf {} untuk tanggal {} sudah berstatus '{}' dan tidak dapat diterbitkan ulang.",
+                staff_name,
+                date.format("%Y-%m-%d"),
+                status
+            ));
+        }
+    };
+
+    issue_or_regenerate_voucher_to_outbox(
+        pool,
+        cfg,
+        IssueVoucherTarget {
+            existing_voucher_id,
+            explicit_resend: existing_voucher_id.is_some(),
+            employee_id,
+            staff_id,
+            staff_name: &staff_name,
+            staff_email: &staff_email,
+            date,
+            amount: 5000,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -625,5 +1373,220 @@ mod tests {
         assert_eq!(valid_from.with_timezone(&wib).minute(), 0);
         assert_eq!(valid_until.with_timezone(&wib).hour(), 16);
         assert_eq!(valid_until.with_timezone(&wib).minute(), 0);
+    }
+
+    #[test]
+    fn test_plan_simpeg_issuance_matching_filtering_and_logging() {
+        use crate::simpeg_client::{SimpegVoucherConfig, SimpegVoucherItem, SimpegVoucherSummary};
+
+        let staff = vec![
+            StaffCandidate {
+                id: 1,
+                employee_id: Some(101),
+                nip: "202208020063".to_string(),
+                name: "Endang DB".to_string(),
+                email: "db.endang@upitra.ac.id".to_string(),
+            },
+            StaffCandidate {
+                id: 2,
+                employee_id: Some(102),
+                nip: "198001012005011001".to_string(),
+                name: "Budi Santoso".to_string(),
+                email: "budi@upitra.ac.id".to_string(),
+            },
+            StaffCandidate {
+                id: 3,
+                employee_id: None,
+                nip: "199001012015011003".to_string(),
+                name: "Andi".to_string(),
+                email: "andi.db@upitra.ac.id".to_string(),
+            },
+        ];
+
+        // 1. config.aktif == false -> skip semua
+        let disabled_data = SimpegVoucherHarianData {
+            tanggal: "2026-12-11".to_string(),
+            synced_at: None,
+            config: SimpegVoucherConfig {
+                aktif: false,
+                jam_batas_masuk: Some("08:00:00".to_string()),
+                nominal_per_hari: 5000,
+            },
+            summary: SimpegVoucherSummary {
+                total_pegawai: 1,
+                eligible_voucher: 0,
+                terlambat: 0,
+                belum_hadir_atau_izin: 1,
+                total_nominal_eligible: 0,
+            },
+            items: vec![SimpegVoucherItem {
+                karyawan_id: 1,
+                nama_lengkap: "Endang".to_string(),
+                email: None,
+                nidn: None,
+                nik: Some("202208020063".to_string()),
+                tipe_karyawan: None,
+                status_keaktifan: None,
+                jam_masuk: None,
+                status_presensi: None,
+                keterlambatan_menit: None,
+                dapat_voucher: true,
+                nominal_voucher: 5000,
+                alasan: None,
+            }],
+        };
+
+        assert_eq!(
+            plan_simpeg_issuance(&disabled_data, &staff),
+            SimpegIssuancePlan::Disabled {
+                total_items: 1,
+                message: "SIMPEG voucher dinonaktifkan".to_string(),
+            }
+        );
+
+        // 2. config.aktif == true -> cek matching nik==nip, dapat_voucher, email SIMPEG, nominal fallback
+        let active_data = SimpegVoucherHarianData {
+            tanggal: "2026-12-11".to_string(),
+            synced_at: Some("2026-12-11T08:26:23+00:00".to_string()),
+            config: SimpegVoucherConfig {
+                aktif: true,
+                jam_batas_masuk: Some("08:00:00".to_string()),
+                nominal_per_hari: 5000,
+            },
+            summary: SimpegVoucherSummary {
+                total_pegawai: 5,
+                eligible_voucher: 2,
+                terlambat: 1,
+                belum_hadir_atau_izin: 2,
+                total_nominal_eligible: 10000,
+            },
+            items: vec![
+                // Eligible + email dari SIMPEG + nominal_voucher 0 -> fallback ke config.nominal_per_hari (5000)
+                SimpegVoucherItem {
+                    karyawan_id: 1,
+                    nama_lengkap: "Endang Anggiratih, S.T., M.Cs".to_string(),
+                    email: Some("endang.anggiratih@upitra.ac.id".to_string()),
+                    nidn: Some("0608048602".to_string()),
+                    nik: Some("202208020063".to_string()),
+                    tipe_karyawan: Some("DOSEN".to_string()),
+                    status_keaktifan: Some("AKTIF".to_string()),
+                    jam_masuk: Some("07:55:00".to_string()),
+                    status_presensi: Some("HADIR".to_string()),
+                    keterlambatan_menit: Some(0),
+                    dapat_voucher: true,
+                    nominal_voucher: 0,
+                    alasan: None,
+                },
+                // Terlambat (dapat_voucher == false)
+                SimpegVoucherItem {
+                    karyawan_id: 2,
+                    nama_lengkap: "Budi Santoso".to_string(),
+                    email: Some("budi@upitra.ac.id".to_string()),
+                    nidn: None,
+                    nik: Some("198001012005011001".to_string()),
+                    tipe_karyawan: Some("TENDIK".to_string()),
+                    status_keaktifan: Some("AKTIF".to_string()),
+                    jam_masuk: Some("09:27:52".to_string()),
+                    status_presensi: Some("TERLAMBAT".to_string()),
+                    keterlambatan_menit: Some(87),
+                    dapat_voucher: false,
+                    nominal_voucher: 0,
+                    alasan: Some("Terlambat (+87 menit lewat 08:00 WIB)".to_string()),
+                },
+                // NIK null
+                SimpegVoucherItem {
+                    karyawan_id: 3,
+                    nama_lengkap: "Siti Aminah".to_string(),
+                    email: None,
+                    nidn: None,
+                    nik: None,
+                    tipe_karyawan: Some("TENDIK".to_string()),
+                    status_keaktifan: Some("AKTIF".to_string()),
+                    jam_masuk: None,
+                    status_presensi: Some("HADIR".to_string()),
+                    keterlambatan_menit: None,
+                    dapat_voucher: true,
+                    nominal_voucher: 5000,
+                    alasan: None,
+                },
+                // Tidak terdaftar di tabel staff lokal
+                SimpegVoucherItem {
+                    karyawan_id: 4,
+                    nama_lengkap: "Pegawai Baru".to_string(),
+                    email: Some("baru@upitra.ac.id".to_string()),
+                    nidn: None,
+                    nik: Some("9999999999".to_string()),
+                    tipe_karyawan: Some("TENDIK".to_string()),
+                    status_keaktifan: Some("AKTIF".to_string()),
+                    jam_masuk: Some("07:40:00".to_string()),
+                    status_presensi: Some("HADIR".to_string()),
+                    keterlambatan_menit: Some(0),
+                    dapat_voucher: true,
+                    nominal_voucher: 7500,
+                    alasan: None,
+                },
+            ],
+        };
+
+        match plan_simpeg_issuance(&active_data, &staff) {
+            SimpegIssuancePlan::Active {
+                total_items,
+                targets,
+                skip_logs,
+            } => {
+                assert_eq!(total_items, 4);
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].staff_id, 1);
+                assert_eq!(targets[0].target_email, "endang.anggiratih@upitra.ac.id");
+                assert_eq!(targets[0].nominal, 5000);
+
+                assert_eq!(skip_logs.len(), 3);
+                assert!(skip_logs[0].contains("⏭️ SKIP [Budi Santoso] (NIK: 198001012005011001)"));
+                assert!(skip_logs[0].contains("Terlambat (+87 menit lewat 08:00 WIB)"));
+                assert!(skip_logs[1].contains("⏭️ SKIP [Siti Aminah] (NIK: null)"));
+                assert!(skip_logs[1].contains("NIK tidak ada di SIMPEG"));
+                assert!(skip_logs[2].contains("⏭️ SKIP [Pegawai Baru] (NIK: 9999999999)"));
+                assert!(skip_logs[2].contains("Staf tidak terdaftar di voucher kantin"));
+
+                let issue_log = format_issue_log(
+                    &targets[0].display_name,
+                    &targets[0].nip,
+                    &targets[0].target_email,
+                    targets[0].nominal,
+                );
+                assert!(issue_log.contains("✅ ISSUE [Endang Anggiratih, S.T., M.Cs] (NIK: 202208020063)"));
+                assert!(issue_log.contains("Email: endang.anggiratih@upitra.ac.id | Nominal: Rp 5.000"));
+            }
+            other => panic!("Harus Active plan, didapat: {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_load_simpeg_voucher_harian_fail_open_and_fail_closed() {
+        let mut cfg = crate::config::test_config_for_env("dev");
+        cfg.simpeg_enabled = false;
+        // 1. simpeg_enabled = false -> (None, None)
+        assert_eq!(load_simpeg_voucher_harian(&cfg).await.unwrap(), (None, None));
+
+        // 2. Simulasikan SIMPEG aktif tapi konfigurasi tidak valid / server tidak tersedia
+        cfg.simpeg_enabled = true;
+        cfg.simpeg_base_url = "http://127.0.0.1:1".to_string();
+        cfg.simpeg_api_key = String::new();
+        cfg.simpeg_fail_open = true;
+        let (fallback_data, fallback_warn) = load_simpeg_voucher_harian(&cfg).await.unwrap();
+        assert!(
+            fallback_data.is_none(),
+            "Fail-open harus mengembalikan None saat SIMPEG gagal"
+        );
+        assert!(
+            fallback_warn.as_deref().unwrap_or("").contains("Fallback fail-open"),
+            "Fail-open harus menyertakan pesan peringatan"
+        );
+
+        cfg.simpeg_fail_open = false;
+        assert!(
+            load_simpeg_voucher_harian(&cfg).await.is_err(),
+            "Fail-closed harus mengembalikan Err saat SIMPEG gagal"
+        );
     }
 }

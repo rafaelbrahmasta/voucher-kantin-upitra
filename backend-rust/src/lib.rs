@@ -17,6 +17,7 @@ pub mod net;
 pub mod rate_limit;
 pub mod receipt_pdf;
 pub mod routes;
+pub mod simpeg_client;
 pub mod verify_audit;
 
 use sqlx::PgPool;

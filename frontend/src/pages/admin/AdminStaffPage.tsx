@@ -22,6 +22,7 @@ import {
   FileDown,
   Clock,
 } from 'lucide-react'
+import { QRCodeSVG } from 'qrcode.react'
 import { api } from '../../services/api'
 import { isSessionUnauthorized } from '../../services/authSession'
 import { Staff, StaffVoucherData } from '../../types'
@@ -54,6 +55,7 @@ export default function AdminStaffPage() {
   const [voucherModalOpen, setVoucherModalOpen] = useState(false)
   const [loadingVoucherModal, setLoadingVoucherModal] = useState(false)
   const [voucherCopied, setVoucherCopied] = useState(false)
+  const [issuingVoucherId, setIssuingVoucherId] = useState<number | null>(null)
 
   const handleViewVoucherCard = async (staff: Staff) => {
     try {
@@ -66,6 +68,49 @@ export default function AdminStaffPage() {
       setVoucherModalOpen(false)
     } finally {
       setLoadingVoucherModal(false)
+    }
+  }
+
+  const handleIssueVoucher = async (staff: Staff) => {
+    setVoucherModalOpen(true)
+    setLoadingVoucherModal(true)
+    setSelectedStaffVoucher(null)
+    setVoucherCopied(false)
+    setIssuingVoucherId(staff.id)
+
+    try {
+      const res = await api.admin.issueVoucher(staff.id)
+      const todayStr = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Jakarta',
+      }).format(new Date())
+
+      setSelectedStaffVoucher({
+        staff_id: staff.id,
+        staff_name: staff.name,
+        staff_email: staff.email,
+        unit: staff.unit || 'Umum',
+        voucher_id: res.voucher_id,
+        date_str: todayStr,
+        amount: 5000,
+        status: 'issued',
+        email_sent: res.email_queued,
+        short_code: res.short_code_plaintext,
+        qr_payload: res.qr_payload_plaintext,
+        qr_png_base64: '',
+        valid_hours: '10.00 - 16.00 WIB',
+      })
+      showToast(
+        `Voucher untuk ${staff.name} berhasil diterbitkan${
+          res.email_queued ? ' dan masuk antrean email' : ''
+        }`
+      )
+      loadStaff(search)
+    } catch (err: any) {
+      alert(err.message || 'Gagal menerbitkan voucher')
+      setVoucherModalOpen(false)
+    } finally {
+      setLoadingVoucherModal(false)
+      setIssuingVoucherId(null)
     }
   }
 
@@ -680,9 +725,24 @@ export default function AdminStaffPage() {
                           </div>
                         </div>
                       ) : staff.is_active ? (
-                        <span className="text-ink-muted text-xs italic font-medium">
-                          Belum Terbit
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleIssueVoucher(staff)}
+                          disabled={issuingVoucherId === staff.id}
+                          title={`Terbitkan voucher hari ini untuk ${staff.name}`}
+                          className="min-h-[32px] inline-flex items-center gap-1.5 bg-brand-blue hover:bg-brand-blue-hover text-white px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                        >
+                          {issuingVoucherId === staff.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />
+                          ) : (
+                            <Ticket className="w-3.5 h-3.5" strokeWidth={1.5} />
+                          )}
+                          <span>
+                            {issuingVoucherId === staff.id
+                              ? 'Menerbitkan...'
+                              : 'Terbitkan Voucher'}
+                          </span>
+                        </button>
                       ) : (
                         <span className="text-slate-300 text-xs">-</span>
                       )}
@@ -991,7 +1051,14 @@ export default function AdminStaffPage() {
                     </div>
 
                     <div className="bg-surface p-2 rounded-xl inline-block border border-line mb-1.5">
-                      {selectedStaffVoucher.qr_png_base64 ? (
+                      {selectedStaffVoucher.qr_payload ? (
+                        <QRCodeSVG
+                          value={selectedStaffVoucher.qr_payload}
+                          size={144}
+                          level="M"
+                          className="w-36 h-36 mx-auto rounded-lg"
+                        />
+                      ) : selectedStaffVoucher.qr_png_base64 ? (
                         <img
                           src={`data:image/png;base64,${selectedStaffVoucher.qr_png_base64}`}
                           alt="QR Code Voucher"

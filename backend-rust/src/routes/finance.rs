@@ -1881,7 +1881,7 @@ pub async fn handle_finance_payout_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::{to_bytes, Body};
+    use axum::body::Body;
     use axum::http::{header, Method, Request};
     use axum::middleware::from_fn_with_state;
     use axum::routing::post;

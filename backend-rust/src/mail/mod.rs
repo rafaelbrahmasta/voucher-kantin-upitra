@@ -408,4 +408,87 @@ mod tests {
         assert!(err.is_permanent());
         assert!(err.message().contains("host lokal"));
     }
+
+    #[tokio::test]
+    async fn test_smtp_provider_sends_message_to_local_server() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind smtp");
+        let addr = listener.local_addr().expect("alamat smtp");
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("terima koneksi");
+            let (read_half, mut write_half) = sock.into_split();
+            let mut reader = BufReader::new(read_half);
+            write_half
+                .write_all(b"220 mailpit ESMTP\r\n")
+                .await
+                .expect("banner");
+
+            let mut captured = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.expect("baca perintah") == 0 {
+                    break;
+                }
+                let upper = line.trim_end().to_ascii_uppercase();
+                if upper.starts_with("HELO") || upper.starts_with("EHLO") {
+                    write_half.write_all(b"250 mailpit\r\n").await.expect("helo");
+                } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                    write_half.write_all(b"250 OK\r\n").await.expect("rcpt");
+                } else if upper.starts_with("DATA") {
+                    write_half
+                        .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                        .await
+                        .expect("data");
+                    loop {
+                        let mut data_line = String::new();
+                        if reader.read_line(&mut data_line).await.expect("baca body") == 0 {
+                            break;
+                        }
+                        if data_line == ".\r\n" {
+                            break;
+                        }
+                        captured.push_str(&data_line);
+                    }
+                    write_half.write_all(b"250 Queued\r\n").await.expect("queued");
+                } else if upper.starts_with("QUIT") {
+                    write_half.write_all(b"221 Bye\r\n").await.expect("quit");
+                    break;
+                } else {
+                    write_half.write_all(b"250 OK\r\n").await.expect("ok");
+                }
+            }
+            captured
+        });
+
+        let prov = SmtpLocalMailProvider {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            sender_header: "voucher@upitra.local".into(),
+            user: None,
+            pass: None,
+        };
+        let payload = MailPayload {
+            to_email: "dosen@upitra.ac.id".into(),
+            to_name: None,
+            subject: "Tes SMTP Lokal".into(),
+            html_body: "<p>Halo Mailpit</p>".into(),
+            text_body: "Halo Mailpit".into(),
+            inline_png_b64: None,
+            inline_cid: None,
+        };
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), prov.send(&payload))
+            .await
+            .expect("SMTP tidak boleh menggantung")
+            .expect("pengiriman SMTP harus sukses");
+        assert_eq!(outcome.provider, "smtp");
+
+        let captured = server.await.expect("server SMTP tiruan gagal");
+        assert!(captured.contains("Subject: Tes SMTP Lokal"), "{captured}");
+        assert!(captured.contains("To: <dosen@upitra.ac.id>"), "{captured}");
+        assert!(captured.contains("Halo Mailpit"), "{captured}");
+    }
 }

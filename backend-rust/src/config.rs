@@ -26,6 +26,14 @@ pub struct Config {
     // Pengaman penjadwal otomatis
     pub voucher_auto_issue_enabled: bool,
 
+    // Integrasi SIMPEG: filter penerbitan voucher berdasarkan kehadiran hari ini.
+    pub simpeg_base_url: String,
+    pub simpeg_api_key: String,
+    pub simpeg_enabled: bool,
+    pub simpeg_fail_open: bool,
+    pub simpeg_timeout_secs: u64,
+    pub simpeg_retry_count: u32,
+
     // Konfigurasi email outbox & provider (dry_run | graph | smtp)
     pub mail_provider: String,
     pub mail_sender: Option<String>,
@@ -89,6 +97,15 @@ impl fmt::Debug for Config {
                 "voucher_auto_issue_enabled",
                 &self.voucher_auto_issue_enabled,
             )
+            .field("simpeg_base_url", &self.simpeg_base_url)
+            .field(
+                "simpeg_api_key",
+                &(!self.simpeg_api_key.is_empty()).then_some("[REDACTED]"),
+            )
+            .field("simpeg_enabled", &self.simpeg_enabled)
+            .field("simpeg_fail_open", &self.simpeg_fail_open)
+            .field("simpeg_timeout_secs", &self.simpeg_timeout_secs)
+            .field("simpeg_retry_count", &self.simpeg_retry_count)
             .finish()
     }
 }
@@ -280,7 +297,9 @@ impl Config {
     }
 
     pub fn is_mock_mail_mode(&self) -> bool {
-        if self.mail_provider == "graph" {
+        // Provider yang dipilih secara eksplisit (graph/smtp) selalu dipakai.
+        // Mode mock hanya untuk provider default "dry_run".
+        if self.mail_provider == "graph" || self.mail_provider == "smtp" {
             return false;
         }
         self.env == "dev"
@@ -349,8 +368,25 @@ impl Config {
         let voucher_auto_issue_enabled =
             parse_bool_env(get_env_val("VOUCHER_AUTO_ISSUE_ENABLED"), false);
 
-        // Default HARUS dry_run
+        let simpeg_base_url = get_env_val("SIMPEG_BASE_URL")
+            .unwrap_or_else(|| "http://127.0.0.1:5000".to_string())
+            .trim_end_matches('/')
+            .to_string();
+        let simpeg_api_key = get_env_val("SIMPEG_API_KEY").unwrap_or_default();
+        let simpeg_enabled = parse_bool_env(get_env_val("SIMPEG_ENABLED"), false);
+        let simpeg_fail_open = parse_bool_env(get_env_val("SIMPEG_FAIL_OPEN"), true);
+        let simpeg_timeout_secs = get_env_val("SIMPEG_TIMEOUT_SECS")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(10)
+            .clamp(1, 120);
+        let simpeg_retry_count = get_env_val("SIMPEG_RETRY_COUNT")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1)
+            .min(5);
+
+        // Default HARUS dry_run. `MAIL_DRIVER` dipertahankan sebagai alias kompatibilitas.
         let mail_provider = get_env_val("MAIL_PROVIDER")
+            .or_else(|| get_env_val("MAIL_DRIVER"))
             .unwrap_or_else(|| "dry_run".to_string())
             .to_lowercase();
 
@@ -367,7 +403,20 @@ impl Config {
         let graph_client_secret = filter_placeholder(get_env_val("GRAPH_CLIENT_SECRET"));
         let mail_sender = get_env_val("MAIL_SENDER")
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                // Kompatibilitas: MAIL_FROM boleh berformat `Nama <email@domain>`.
+                get_env_val("MAIL_FROM").and_then(|raw| {
+                    let candidate = raw
+                        .split('<')
+                        .nth(1)
+                        .and_then(|s| s.split('>').next())
+                        .unwrap_or(raw.as_str())
+                        .trim()
+                        .to_string();
+                    is_valid_email(&candidate).then_some(candidate)
+                })
+            });
         let mail_sender_name =
             get_env_val("MAIL_SENDER_NAME").unwrap_or_else(|| "Voucher Kantin UPITRA".to_string());
 
@@ -422,6 +471,12 @@ impl Config {
             trust_proxy,
             allow_password_login,
             voucher_auto_issue_enabled,
+            simpeg_base_url,
+            simpeg_api_key,
+            simpeg_enabled,
+            simpeg_fail_open,
+            simpeg_timeout_secs,
+            simpeg_retry_count,
             mail_provider,
             mail_sender,
             mail_sender_name,
@@ -472,6 +527,12 @@ pub(crate) fn test_config_for_env(env: &str) -> Config {
         trust_proxy: false,
         allow_password_login: env == "dev",
         voucher_auto_issue_enabled: false,
+        simpeg_base_url: "http://127.0.0.1:5000".to_string(),
+        simpeg_api_key: String::new(),
+        simpeg_enabled: false,
+        simpeg_fail_open: true,
+        simpeg_timeout_secs: 10,
+        simpeg_retry_count: 1,
         mail_provider: "dry_run".to_string(),
         mail_sender: None,
         mail_sender_name: "Voucher Kantin UPITRA".to_string(),
@@ -540,8 +601,10 @@ mod tests {
     fn test_config_debug_masks_secrets() {
         let mut cfg = base_test_cfg();
         cfg.graph_client_secret = Some("super-secret-value-123".to_string());
+        cfg.simpeg_api_key = "simpeg-secret-key-456".to_string();
         let dbg = format!("{:?}", cfg);
         assert!(!dbg.contains("super-secret-value-123"));
+        assert!(!dbg.contains("simpeg-secret-key-456"));
         assert!(dbg.contains("[REDACTED]"));
     }
 

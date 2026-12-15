@@ -123,6 +123,78 @@ pub async fn process_outbox_batch(
     Ok(stats)
 }
 
+/// Kirim SEMUA baris `email_outbox` berstatus `pending` saat ini tanpa throttle.
+/// Dipakai endpoint demo manual `POST /api/admin/email/flush` dan pengiriman
+/// otomatis tepat setelah voucher diterbitkan. Tidak pernah panic: kegagalan
+/// SMTP dicatat sebagai `failed` + log error.
+pub async fn flush_pending_outbox(
+    pool: &PgPool,
+    provider: &dyn MailProvider,
+) -> Result<OutboxBatchStats, String> {
+    let mut stats = OutboxBatchStats::default();
+
+    stats.recovered_stale = db::recover_stale_sending_outbox(pool, 300)
+        .await
+        .map_err(|e| format!("Gagal memulihkan outbox macet: {}", e))?;
+
+    loop {
+        let item = match db::claim_next_outbox_item(pool).await {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(e) => return Err(format!("Gagal mengklaim antrean email outbox: {}", e)),
+        };
+
+        stats.claimed += 1;
+
+        let payload = MailPayload {
+            to_email: item.to_email.clone(),
+            to_name: None,
+            subject: item.subject.clone(),
+            html_body: item.body.clone(),
+            text_body: item.body_text.clone(),
+            inline_png_b64: item.inline_png_b64.clone(),
+            inline_cid: item.inline_cid.clone(),
+        };
+
+        match provider.send(&payload).await {
+            Ok(outcome) => match db::mark_outbox_sent(
+                pool,
+                item.id,
+                item.voucher_id,
+                &outcome.provider,
+                outcome.graph_request_id.as_deref(),
+            )
+            .await
+            {
+                Ok(()) => stats.sent += 1,
+                Err(e) => {
+                    tracing::error!(
+                        "Gagal mencatat status sent outbox #{} setelah kirim: {}",
+                        item.id,
+                        e
+                    );
+                    stats.failed += 1;
+                }
+            },
+            Err(err) => {
+                let msg = err.message().to_string();
+                tracing::error!(
+                    "Gagal mengirim email outbox #{} ke {}: {}",
+                    item.id,
+                    item.to_email,
+                    msg
+                );
+                if let Err(e) = db::mark_outbox_failed(pool, item.id, &msg).await {
+                    tracing::error!("Gagal mencatat status failed outbox #{}: {}", item.id, e);
+                }
+                stats.failed += 1;
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
 /// Loop latar belakang pengirim email outbox + pembersihan retensi isi body sensitif.
 pub fn spawn_mail_worker(pool: PgPool, cfg: Config, provider: Arc<dyn MailProvider>) {
     tokio::spawn(async move {

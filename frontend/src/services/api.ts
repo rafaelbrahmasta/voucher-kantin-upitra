@@ -1,6 +1,7 @@
 import {
   Staff,
   StaffVoucherData,
+  IssueVoucherResponse,
   Tenant,
   Transaction,
   AdminSummaryData,
@@ -98,6 +99,11 @@ export const api = {
       }),
     getStaffVoucher: (id: number) =>
       request<StaffVoucherData>(`/admin/staff/${id}/voucher`),
+    issueVoucher: (staffId: number, date?: string) =>
+      request<IssueVoucherResponse>('/admin/vouchers/issue', {
+        method: 'POST',
+        body: JSON.stringify({ staff_id: staffId, date }),
+      }),
     issueVouchers: (date?: string, force?: boolean, resend?: boolean) =>
       request<{
         date: string
