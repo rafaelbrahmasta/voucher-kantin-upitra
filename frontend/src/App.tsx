@@ -18,6 +18,7 @@ const AdminStaffPage = lazy(() => import('./pages/admin/AdminStaffPage'))
 const AdminMailPage = lazy(() => import('./pages/admin/AdminMailPage'))
 const AdminTenantsPage = lazy(() => import('./pages/admin/AdminTenantsPage'))
 const AdminTransactionsPage = lazy(() => import('./pages/admin/AdminTransactionsPage'))
+const AdminVoucherPage = lazy(() => import('./pages/admin/AdminVoucherPage'))
 const AdminLoginPage = lazy(() => import('./pages/admin/AdminLoginPage'))
 
 // Finance Pages (dimuat secara lazy — tidak dimuat pada /scan atau /masuk)
@@ -47,6 +48,8 @@ export default function App() {
         <Route path="email" element={<Suspense fallback={<Fallback />}><AdminMailPage /></Suspense>} />
         <Route path="tenant" element={<Suspense fallback={<Fallback />}><AdminTenantsPage /></Suspense>} />
         <Route path="transaksi" element={<Suspense fallback={<Fallback />}><AdminTransactionsPage /></Suspense>} />
+        <Route path="voucher" element={<Suspense fallback={<Fallback />}><AdminVoucherPage /></Suspense>} />
+        <Route path="vouchers" element={<Suspense fallback={<Fallback />}><AdminVoucherPage /></Suspense>} />
       </Route>
 
       {/* Finance Routes (lazy) */}

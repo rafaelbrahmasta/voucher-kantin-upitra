@@ -696,6 +696,90 @@ pub async fn handle_transactions(
     })))
 }
 
+// ── Riwayat Voucher (Admin IT) ────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct VoucherListQuery {
+    pub status: Option<String>,
+    pub q: Option<String>,
+    pub tanggal: Option<String>,
+    pub limit: Option<i64>,
+    pub page: Option<i64>,
+}
+
+/// GET /api/admin/vouchers
+/// Daftar voucher terbit beserta nama staf penerima.
+pub async fn handle_admin_vouchers_list(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<VoucherListQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let per_page = query.limit.unwrap_or(100).clamp(1, 500);
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * per_page;
+
+    let status = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let search = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s));
+    let tanggal = query
+        .tanggal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let rows = sqlx::query(
+        r#"
+        SELECT v.id, s.name AS staff_name, v.amount, v.status::text AS status,
+               v.created_at, v.voucher_date, v.used_at
+        FROM vouchers v
+        JOIN staff s ON s.id = v.staff_id
+        WHERE ($1::text IS NULL OR v.status::text = $1)
+          AND ($2::text IS NULL OR s.name ILIKE $2)
+          AND ($3::date IS NULL OR v.voucher_date = $3::date)
+        ORDER BY v.created_at DESC, v.id DESC
+        LIMIT $4 OFFSET $5
+        "#,
+    )
+    .bind(status.as_deref())
+    .bind(search.as_deref())
+    .bind(tanggal.as_deref())
+    .bind(per_page)
+    .bind(offset)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| db_err_internal("Gagal memuat riwayat voucher", e))?;
+
+    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+    let vouchers: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            let created_at: chrono::DateTime<chrono::Utc> = r.get("created_at");
+            let used_at: Option<chrono::DateTime<chrono::Utc>> = r.get("used_at");
+            let voucher_date: chrono::NaiveDate = r.get("voucher_date");
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "staff_name": r.get::<String, _>("staff_name"),
+                "amount": r.get::<i32, _>("amount"),
+                "status": r.get::<String, _>("status"),
+                "created_at": created_at.with_timezone(&wib).to_rfc3339(),
+                "voucher_date": voucher_date.format("%Y-%m-%d").to_string(),
+                "used_at": used_at.map(|t| t.with_timezone(&wib).to_rfc3339()),
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!(vouchers)))
+}
+
 // ── Trigger Job Penerbitan Voucher (Admin IT) ─────────────────────
 
 #[derive(Deserialize)]

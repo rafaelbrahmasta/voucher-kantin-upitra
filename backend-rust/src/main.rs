@@ -429,6 +429,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .delete(routes::admin::handle_admin_tenant_menu_delete),
         )
         .route("/transactions", get(routes::admin::handle_transactions))
+        .route("/vouchers", get(routes::admin::handle_admin_vouchers_list))
         .route(
             "/issue-vouchers",
             post(routes::admin::handle_admin_issue_vouchers),

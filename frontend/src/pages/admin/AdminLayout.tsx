@@ -6,6 +6,7 @@ import {
   Mail,
   Store,
   ReceiptText,
+  Ticket,
   LayoutDashboard,
 } from 'lucide-react'
 import { api } from '../../services/api'
@@ -92,6 +93,7 @@ export default function AdminLayout() {
     { to: '/admin/staf', label: 'Dosen & Staf', icon: Users, end: false },
     { to: '/admin/email', label: 'Status Email', icon: Mail, end: false },
     { to: '/admin/tenant', label: 'Stan Kantin', icon: Store, end: false },
+    { to: '/admin/voucher', label: 'Riwayat Voucher', icon: Ticket, end: false },
     { to: '/admin/transaksi', label: 'Riwayat Transaksi', icon: ReceiptText, end: false },
   ]
 

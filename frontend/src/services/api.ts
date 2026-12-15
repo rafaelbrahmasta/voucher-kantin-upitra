@@ -4,6 +4,7 @@ import {
   IssueVoucherResponse,
   Tenant,
   Transaction,
+  VoucherHistoryItem,
   AdminSummaryData,
   AuthSession,
   MenuItemScan,
@@ -104,6 +105,14 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ staff_id: staffId, date }),
       }),
+    getVouchers: (params?: { status?: string; q?: string; tanggal?: string }) => {
+      const search = new URLSearchParams()
+      if (params?.status) search.set('status', params.status)
+      if (params?.q) search.set('q', params.q)
+      if (params?.tanggal) search.set('tanggal', params.tanggal)
+      const qs = search.toString()
+      return request<VoucherHistoryItem[]>(`/admin/vouchers${qs ? `?${qs}` : ''}`)
+    },
     issueVouchers: (date?: string, force?: boolean, resend?: boolean) =>
       request<{
         date: string

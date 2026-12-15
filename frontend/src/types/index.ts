@@ -42,6 +42,16 @@ export interface IssueVoucherResponse {
   email_queued: boolean
 }
 
+export interface VoucherHistoryItem {
+  id: number
+  staff_name: string
+  amount: number
+  status: 'issued' | 'used' | 'expired' | 'void' | string
+  created_at: string
+  voucher_date?: string
+  used_at?: string | null
+}
+
 export interface Tenant {
   id: number
   name: string
