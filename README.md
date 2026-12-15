@@ -26,7 +26,7 @@ voucher-kantin/
 │   │       └── finance.rs    # Portal Keuangan: ringkasan harian & pencairan stan
 │   ├── Cargo.toml      # Dependensi Rust (Axum, SQLx 0.8, Tokio, Serde, dll)
 │   └── Cargo.lock
-├── frontend/           # Frontend SPA (React 19, TypeScript, Tailwind CSS, Lucide Icons)
+├── frontend/           # Frontend SPA (React 18.3, TypeScript, Tailwind CSS, Lucide Icons)
 │   ├── src/            # Komponen halaman: Kasir Scan, Login, Admin IT, Keuangan
 │   ├── dist/           # Bundle hasil build produksi (disajikan langsung oleh backend Rust)
 │   ├── package.json
@@ -259,11 +259,21 @@ cargo test --lib
 ```
 
 ### Integration Tests (8 Skenario Audit & Keamanan C4.1 - C4.8)
-Tes integrasi memerlukan variabel lingkungan `TEST_DATABASE_URL` ke database PostgreSQL khusus tes (nama database wajib memuat kata `test` demi keamanan):
+Tes DB ditandai `#[ignore]`, jadi harus dijalankan dengan `--include-ignored`. Tes memerlukan variabel lingkungan `TEST_DATABASE_URL` yang menunjuk ke database PostgreSQL khusus tes; nama database **wajib** memuat kata `test` (mis. `voucher_test`) atau tes akan menolak berjalan demi keamanan.
+
+Jalankan migrasi otomatis terlebih dahulu (skema akan disiapkan oleh tes), lalu:
 ```bash
 cd backend-rust
-cargo test --test audit_and_security_tests -- --include-ignored
+# PowerShell
+$env:TEST_DATABASE_URL = "postgres://postgres:password@localhost:5432/voucher_test?sslmode=disable"
+cargo test -- --include-ignored --test-threads=1
 ```
+```bash
+# bash / zsh
+export TEST_DATABASE_URL="postgres://postgres:password@localhost:5432/voucher_test?sslmode=disable"
+cargo test -- --include-ignored --test-threads=1
+```
+Gunakan `--test-threads=1` karena beberapa skenario berbagi state/basis data yang sama.
 
 ---
 

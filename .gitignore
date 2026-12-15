@@ -7,6 +7,11 @@ node_modules/
 data/*.xlsx
 data/*.csv
 
+# Data sensitif & sesi lokal (jangan pernah di-commit)
+simpeg_full.json
+kasir.cookies
+*.cookies
+
 # Simbol debug MSVC dan berkas nyasar
 *.pdb
 backend-rust/NONE
