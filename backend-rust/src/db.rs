@@ -76,7 +76,9 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await;
 
-    // T-1: Tambah 'transferred' ke tipe enum payout_status
+    // T-1: Tambah 'transferred' ke tipe enum payout_status.
+    // Catatan: 'transferred' adalah nama enum historis yang setara dengan 'confirmed'
+    // pada proposal. Nilainya sengaja TIDAK di-rename agar kompatibel dengan data lama.
     let _ = sqlx::query("ALTER TYPE payout_status ADD VALUE IF NOT EXISTS 'transferred';")
         .execute(pool)
         .await;

@@ -153,7 +153,8 @@ export interface TodayData {
 // Pencairan (payout) tenant
 export interface PayoutPending {
   id: number
-  receipt_no: string
+  /** NULL selama pending; nomor kuitansi baru terbit saat tenant mengonfirmasi. */
+  receipt_no: string | null
   amount: number
   created_at: string
   remaining_seconds: number

@@ -245,7 +245,7 @@ export const api = {
     },
 
     claimPayout: (tenantId: number, date: string) =>
-      request<{ ok: boolean; receiptNo: string; payoutId: number; amount: number }>('/finance/payouts/claim', {
+      request<{ ok: boolean; receiptNo?: string | null; payoutId: number; amount: number }>('/finance/payouts/claim', {
         method: 'POST',
         body: JSON.stringify({ tenantId, date }),
       }),

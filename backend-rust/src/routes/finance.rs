@@ -312,7 +312,9 @@ pub struct PayoutClaimRequest {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ClaimResult {
-    pub receipt_no: String,
+    /// Nomor kuitansi baru diterbitkan saat tenant mengonfirmasi payout (`transferred`),
+    /// sehingga payout `pending` selalu `None` dan tidak menghabiskan nomor urut.
+    pub receipt_no: Option<String>,
     pub payout_id: i64,
     pub settlement_id: i64,
     pub count: i64,
@@ -635,25 +637,18 @@ pub async fn claim_payout_with_ip(
     let voucher_ids: Vec<i64> = voucher_rows.into_iter().map(|(id, _)| id).collect();
 
     // 4. Buat catatan payout berstatus 'pending'.
-    //    Nomor kwitansi: KW-YYYYMMDD-XXX dengan tanggal HARI INI (WIB) dan counter
-    //    atomik per tanggal di dalam transaksi yang sama.
-    let receipt_date = now_wib.date_naive();
-    let receipt_seq: i32 = sqlx::query_scalar("SELECT next_payout_receipt_seq($1)")
-        .bind(receipt_date)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| ClaimError::DbError(format!("Gagal mengambil nomor urut kwitansi: {}", e)))?;
-    let receipt_no = format!("KW-{}-{:03}", receipt_date.format("%Y%m%d"), receipt_seq);
-
+    //    Nomor kwitansi (KW-YYYYMMDD-XXX) SENGAJA dibiarkan NULL saat pending dan
+    //    baru diterbitkan di `handle_payout_confirm` (saat status menjadi `transferred`).
+    //    Dengan begitu payout yang batal/disanggah/kedaluwarsa tidak menghabiskan
+    //    nomor urut kuitansi, sehingga urutan kuitansi tetap rapat (-001, -002, ...).
     // B2: Hapus ON CONFLICT DO UPDATE. Gunakan INSERT biasa; unique violation (23505) -> 409 Conflict.
     let ins_payout_sql = r#"
-        INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by)
-        VALUES ($1, $2, $3, 'pending'::payout_status, $4)
+        INSERT INTO payouts (tenant_id, amount, status, created_by)
+        VALUES ($1, $2, 'pending'::payout_status, $3)
         RETURNING id
     "#;
 
     let payout_row = match sqlx::query(ins_payout_sql)
-        .bind(&receipt_no)
         .bind(tenant_id)
         .bind(amount as i32)
         .bind(user_id)
@@ -731,7 +726,7 @@ pub async fn claim_payout_with_ip(
         serde_json::json!({
             "tenant_id": tenant_id,
             "business_date": claim_date.to_string(),
-            "receipt_no": receipt_no,
+            "receipt_no": serde_json::Value::Null,
             "payout_id": payout_id,
             "settlement_id": settlement_id,
             "voucher_count": count,
@@ -749,7 +744,7 @@ pub async fn claim_payout_with_ip(
         .map_err(|e| ClaimError::DbError(format!("Gagal menyelesaikan transaksi: {}", e)))?;
 
     Ok(ClaimResult {
-        receipt_no,
+        receipt_no: None,
         payout_id,
         settlement_id,
         count,
@@ -819,17 +814,28 @@ pub async fn handle_payout_confirm(
             "Sesi tenant tidak sah atau kedaluwarsa. Silakan login ulang.",
         ));
     };
+
+    // Bukti konfirmasi harus diatribusikan ke user kasir tenant yang sah.
+    let Some(tenant_user_id) = crate::db::get_tenant_user_id(&state.pool, tenant_id)
+        .await
+        .map_err(internal_error)?
+    else {
+        return Err(unauthorized(
+            "Akun kasir tenant tidak ditemukan atau tidak aktif. Silakan login ulang.",
+        ));
+    };
+
     let client_ip =
         crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
 
-    let payout_row: Option<(i64, String, i32, String, bool)> = sqlx::query_as(
+    let payout_row: Option<(i64, String, i32, Option<String>, bool)> = sqlx::query_as(
         r#"
         SELECT id,
                status::text AS status,
                amount,
-               COALESCE(receipt_no, '') AS receipt_no,
+               receipt_no,
                (created_at <= now() - interval '15 minutes') AS expired
         FROM payouts
         WHERE id = $1 AND tenant_id = $2
@@ -842,7 +848,7 @@ pub async fn handle_payout_confirm(
     .await
     .map_err(internal_error)?;
 
-    let Some((_id, status, amount, receipt_no, expired)) = payout_row else {
+    let Some((_id, status, amount, existing_receipt_no, expired)) = payout_row else {
         return Err(not_found("Payout tidak ditemukan untuk tenant ini."));
     };
 
@@ -857,12 +863,35 @@ pub async fn handle_payout_confirm(
         ));
     }
 
+    // Nomor kuitansi baru diterbitkan SAAT KONFIRMASI. Karena berada di transaksi
+    // yang sama dengan UPDATE di bawah, kegagalan/rollback tidak menghabiskan nomor.
+    // Payout pending baru selalu memiliki receipt_no NULL; bila ada data lama yang
+    // sudah terlanjur punya nomor, nomor itu dipertahankan (tidak memakai nomor baru).
+    let receipt_no = match existing_receipt_no {
+        Some(rn) if !rn.is_empty() => rn,
+        _ => {
+            let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+            let receipt_date = chrono::Utc::now().with_timezone(&wib).date_naive();
+            let receipt_seq: i32 = sqlx::query_scalar("SELECT next_payout_receipt_seq($1)")
+                .bind(receipt_date)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(internal_error)?;
+            format!("KW-{}-{:03}", receipt_date.format("%Y%m%d"), receipt_seq)
+        }
+    };
+
+    // Catatan: nama enum 'transferred' dipertahankan demi kompatibilitas data lama;
+    // status ini SETARA dengan 'confirmed' pada proposal (uang sudah diterima tenant).
     // Update bersyarat berbasis waktu database; rows_affected wajib tepat 1.
     let upd = sqlx::query(
         r#"
         UPDATE payouts
         SET status = 'transferred'::payout_status,
-            confirmed_at = now()
+            confirmed_at = now(),
+            tenant_confirmed_by = $3,
+            tenant_confirmed_at = now(),
+            receipt_no = $4
         WHERE id = $1
           AND tenant_id = $2
           AND status = 'pending'
@@ -871,6 +900,8 @@ pub async fn handle_payout_confirm(
     )
     .bind(payout_id)
     .bind(tenant_id)
+    .bind(tenant_user_id)
+    .bind(&receipt_no)
     .execute(&mut *tx)
     .await
     .map_err(internal_error)?;
@@ -904,11 +935,12 @@ pub async fn handle_payout_confirm(
 
     crate::db::write_audit_log_tx(
         &mut tx,
-        None,
+        Some(tenant_user_id),
         "PAYOUT_CONFIRM",
         None,
         serde_json::json!({
             "tenant_id": tenant_id,
+            "tenant_confirmed_by": tenant_user_id,
             "payout_id": payout_id,
             "settlement_id": settlement_id,
             "receipt_no": receipt_no,
@@ -947,6 +979,17 @@ pub async fn handle_payout_dispute(
             "Sesi tenant tidak sah atau kedaluwarsa. Silakan login ulang.",
         ));
     };
+
+    // Sanggahan juga diatribusikan ke user kasir tenant yang sah.
+    let Some(tenant_user_id) = crate::db::get_tenant_user_id(&state.pool, tenant_id)
+        .await
+        .map_err(internal_error)?
+    else {
+        return Err(unauthorized(
+            "Akun kasir tenant tidak ditemukan atau tidak aktif. Silakan login ulang.",
+        ));
+    };
+
     let client_ip =
         crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
@@ -960,11 +1003,11 @@ pub async fn handle_payout_dispute(
 
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
 
-    let payout_row: Option<(i64, String, String, i32)> = sqlx::query_as(
+    let payout_row: Option<(i64, String, Option<String>, i32)> = sqlx::query_as(
         r#"
         SELECT id,
                status::text AS status,
-               COALESCE(receipt_no, '') AS receipt_no,
+               receipt_no,
                amount
         FROM payouts
         WHERE id = $1 AND tenant_id = $2
@@ -991,7 +1034,9 @@ pub async fn handle_payout_dispute(
         r#"
         UPDATE payouts
         SET status = 'disputed'::payout_status,
-            dispute_reason = $3
+            dispute_reason = $3,
+            tenant_confirmed_by = $4,
+            tenant_confirmed_at = now()
         WHERE id = $1
           AND tenant_id = $2
           AND status = 'pending'
@@ -1000,6 +1045,7 @@ pub async fn handle_payout_dispute(
     .bind(payout_id)
     .bind(tenant_id)
     .bind(&reason)
+    .bind(tenant_user_id)
     .execute(&mut *tx)
     .await
     .map_err(internal_error)?;
@@ -1019,11 +1065,12 @@ pub async fn handle_payout_dispute(
 
     crate::db::write_audit_log_tx(
         &mut tx,
-        None,
+        Some(tenant_user_id),
         "PAYOUT_DISPUTE",
         None,
         serde_json::json!({
             "tenant_id": tenant_id,
+            "tenant_confirmed_by": tenant_user_id,
             "payout_id": payout_id,
             "settlement_id": settlement_id,
             "receipt_no": receipt_no,
@@ -1057,10 +1104,11 @@ pub async fn handle_payout_pending(
         ));
     };
 
-    let row: Option<(i64, String, i32, chrono::DateTime<chrono::Utc>, i64)> = sqlx::query_as(
+    let row: Option<(i64, Option<String>, i32, chrono::DateTime<chrono::Utc>, i64)> =
+        sqlx::query_as(
         r#"
         SELECT id,
-               COALESCE(receipt_no, '') AS receipt_no,
+               receipt_no,
                amount,
                created_at,
                GREATEST(

@@ -1096,21 +1096,20 @@ async fn test_c4_7_receipt_no_format_and_strict_date_parsing(
 
     let claim_res = claim_payout(&pool, tenant_id, claim_date, finance_user_id, now_wib).await?;
 
-    let today_wib = now_wib.date_naive();
-    let expected_prefix = format!("KW-{}-", today_wib.format("%Y%m%d"));
+    // Nomor kuitansi TIDAK lagi diterbitkan saat klaim; baru terbit saat konfirmasi tenant.
     assert!(
-        claim_res.receipt_no.starts_with(&expected_prefix),
-        "receipt_no harus berawalan {} tetapi: {}",
-        expected_prefix,
-        claim_res.receipt_no
+        claim_res.receipt_no.is_none(),
+        "Payout pending tidak boleh memiliki receipt_no; nomor baru terbit saat konfirmasi"
     );
-    let seq_str = claim_res
-        .receipt_no
-        .strip_prefix(&expected_prefix)
-        .expect("prefix receipt_no harus valid");
-    assert_eq!(seq_str.len(), 3, "Nomor urut harus 3 digit (XXX)");
-    let seq_num: u32 = seq_str.parse().expect("Nomor urut harus numerik");
-    assert!(seq_num >= 1, "Nomor urut dimulai dari 001");
+    let stored_receipt: Option<String> =
+        sqlx::query_scalar("SELECT receipt_no FROM payouts WHERE id = $1")
+            .bind(claim_res.payout_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        stored_receipt.is_none(),
+        "payouts.receipt_no harus NULL selama pending"
+    );
 
     let payout_status: String =
         sqlx::query_scalar("SELECT status::text FROM payouts WHERE id = $1")
@@ -2811,11 +2810,18 @@ async fn test_0008_reclaim_after_payout_cancelled() -> Result<(), Box<dyn std::e
         .execute(&pool)
         .await?;
 
+    // Payout pending tidak boleh memegang nomor kuitansi (baru terbit saat konfirmasi),
+    // sehingga payout yang dibatalkan tidak menghabiskan nomor urut.
+    assert!(
+        first.receipt_no.is_none(),
+        "Payout pending tidak boleh memiliki receipt_no"
+    );
+
     // Klaim ulang harus berhasil untuk voucher yang masih ter-link ke settlement ready.
     let second = claim_payout(&pool, tenant_id, yesterday, finance_user_id, now_wib).await?;
-    assert_ne!(
-        first.receipt_no, second.receipt_no,
-        "Klaim ulang harus menghasilkan receipt baru"
+    assert!(
+        second.receipt_no.is_none(),
+        "Klaim ulang (pending) juga tidak boleh memiliki receipt_no"
     );
     assert_eq!(second.count, first.count, "Jumlah voucher harus sama");
     assert_eq!(second.amount, first.amount, "Nominal harus sama");
@@ -2931,6 +2937,29 @@ async fn test_payout_confirm_dispute_pending_endpoints() -> Result<(), Box<dyn s
         "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'PD', 'Owner D', 'BCA', '444', true) RETURNING id",
     )
     .bind(format!("Stan Payout D {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    // User kasir tenant diperlukan untuk atribusi bukti konfirmasi/dispute.
+    let tenant_user_a: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, display_name, password_hash, role, tenant_id) VALUES ($1, 'Kasir PA', 'dummy', 'tenant', $2) RETURNING id",
+    )
+    .bind(format!("cashier_pa_{}", uid))
+    .bind(tenant_a)
+    .fetch_one(&pool)
+    .await?;
+    let tenant_user_b: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, display_name, password_hash, role, tenant_id) VALUES ($1, 'Kasir PB', 'dummy', 'tenant', $2) RETURNING id",
+    )
+    .bind(format!("cashier_pb_{}", uid))
+    .bind(tenant_b)
+    .fetch_one(&pool)
+    .await?;
+    let tenant_user_c: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, display_name, password_hash, role, tenant_id) VALUES ($1, 'Kasir PC', 'dummy', 'tenant', $2) RETURNING id",
+    )
+    .bind(format!("cashier_pc_{}", uid))
+    .bind(tenant_c)
     .fetch_one(&pool)
     .await?;
 
@@ -3178,9 +3207,11 @@ async fn test_payout_confirm_dispute_pending_endpoints() -> Result<(), Box<dyn s
         "Voucher harus tetap ter-link ke settlement setelah dispute"
     );
 
-    // Klaim ulang setelah dispute berhasil dengan receipt baru dan jumlah sama.
+    // Klaim ulang setelah dispute berhasil dengan jumlah sama; keduanya masih pending
+    // sehingga belum memegang nomor kuitansi.
     let reclaim = claim_payout(&pool, tenant_d, yesterday, finance_user_id, now_wib).await?;
-    assert_ne!(reclaim.receipt_no, claim_d.receipt_no);
+    assert!(claim_d.receipt_no.is_none());
+    assert!(reclaim.receipt_no.is_none());
     assert_eq!(reclaim.amount, claim_d.amount);
     assert_eq!(reclaim.count, claim_d.count);
 
@@ -3209,7 +3240,13 @@ async fn test_payout_confirm_dispute_pending_endpoints() -> Result<(), Box<dyn s
         .execute(&pool)
         .await;
     let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
-        .bind(&[cashier_d, finance_user_id])
+        .bind(&[
+            cashier_d,
+            finance_user_id,
+            tenant_user_a,
+            tenant_user_b,
+            tenant_user_c,
+        ])
         .execute(&pool)
         .await;
     let _ = sqlx::query("DELETE FROM staff WHERE id = $1")
@@ -3228,6 +3265,314 @@ async fn test_payout_confirm_dispute_pending_endpoints() -> Result<(), Box<dyn s
 // Close-day: settlement per tenant, idempotent, tidak menyentuh settlement
 // paid/punya payout, serta claim_payout tetap berhasil setelah close-day.
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// Nomor kuitansi hanya diterbitkan saat konfirmasi: payout batal/disanggah tidak
+// menghabiskan nomor, dua konfirmasi berurutan rapat (-001, -002), dan audit
+// PAYOUT_CONFIRM mencatat user kasir tenant (bukan NULL).
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_payout_receipt_sequence_only_on_confirm_and_audit_user_id(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::routing::post;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::finance;
+    use voucher_kantin_backend::AppState;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let now_wib = Utc::now().with_timezone(&wib);
+    let today_wib = now_wib.date_naive();
+    let yesterday = today_wib - chrono::Duration::days(1);
+
+    // Reset counter tanggal WIB hari ini agar urutan -001, -002, ... deterministik.
+    sqlx::query("DELETE FROM payout_receipt_counters WHERE business_date = $1")
+        .bind(today_wib)
+        .execute(&pool)
+        .await?;
+
+    let finance_user_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO users (microsoft_oid, display_name, role)
+        VALUES (gen_random_uuid(), 'Finance Receipt Seq', 'finance')
+        RETURNING id
+        "#,
+    )
+    .fetch_one(&pool)
+    .await?;
+
+    let mut tenant_ids: Vec<i64> = Vec::new();
+    let mut tenant_users: Vec<i64> = Vec::new();
+    let mut staff_ids: Vec<i64> = Vec::new();
+    let mut voucher_ids: Vec<i64> = Vec::new();
+
+    for i in 0..4 {
+        let tenant_id: i64 = sqlx::query_scalar(
+            "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'RS', 'Owner RS', 'BCA', '999', true) RETURNING id",
+        )
+        .bind(format!("Stan Receipt {}-{}", i, uid))
+        .fetch_one(&pool)
+        .await?;
+
+        let tenant_user_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, display_name, password_hash, role, tenant_id) VALUES ($1, 'Kasir RS', 'dummy', 'tenant', $2) RETURNING id",
+        )
+        .bind(format!("cashier_rs_{}_{}", i, uid))
+        .bind(tenant_id)
+        .fetch_one(&pool)
+        .await?;
+
+        let staff_id: i64 = sqlx::query_scalar(
+            "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'Staff RS', $2, 'IT', true) RETURNING id",
+        )
+        .bind(format!("RS-{}-{}", i, uid))
+        .bind(format!("staff_rs_{}_{}@upitra.ac.id", i, uid))
+        .fetch_one(&pool)
+        .await?;
+
+        let token_hash = crypto::hash_token(&format!("rs_tok_{}_{}", i, uid));
+        let short_hash = crypto::hash_token(&format!("rs_sc_{}_{}", i, uid));
+        let voucher_id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status, used_by_tenant_id, scanned_by_user_id, used_at)
+            VALUES ($1, $2, 5000, $3, $4, now() - interval '2 days', now() - interval '1 day', 'used', $5, $6, now() - interval '1 day')
+            RETURNING id
+            "#,
+        )
+        .bind(staff_id)
+        .bind(yesterday)
+        .bind(&token_hash)
+        .bind(&short_hash)
+        .bind(tenant_id)
+        .bind(tenant_user_id)
+        .fetch_one(&pool)
+        .await?;
+
+        tenant_ids.push(tenant_id);
+        tenant_users.push(tenant_user_id);
+        staff_ids.push(staff_id);
+        voucher_ids.push(voucher_id);
+    }
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_short_code: RateLimiter::new(10, 60),
+        rate_limiter_pair: RateLimiter::new(8, 60),
+        rate_limiter_login: RateLimiter::new(5, 60),
+    });
+
+    let app = axum::Router::new()
+        .route(
+            "/api/payout/:id/confirm",
+            post(finance::handle_payout_confirm),
+        )
+        .route(
+            "/api/payout/:id/dispute",
+            post(finance::handle_payout_dispute),
+        )
+        .route(
+            "/api/finance/payouts/:id/cancel",
+            post(finance::handle_finance_payout_cancel),
+        )
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{}", addr);
+    let client = reqwest::Client::new();
+
+    let exp = Utc::now().timestamp() + 3600;
+    let now_unix = Utc::now().timestamp();
+    let tenant_cookie = |tenant_id: i64| -> String {
+        format!(
+            "tenant_sess={}",
+            crypto::encode_tenant_session(
+                &cfg.qr_key,
+                &crypto::TenantSession {
+                    tenant_id,
+                    version: 1,
+                },
+                exp,
+            )
+        )
+    };
+    let finance_cookie = format!(
+        "finance_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: finance_user_id,
+                display_name: "Finance Receipt Seq".to_string(),
+                role: "finance".to_string(),
+                session_version: 1,
+            },
+            now_unix + 900,
+            now_unix + 28_800,
+        )
+    );
+
+    let expected_receipt = |seq: u32| format!("KW-{}-{:03}", today_wib.format("%Y%m%d"), seq);
+
+    async fn confirm(
+        client: &reqwest::Client,
+        base: &str,
+        cookie: &str,
+        payout_id: i64,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let res = client
+            .post(format!("{}/api/payout/{}/confirm", base, payout_id))
+            .header("Cookie", cookie)
+            .send()
+            .await?;
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        Ok(res.json().await?)
+    }
+
+    // 1 & 2. Dua konfirmasi berurutan -> -001 lalu -002 (tanpa loncat).
+    let c1 = claim_payout(&pool, tenant_ids[0], yesterday, finance_user_id, now_wib).await?;
+    assert!(
+        c1.receipt_no.is_none(),
+        "payout pending tidak boleh memiliki receipt_no"
+    );
+    let j1 = confirm(&client, &base, &tenant_cookie(tenant_ids[0]), c1.payout_id).await?;
+    let receipt_1 = expected_receipt(1);
+    assert_eq!(j1["receiptNo"].as_str(), Some(receipt_1.as_str()));
+    assert_eq!(j1["status"].as_str(), Some("transferred"));
+
+    let c2 = claim_payout(&pool, tenant_ids[1], yesterday, finance_user_id, now_wib).await?;
+    assert!(c2.receipt_no.is_none());
+    let j2 = confirm(&client, &base, &tenant_cookie(tenant_ids[1]), c2.payout_id).await?;
+    let receipt_2 = expected_receipt(2);
+    assert_eq!(j2["receiptNo"].as_str(), Some(receipt_2.as_str()));
+
+    // Bukti konfirmasi: tenant_confirmed_by = user kasir tenant & audit user_id terisi.
+    let (stored_receipt, stored_by, stored_at): (
+        Option<String>,
+        Option<i64>,
+        Option<DateTime<Utc>>,
+    ) = sqlx::query_as(
+        "SELECT receipt_no, tenant_confirmed_by, tenant_confirmed_at FROM payouts WHERE id = $1",
+    )
+    .bind(c1.payout_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(stored_receipt, Some(receipt_1.clone()));
+    assert_eq!(stored_by, Some(tenant_users[0]));
+    assert!(stored_at.is_some(), "tenant_confirmed_at harus terisi");
+
+    let (audit_user, audit_receipt): (Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT user_id, detail->>'receipt_no' FROM audit_log WHERE action = 'PAYOUT_CONFIRM' AND detail->>'payout_id' = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(c1.payout_id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        audit_user,
+        Some(tenant_users[0]),
+        "audit PayoutConfirm harus mencatat user kasir tenant, bukan NULL"
+    );
+    assert_eq!(audit_receipt, Some(receipt_1.clone()));
+
+    // 3. Dispute tidak menghabiskan nomor kuitansi.
+    let c3_awal = claim_payout(&pool, tenant_ids[2], yesterday, finance_user_id, now_wib).await?;
+    assert!(c3_awal.receipt_no.is_none());
+    let res_dispute = client
+        .post(format!("{}/api/payout/{}/dispute", base, c3_awal.payout_id))
+        .header("Cookie", tenant_cookie(tenant_ids[2]))
+        .json(&serde_json::json!({ "reason": "uji urutan kuitansi" }))
+        .send()
+        .await?;
+    assert_eq!(res_dispute.status(), reqwest::StatusCode::OK);
+    let receipt_after_dispute: Option<String> =
+        sqlx::query_scalar("SELECT receipt_no FROM payouts WHERE id = $1")
+            .bind(c3_awal.payout_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        receipt_after_dispute.is_none(),
+        "payout disanggah tidak boleh memegang nomor kuitansi"
+    );
+
+    let c3 = claim_payout(&pool, tenant_ids[2], yesterday, finance_user_id, now_wib).await?;
+    assert!(c3.receipt_no.is_none());
+    let j3 = confirm(&client, &base, &tenant_cookie(tenant_ids[2]), c3.payout_id).await?;
+    let receipt_3 = expected_receipt(3);
+    assert_eq!(
+        j3["receiptNo"].as_str(),
+        Some(receipt_3.as_str()),
+        "dispute tidak boleh melompati nomor (harus -003)"
+    );
+
+    // 4. Pembatalan manual juga tidak menghabiskan nomor kuitansi.
+    let c4_awal = claim_payout(&pool, tenant_ids[3], yesterday, finance_user_id, now_wib).await?;
+    assert!(c4_awal.receipt_no.is_none());
+    let res_cancel = client
+        .post(format!(
+            "{}/api/finance/payouts/{}/cancel",
+            base, c4_awal.payout_id
+        ))
+        .header("Cookie", &finance_cookie)
+        .json(&serde_json::json!({ "reason": "uji urutan kuitansi" }))
+        .send()
+        .await?;
+    assert_eq!(res_cancel.status(), reqwest::StatusCode::OK);
+    let receipt_after_cancel: Option<String> =
+        sqlx::query_scalar("SELECT receipt_no FROM payouts WHERE id = $1")
+            .bind(c4_awal.payout_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        receipt_after_cancel.is_none(),
+        "payout dibatalkan tidak boleh memegang nomor kuitansi"
+    );
+
+    let c4 = claim_payout(&pool, tenant_ids[3], yesterday, finance_user_id, now_wib).await?;
+    assert!(c4.receipt_no.is_none());
+    let j4 = confirm(&client, &base, &tenant_cookie(tenant_ids[3]), c4.payout_id).await?;
+    let receipt_4 = expected_receipt(4);
+    assert_eq!(
+        j4["receiptNo"].as_str(),
+        Some(receipt_4.as_str()),
+        "pembatalan tidak boleh melompati nomor (harus -004)"
+    );
+
+    srv.abort();
+
+    // Cleanup
+    let _ = sqlx::query("DELETE FROM vouchers WHERE id = ANY($1)")
+        .bind(&voucher_ids)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM settlements WHERE tenant_id = ANY($1)")
+        .bind(&tenant_ids)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = ANY($1)")
+        .bind(&tenant_ids)
+        .execute(&pool)
+        .await;
+    let mut user_ids = tenant_users.clone();
+    user_ids.push(finance_user_id);
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(&user_ids)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = ANY($1)")
+        .bind(&staff_ids)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = ANY($1)")
+        .bind(&tenant_ids)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_close_day_settlements_idempotent_protected_and_claimable(
@@ -5703,7 +6048,10 @@ async fn test_finance_payouts_reports_latest_server_status(
     let row1 = find_tenant_row(&res1);
     assert_eq!(row1["payoutStatus"], "pending");
     assert_eq!(row1["transferred"], false);
-    assert!(row1["receiptNo"].as_str().unwrap_or("").starts_with("KW-"));
+    assert!(
+        row1["receiptNo"].is_null(),
+        "Payout pending tidak boleh memiliki nomor kuitansi (baru terbit saat konfirmasi)"
+    );
 
     // 3. Tenant dispute -> payoutStatus = "disputed", disputeReason terisi
     client
@@ -5781,6 +6129,10 @@ async fn test_finance_payouts_reports_latest_server_status(
     let row4 = find_tenant_row(&res4);
     assert_eq!(row4["payoutStatus"], "transferred");
     assert_eq!(row4["transferred"], true);
+    assert!(
+        row4["receiptNo"].as_str().unwrap_or("").starts_with("KW-"),
+        "Nomor kuitansi harus terbit setelah konfirmasi tenant"
+    );
 
     srv.abort();
 

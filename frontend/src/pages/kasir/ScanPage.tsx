@@ -257,7 +257,7 @@ export default function ScanPage() {
   const [disputeReason, setDisputeReason] = useState('')
   const [payoutResult, setPayoutResult] = useState<{
     status: 'confirmed' | 'disputed'
-    receiptNo: string
+    receiptNo: string | null
     amount: number
   } | null>(null)
   const [remainingSeconds, setRemainingSeconds] = useState(0)
@@ -1153,7 +1153,7 @@ export default function ScanPage() {
                   <div className="flex justify-between gap-2 text-xs">
                     <span className="text-ink-secondary">Nomor Kuitansi</span>
                     <span className="font-mono font-bold text-ink break-all text-right">
-                      {payoutPending.receipt_no || '-'}
+                      {payoutPending.receipt_no || 'menunggu konfirmasi'}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2 text-xs">
@@ -1185,7 +1185,7 @@ export default function ScanPage() {
 
                 <div className="bg-blue-50/70 border border-blue-100 rounded-xl p-3 text-[11px] text-blue-900">
                   Periksa kembali: kuitansi{' '}
-                  <span className="font-mono font-bold">{payoutPending.receipt_no || '-'}</span>{' '}
+                  <span className="font-mono font-bold">{payoutPending.receipt_no || 'menunggu konfirmasi'}</span>{' '}
                   dengan nominal{' '}
                   <span className="font-bold">Rp{payoutPending.amount.toLocaleString('id')}</span>.
                 </div>
