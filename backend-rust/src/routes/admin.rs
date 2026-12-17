@@ -841,10 +841,8 @@ pub async fn void_voucher_at(
 
     let row = sqlx::query(
         r#"
-        SELECT v.id, v.status::text AS status, v.voucher_date,
-               (s.payout_id IS NOT NULL) AS has_payout
+        SELECT v.id, v.status::text AS status, v.voucher_date, v.settlement_id
         FROM vouchers v
-        LEFT JOIN settlements s ON s.id = v.settlement_id
         WHERE v.id = $1
         FOR UPDATE OF v
         "#,
@@ -895,7 +893,19 @@ pub async fn void_voucher_at(
         ));
     }
 
-    let has_payout: bool = row.get("has_payout");
+    let settlement_id: Option<i64> = row.get("settlement_id");
+    let has_payout = match settlement_id {
+        Some(sid) => sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT payout_id FROM settlements WHERE id = $1 FOR UPDATE",
+        )
+        .bind(sid)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?
+        .flatten()
+        .is_some(),
+        None => false,
+    };
     if has_payout {
         return Err(void_api_err(
             StatusCode::CONFLICT,

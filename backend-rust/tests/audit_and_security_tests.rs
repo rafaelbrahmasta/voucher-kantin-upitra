@@ -10611,3 +10611,124 @@ async fn test_voucher_void_rescan_result_void_and_excluded_from_today_total(
         .await;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_voucher_void_and_claim_payout_race_window(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let date = today_wib_date();
+
+    for minute in 1..=4 {
+        let uid = unique_id();
+        let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+            setup_void_fixture(&pool, uid).await?;
+        let (voucher_id, _) = insert_used_voucher(
+            &pool,
+            staff_id,
+            tenant_id,
+            cashier_id,
+            date,
+            format!("void_race_{}_{}", uid, minute),
+            5000,
+        )
+        .await?;
+
+        let now = wib_at(date, 16, minute);
+        let (void_res, claim_res) = tokio::join!(
+            voucher_kantin_backend::routes::admin::void_voucher_at(
+                &pool,
+                voucher_id,
+                admin_id,
+                Some("127.0.0.1"),
+                "Salah input transaksi kasir",
+                now,
+            ),
+            claim_payout(&pool, tenant_id, date, finance_id, now),
+        );
+
+        let exactly_one_ok = void_res.is_ok() ^ claim_res.is_ok();
+        assert!(
+            exactly_one_ok,
+            "Pada {} WIB harus tepat satu operasi menang. void={:?}, claim={:?}",
+            now.time(),
+            void_res,
+            claim_res
+        );
+
+        let (voucher_status, voucher_settlement_id): (String, Option<i64>) = sqlx::query_as(
+            "SELECT status::text, settlement_id FROM vouchers WHERE id = $1",
+        )
+        .bind(voucher_id)
+        .fetch_one(&pool)
+        .await?;
+
+        let settlements: Vec<(i64, i32, i32, Option<i64>)> = sqlx::query_as(
+            "SELECT id, voucher_count, total_amount, payout_id FROM settlements WHERE tenant_id = $1 AND business_date = $2",
+        )
+        .bind(tenant_id)
+        .bind(date)
+        .fetch_all(&pool)
+        .await?;
+        let payouts: Vec<(i64, i32)> =
+            sqlx::query_as("SELECT id, amount FROM payouts WHERE tenant_id = $1")
+                .bind(tenant_id)
+                .fetch_all(&pool)
+                .await?;
+
+        for (settlement_id, voucher_count, total_amount, payout_id) in &settlements {
+            let (used_count, used_sum): (i64, i64) = sqlx::query_as(
+                "SELECT count(*), COALESCE(sum(amount), 0) FROM vouchers WHERE settlement_id = $1 AND status = 'used'",
+            )
+            .bind(settlement_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                used_count, *voucher_count as i64,
+                "voucher_count settlement harus sama dengan jumlah voucher used yang masuk settlement"
+            );
+            assert_eq!(
+                used_sum, *total_amount as i64,
+                "total_amount settlement harus sama dengan jumlah nominal voucher used"
+            );
+            assert!(
+                payout_id.is_some(),
+                "settlement yang tersimpan harus tertaut ke payout"
+            );
+        }
+
+        for (payout_id, payout_amount) in &payouts {
+            let (linked_count, linked_sum): (i64, i64) = sqlx::query_as(
+                "SELECT count(*), COALESCE(sum(total_amount), 0) FROM settlements WHERE payout_id = $1",
+            )
+            .bind(payout_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(linked_count, 1);
+            assert_eq!(linked_sum, *payout_amount as i64);
+        }
+        assert_eq!(
+            payouts.len(),
+            settlements.iter().filter(|s| s.3.is_some()).count(),
+            "jumlah payout harus sama dengan jumlah settlement yang memiliki payout"
+        );
+
+        if void_res.is_ok() {
+            assert_eq!(voucher_status, "void");
+            assert!(voucher_settlement_id.is_none());
+            assert!(payouts.is_empty());
+            assert!(settlements.is_empty());
+        } else {
+            let claim = claim_res.expect("klaim harus menang saat void gagal");
+            assert_eq!(voucher_status, "used");
+            assert_eq!(voucher_settlement_id, Some(claim.settlement_id));
+            assert_eq!(payouts, vec![(claim.payout_id, 5000)]);
+            assert_eq!(settlements.len(), 1);
+            assert_eq!(settlements[0], (claim.settlement_id, 1, 5000, Some(claim.payout_id)));
+        }
+
+        cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    }
+
+    Ok(())
+}
