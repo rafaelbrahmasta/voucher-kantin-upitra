@@ -4365,6 +4365,575 @@ async fn test_cancel_stale_payouts_race_with_confirm_single_winner(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Claim baru otomatis membatalkan payout pending basi (>15 menit) milik tenant
+// yang sama, melepaskan settlement, dan menulis audit PAYOUT_CANCEL_STALE.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_claim_payout_cancels_stale_pending_and_logs_audit(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let business_date = NaiveDate::from_ymd_opt(2019, 8, 1).unwrap();
+
+    let finance_user_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO users (microsoft_oid, display_name, role)
+        VALUES (gen_random_uuid(), 'Finance Stale Claim', 'finance')
+        RETURNING id
+        "#,
+    )
+    .fetch_one(&pool)
+    .await?;
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'SC-S', 'Owner SC', 'BCA', '111', true) RETURNING id",
+    )
+    .bind(format!("Stan Stale Claim {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let cashier_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, tenant_id, username, password_hash, display_name, is_active) VALUES ('tenant'::user_role, $1, $2, 'x', 'Kasir SC', true) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(format!("kasir_sc_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'Staff SC', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("SC-{}", uid))
+    .bind(format!("sc_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let stale_payout_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at) VALUES (NULL, $1, 5000, 'pending'::payout_status, $2, now() - interval '20 minutes') RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let settlement_id: i64 = sqlx::query_scalar(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, $2, 1, 5000, 'ready'::settlement_status, $3) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(business_date)
+    .bind(stale_payout_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let voucher_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status, used_by_tenant_id, scanned_by_user_id, used_at, settlement_id)
+        VALUES ($1, $2, 5000, $3, $4, now() - interval '2 days', now() - interval '1 day', 'used', $5, $6, now() - interval '1 day', $7)
+        RETURNING id
+        "#,
+    )
+    .bind(staff_id)
+    .bind(business_date)
+    .bind(crypto::hash_token(&format!("sc_stale_{}_token", uid)))
+    .bind(crypto::hash_token(&format!("sc_stale_{}_short", uid)))
+    .bind(tenant_id)
+    .bind(cashier_id)
+    .bind(settlement_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let claim = claim_payout(
+        &pool,
+        tenant_id,
+        business_date,
+        finance_user_id,
+        Utc::now().with_timezone(&wib),
+    )
+    .await?;
+
+    assert_eq!(claim.settlement_id, settlement_id);
+    assert_eq!(claim.count, 1);
+    assert_eq!(claim.amount, 5000);
+    assert_ne!(claim.payout_id, stale_payout_id);
+
+    let (old_status, old_reason): (String, Option<String>) =
+        sqlx::query_as("SELECT status::text, cancelled_reason FROM payouts WHERE id = $1")
+            .bind(stale_payout_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(old_status, "cancelled");
+    assert_eq!(
+        old_reason.as_deref(),
+        Some("Kedaluwarsa otomatis saat klaim baru")
+    );
+
+    let new_status: String = sqlx::query_scalar("SELECT status::text FROM payouts WHERE id = $1")
+        .bind(claim.payout_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(new_status, "pending");
+
+    let (settlement_status, settlement_payout): (String, Option<i64>) =
+        sqlx::query_as("SELECT status::text, payout_id FROM settlements WHERE id = $1")
+            .bind(settlement_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(settlement_status, "ready");
+    assert_eq!(settlement_payout, Some(claim.payout_id));
+
+    let voucher_settlement: Option<i64> =
+        sqlx::query_scalar("SELECT settlement_id FROM vouchers WHERE id = $1")
+            .bind(voucher_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(voucher_settlement, Some(settlement_id));
+
+    let audit_payout_id: Option<String> = sqlx::query_scalar(
+        "SELECT detail->'payouts'->0->>'payout_id' FROM audit_log WHERE action = 'PAYOUT_CANCEL_STALE' AND user_id = $1 AND detail->>'tenant_id' = $2 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(finance_user_id)
+    .bind(tenant_id.to_string())
+    .fetch_optional(&pool)
+    .await?;
+    assert_eq!(
+        audit_payout_id,
+        Some(stale_payout_id.to_string()),
+        "Audit PAYOUT_CANCEL_STALE harus mencatat payout basi yang dibatalkan"
+    );
+
+    let _ = sqlx::query(
+        "DELETE FROM audit_log WHERE action = 'PAYOUT_CANCEL_STALE' AND user_id = $1",
+    )
+    .bind(finance_user_id)
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM vouchers WHERE id = $1")
+        .bind(voucher_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM settlements WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(&[finance_user_id, cashier_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = $1")
+        .bind(staff_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Payout pending segar (<15 menit) tetap memblokir klaim baru dengan 409.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_claim_payout_fresh_pending_still_blocks_409(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let business_date = NaiveDate::from_ymd_opt(2019, 8, 2).unwrap();
+
+    let finance_user_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO users (microsoft_oid, display_name, role)
+        VALUES (gen_random_uuid(), 'Finance Fresh Claim', 'finance')
+        RETURNING id
+        "#,
+    )
+    .fetch_one(&pool)
+    .await?;
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'SC-F', 'Owner FC', 'BCA', '222', true) RETURNING id",
+    )
+    .bind(format!("Stan Fresh Claim {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let cashier_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, tenant_id, username, password_hash, display_name, is_active) VALUES ('tenant'::user_role, $1, $2, 'x', 'Kasir FC', true) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(format!("kasir_fc_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'Staff FC', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("FC-{}", uid))
+    .bind(format!("fc_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let fresh_payout_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at) VALUES (NULL, $1, 5000, 'pending'::payout_status, $2, now() - interval '5 minutes') RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let settlement_id: i64 = sqlx::query_scalar(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, $2, 1, 5000, 'ready'::settlement_status, $3) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(business_date)
+    .bind(fresh_payout_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let voucher_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status, used_by_tenant_id, scanned_by_user_id, used_at, settlement_id)
+        VALUES ($1, $2, 5000, $3, $4, now() - interval '2 days', now() - interval '1 day', 'used', $5, $6, now() - interval '1 day', $7)
+        RETURNING id
+        "#,
+    )
+    .bind(staff_id)
+    .bind(business_date)
+    .bind(crypto::hash_token(&format!("sc_fresh_{}_token", uid)))
+    .bind(crypto::hash_token(&format!("sc_fresh_{}_short", uid)))
+    .bind(tenant_id)
+    .bind(cashier_id)
+    .bind(settlement_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let res = claim_payout(
+        &pool,
+        tenant_id,
+        business_date,
+        finance_user_id,
+        Utc::now().with_timezone(&wib),
+    )
+    .await;
+    match res {
+        Err(ClaimError::Conflict(_)) => {}
+        other => panic!("Klaim harus ditolak 409 Conflict, tapi hasil: {:?}", other),
+    }
+
+    let (fresh_status, fresh_reason): (String, Option<String>) =
+        sqlx::query_as("SELECT status::text, cancelled_reason FROM payouts WHERE id = $1")
+            .bind(fresh_payout_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(fresh_status, "pending");
+    assert!(fresh_reason.is_none());
+
+    let payout_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM payouts WHERE tenant_id = $1")
+            .bind(tenant_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(payout_count, 1, "Tidak boleh ada payout baru saat diblokir");
+
+    let settlement_payout: Option<i64> =
+        sqlx::query_scalar("SELECT payout_id FROM settlements WHERE id = $1")
+            .bind(settlement_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(settlement_payout, Some(fresh_payout_id));
+
+    let stale_audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'PAYOUT_CANCEL_STALE' AND detail->>'tenant_id' = $1",
+    )
+    .bind(tenant_id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(stale_audit_count, 0);
+
+    let _ = sqlx::query("DELETE FROM vouchers WHERE id = $1")
+        .bind(voucher_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM settlements WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(&[finance_user_id, cashier_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = $1")
+        .bind(staff_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Pemisahan tugas: admin mendapat 403 pada claim & cancel, finance berhasil.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_finance_payout_endpoints_reject_admin_403_and_allow_finance(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::post;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::{auth, finance};
+    use voucher_kantin_backend::AppState;
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+    let business_date = NaiveDate::from_ymd_opt(2019, 8, 3).unwrap();
+    let business_date_str = business_date.format("%Y-%m-%d").to_string();
+
+    let finance_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Finance SoD', true) RETURNING id",
+    )
+    .bind(format!("fin_sod_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let admin_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin SoD', true) RETURNING id",
+    )
+    .bind(format!("adm_sod_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'SOD', 'Owner SoD', 'BCA', '333', true) RETURNING id",
+    )
+    .bind(format!("Stan SoD {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let cashier_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, tenant_id, username, password_hash, display_name, is_active) VALUES ('tenant'::user_role, $1, $2, 'x', 'Kasir SoD', true) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(format!("kasir_sod_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'Staff SoD', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("SOD-{}", uid))
+    .bind(format!("sod_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let pending_payout_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at) VALUES (NULL, $1, 5000, 'pending'::payout_status, $2, now()) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let settlement_id: i64 = sqlx::query_scalar(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, $2, 1, 5000, 'ready'::settlement_status, $3) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(business_date)
+    .bind(pending_payout_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let voucher_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status, used_by_tenant_id, scanned_by_user_id, used_at, settlement_id)
+        VALUES ($1, $2, 5000, $3, $4, now() - interval '2 days', now() - interval '1 day', 'used', $5, $6, now() - interval '1 day', $7)
+        RETURNING id
+        "#,
+    )
+    .bind(staff_id)
+    .bind(business_date)
+    .bind(crypto::hash_token(&format!("sod_{}_token", uid)))
+    .bind(crypto::hash_token(&format!("sod_{}_short", uid)))
+    .bind(tenant_id)
+    .bind(cashier_id)
+    .bind(settlement_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(30, 60),
+        rate_limiter_short_code: RateLimiter::new(30, 60),
+        rate_limiter_pair: RateLimiter::new(30, 60),
+        rate_limiter_login: RateLimiter::new(30, 60),
+    });
+
+    let finance_routes = axum::Router::new()
+        .route("/payouts/claim", post(finance::handle_finance_payout_claim))
+        .route(
+            "/payouts/:id/cancel",
+            post(finance::handle_finance_payout_cancel),
+        )
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::finance_auth_middleware,
+        ));
+    let app = axum::Router::new()
+        .nest("/api/finance", finance_routes)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let now_unix = Utc::now().timestamp();
+    let finance_cookie = format!(
+        "finance_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: finance_user_id,
+                display_name: "Finance SoD".to_string(),
+                role: "finance".to_string(),
+                session_version: 1,
+            },
+            now_unix + 900,
+            now_unix + 3600,
+        )
+    );
+    let admin_cookie = format!(
+        "admin_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: admin_user_id,
+                display_name: "Admin SoD".to_string(),
+                role: "admin".to_string(),
+                session_version: 1,
+            },
+            now_unix + 900,
+            now_unix + 3600,
+        )
+    );
+
+    let client = reqwest::Client::new();
+
+    // Admin: cancel -> 403
+    let r_admin_cancel = client
+        .post(format!(
+            "http://{}/api/finance/payouts/{}/cancel",
+            addr, pending_payout_id
+        ))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .json(&serde_json::json!({ "reason": "Admin tidak berwenang" }))
+        .send()
+        .await?;
+    assert_eq!(r_admin_cancel.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Admin: claim -> 403
+    let r_admin_claim = client
+        .post(format!("http://{}/api/finance/payouts/claim", addr))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .json(&serde_json::json!({ "tenantId": tenant_id, "date": business_date_str }))
+        .send()
+        .await?;
+    assert_eq!(r_admin_claim.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let still_pending: String =
+        sqlx::query_scalar("SELECT status::text FROM payouts WHERE id = $1")
+            .bind(pending_payout_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(still_pending, "pending");
+
+    // Finance: cancel -> 200
+    let r_fin_cancel = client
+        .post(format!(
+            "http://{}/api/finance/payouts/{}/cancel",
+            addr, pending_payout_id
+        ))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .json(&serde_json::json!({ "reason": "Dibatalkan Biro Keuangan" }))
+        .send()
+        .await?;
+    assert_eq!(r_fin_cancel.status(), reqwest::StatusCode::OK);
+
+    // Finance: claim -> 200 (settlement yang dilepas dapat diklaim ulang)
+    let r_fin_claim = client
+        .post(format!("http://{}/api/finance/payouts/claim", addr))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .json(&serde_json::json!({ "tenantId": tenant_id, "date": business_date_str }))
+        .send()
+        .await?;
+    assert_eq!(r_fin_claim.status(), reqwest::StatusCode::OK);
+    let claim_json: serde_json::Value = r_fin_claim.json().await?;
+    assert_eq!(claim_json["ok"], true);
+    assert!(claim_json["payoutId"].as_i64().is_some());
+
+    let (settlement_payout, payout_status): (Option<i64>, String) = sqlx::query_as(
+        "SELECT s.payout_id, p.status::text FROM settlements s JOIN payouts p ON p.id = s.payout_id WHERE s.id = $1",
+    )
+    .bind(settlement_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(settlement_payout, claim_json["payoutId"].as_i64());
+    assert_eq!(payout_status, "pending");
+
+    srv.abort();
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = ANY($1)")
+        .bind(&[finance_user_id, admin_user_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM vouchers WHERE id = $1")
+        .bind(voucher_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM settlements WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(&[finance_user_id, admin_user_id, cashier_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = $1")
+        .bind(staff_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Fase 2 - Item 1: Lockout akun login (5 gagal -> kunci 15 menit, reset saat
 // sukses, pesan tetap generik, counter tidak bertambah saat terkunci, reset ke
@@ -6881,13 +7450,14 @@ async fn test_finance_payout_cancel_manual_rules() -> Result<(), Box<dyn std::er
             "http://{}/api/finance/payouts/{}/cancel",
             addr, pending_payout_id
         ))
-        .header(reqwest::header::COOKIE, &admin_cookie)
+        .header(reqwest::header::COOKIE, &finance_cookie)
         .json(&serde_json::json!({ "reason": "Ulang batal" }))
         .send()
         .await?;
     assert_eq!(r_already_cancelled.status(), reqwest::StatusCode::CONFLICT);
 
-    // 6. Admin juga boleh membatalkan payout pending lain (karena sebelumnya sudah dibatalkan, index unique pending bebas lagi)
+    // 6. Admin tidak boleh membatalkan payout (hanya Biro Keuangan) -> 403;
+    //    finance tetap dapat membatalkan payout pending lain.
     let pending_payout_id_2: i64 = sqlx::query_scalar(
         "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by) VALUES ($1, $2, 15000, 'pending'::payout_status, $3) RETURNING id",
     )
@@ -6897,7 +7467,7 @@ async fn test_finance_payout_cancel_manual_rules() -> Result<(), Box<dyn std::er
     .fetch_one(&pool)
     .await?;
 
-    let r_adm_ok = client
+    let r_adm_forbidden = client
         .post(format!(
             "http://{}/api/finance/payouts/{}/cancel",
             addr, pending_payout_id_2
@@ -6906,7 +7476,18 @@ async fn test_finance_payout_cancel_manual_rules() -> Result<(), Box<dyn std::er
         .json(&serde_json::json!({ "reason": "Dibatalkan oleh admin" }))
         .send()
         .await?;
-    assert_eq!(r_adm_ok.status(), reqwest::StatusCode::OK);
+    assert_eq!(r_adm_forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let r_fin_ok = client
+        .post(format!(
+            "http://{}/api/finance/payouts/{}/cancel",
+            addr, pending_payout_id_2
+        ))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .json(&serde_json::json!({ "reason": "Dibatalkan Biro Keuangan" }))
+        .send()
+        .await?;
+    assert_eq!(r_fin_ok.status(), reqwest::StatusCode::OK);
 
     // 7. ID tidak ada -> 404
     let r_missing = client

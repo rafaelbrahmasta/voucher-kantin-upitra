@@ -438,6 +438,13 @@ fn conflict(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
+fn forbidden(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({ "error": msg })),
+    )
+}
+
 fn internal_error(e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
     tracing::error!("Kesalahan internal server (finance): {}", e);
     (
@@ -579,6 +586,88 @@ pub async fn claim_payout_with_ip(
             ));
         }
         Some((_, false)) => {}
+    }
+
+    // 1b. Batalkan payout pending basi milik tenant ini (created_at <= now() - 15 menit)
+    //     sebelum INSERT payout baru, agar indeks unik parsial pending tidak memblokir klaim.
+    //     Payout pending yang belum 15 menit tidak disentuh dan tetap memblokir klaim.
+    let stale_rows = sqlx::query(
+        r#"
+        UPDATE payouts
+        SET status = 'cancelled'::payout_status,
+            cancelled_reason = 'Kedaluwarsa otomatis saat klaim baru'
+        WHERE tenant_id = $1
+          AND status = 'pending'
+          AND created_at <= now() - interval '15 minutes'
+        RETURNING id, amount, COALESCE(receipt_no, '') AS receipt_no
+        "#,
+    )
+    .bind(tenant_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| {
+        ClaimError::DbError(format!(
+            "Gagal membatalkan payout pending yang kedaluwarsa: {}",
+            e
+        ))
+    })?;
+
+    if !stale_rows.is_empty() {
+        let stale_payout_ids: Vec<i64> = stale_rows.iter().map(|r| r.get("id")).collect();
+        let released_settlement_count = sqlx::query(
+            r#"
+            UPDATE settlements
+            SET payout_id = NULL
+            WHERE payout_id = ANY($1)
+              AND status = 'ready'::settlement_status
+            "#,
+        )
+        .bind(&stale_payout_ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            ClaimError::DbError(format!(
+                "Gagal melepaskan settlement dari payout yang dibatalkan: {}",
+                e
+            ))
+        })?
+        .rows_affected();
+
+        let mut payouts_json = Vec::new();
+        for row in &stale_rows {
+            let payout_id: i64 = row.get("id");
+            let amount: i32 = row.get("amount");
+            let receipt_no: String = row.get("receipt_no");
+            payouts_json.push(serde_json::json!({
+                "payout_id": payout_id,
+                "tenant_id": tenant_id,
+                "amount": amount,
+                "receipt_no": receipt_no,
+            }));
+        }
+
+        crate::db::write_audit_log_tx(
+            &mut tx,
+            Some(user_id),
+            "PAYOUT_CANCEL_STALE",
+            None,
+            serde_json::json!({
+                "tenant_id": tenant_id,
+                "cancelled_count": stale_rows.len(),
+                "released_settlement_count": released_settlement_count,
+                "payouts": payouts_json,
+                "rule": "pending lebih dari 15 menit (now() database) dibatalkan otomatis saat klaim baru",
+            }),
+            Some("Kedaluwarsa otomatis saat klaim baru"),
+            client_ip,
+        )
+        .await
+        .map_err(|e| {
+            ClaimError::DbError(format!(
+                "Gagal mencatat audit_log cancel stale payouts: {}",
+                e
+            ))
+        })?;
     }
 
     // 2. Kunci baris settlement jika ada dan cek status klaim (paid / sudah punya payout pending)
@@ -760,12 +849,17 @@ pub async fn handle_finance_payout_claim(
     Json(payload): Json<PayoutClaimRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     // Dapatkan user_id dari sesi finance atau admin aktif secara ketat
-    let Some((current_user_id, _)) = finance_session_identity(&state, &jar) else {
+    let Some((current_user_id, _, role)) = finance_session_identity(&state, &jar) else {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali." })),
         ));
     };
+    if role != "finance" {
+        return Err(forbidden(
+            "Akses ditolak: hanya Biro Keuangan yang dapat mencairkan dana.",
+        ));
+    }
 
     let client_ip =
         crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
@@ -1157,7 +1251,7 @@ pub async fn handle_finance_export(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(query): Query<ExportQuery>,
 ) -> impl IntoResponse {
-    let user_id = finance_session_identity(&state, &jar).map(|(id, _)| id);
+    let user_id = finance_session_identity(&state, &jar).map(|(id, _, _)| id);
     let client_ip =
         crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
@@ -1380,7 +1474,7 @@ pub async fn handle_finance_verify_bank(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(tenant_id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let Some((user_id, finance_name)) = finance_session_identity(&state, &jar) else {
+    let Some((user_id, finance_name, _)) = finance_session_identity(&state, &jar) else {
         return Err(unauthorized(
             "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali.",
         ));
@@ -1424,10 +1518,11 @@ pub async fn handle_finance_verify_bank(
 }
 
 /// Identitas pengguna Biro Keuangan/Admin dari cookie sesi yang sah.
+/// Mengembalikan (user_id, display_name, role).
 fn finance_session_identity(
     state: &crate::AppState,
     jar: &CookieJar,
-) -> Option<(i64, String)> {
+) -> Option<(i64, String, String)> {
     let now_unix = chrono::Utc::now().timestamp();
     let finance = jar
         .get("finance_sess")
@@ -1444,7 +1539,7 @@ fn finance_session_identity(
 
     finance
         .or(admin)
-        .map(|d| (d.session.user_id, d.session.display_name))
+        .map(|d| (d.session.user_id, d.session.display_name, d.session.role))
 }
 
 /// GET /api/finance/payouts/:id/receipt.pdf - unduh kuitansi PDF payout transferred.
@@ -1457,7 +1552,7 @@ pub async fn handle_finance_payout_receipt_pdf(
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     use sqlx::Row;
 
-    let Some((user_id, finance_name)) = finance_session_identity(&state, &jar) else {
+    let Some((user_id, finance_name, _)) = finance_session_identity(&state, &jar) else {
         return Err(unauthorized(
             "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali.",
         ));
@@ -1609,7 +1704,7 @@ pub async fn handle_finance_cash_report_pdf(
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     use sqlx::Row;
 
-    let Some((user_id, finance_name)) = finance_session_identity(&state, &jar) else {
+    let Some((user_id, finance_name, _)) = finance_session_identity(&state, &jar) else {
         return Err(unauthorized(
             "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali.",
         ));
@@ -1712,7 +1807,7 @@ pub async fn handle_finance_monthly_xlsx(
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     use sqlx::Row;
 
-    let Some((user_id, finance_name)) = finance_session_identity(&state, &jar) else {
+    let Some((user_id, finance_name, _)) = finance_session_identity(&state, &jar) else {
         return Err(unauthorized(
             "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali.",
         ));
@@ -1824,11 +1919,16 @@ pub async fn handle_finance_payout_cancel(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     use sqlx::Row;
 
-    let Some((user_id, _)) = finance_session_identity(&state, &jar) else {
+    let Some((user_id, _, role)) = finance_session_identity(&state, &jar) else {
         return Err(unauthorized(
             "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali.",
         ));
     };
+    if role != "finance" {
+        return Err(forbidden(
+            "Akses ditolak: hanya Biro Keuangan yang dapat membatalkan payout.",
+        ));
+    }
 
     let reason = validate_cancel_reason(&payload.reason)?;
     let client_ip =
@@ -1953,9 +2053,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cancel_endpoint_requires_finance_or_admin_session() {
+    async fn test_cancel_endpoint_requires_finance_session_only() {
         let mut cfg = crate::config::test_config_for_env("dev");
         cfg.qr_key = b"finance-cancel-unit-test-key-32b!".to_vec();
+        let qr_key = cfg.qr_key.clone();
 
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/dummy")
@@ -1969,18 +2070,37 @@ mod tests {
             rate_limiter_login: crate::rate_limit::RateLimiter::new(5, 60),
         });
 
-        let finance_routes = Router::new()
-            .route("/payouts/:id/cancel", post(handle_finance_payout_cancel))
-            .route_layer(from_fn_with_state(
-                state.clone(),
-                crate::routes::auth::finance_auth_middleware,
-            ));
+        // Handler diuji langsung agar aturan peran (admin 403) terlihat tanpa
+        // bergantung pada database; verifikasi sesi DB diuji di tes integrasi.
         let app = Router::new()
-            .nest("/api/finance", finance_routes)
+            .route("/api/finance/payouts/:id/cancel", post(handle_finance_payout_cancel))
             .with_state(state);
 
-        // A2: middleware + handler memverifikasi sesi ke database (fail-closed).
-        // Validasi isi `reason` sendiri diuji di `test_validate_cancel_reason_rules`.
+        let now = chrono::Utc::now().timestamp();
+        let admin_tok = crate::crypto::encode_admin_session_with_abs(
+            &qr_key,
+            &crate::crypto::AdminSession {
+                user_id: 11,
+                display_name: "Admin Uji".to_string(),
+                role: "admin".to_string(),
+                session_version: 1,
+            },
+            now + 900,
+            now + 3600,
+        );
+        let finance_tok = crate::crypto::encode_admin_session_with_abs(
+            &qr_key,
+            &crate::crypto::AdminSession {
+                user_id: 12,
+                display_name: "Finance Uji".to_string(),
+                role: "finance".to_string(),
+                session_version: 1,
+            },
+            now + 900,
+            now + 3600,
+        );
+
+        // Tanpa sesi / token palsu -> 401
         for cookie in [None, Some("finance_sess=token-palsu")] {
             let mut builder = Request::builder()
                 .method(Method::POST)
@@ -1996,6 +2116,38 @@ mod tests {
                 .unwrap();
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         }
+
+        // Admin tidak boleh membatalkan payout (hanya Biro Keuangan) -> 403
+        let res_admin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/finance/payouts/1/cancel")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("admin_sess={}", admin_tok))
+                    .body(Body::from(r#"{"reason":"Dibatalkan admin"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_admin.status(), StatusCode::FORBIDDEN);
+
+        // Finance lolos pemeriksaan peran; reason kosong ditolak 400 sebelum menyentuh DB.
+        let res_finance = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/finance/payouts/1/cancel")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("finance_sess={}", finance_tok))
+                    .body(Body::from(r#"{"reason":"   "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_finance.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]

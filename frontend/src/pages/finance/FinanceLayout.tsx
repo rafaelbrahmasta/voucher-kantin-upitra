@@ -104,7 +104,7 @@ export default function FinanceLayout() {
       categories={categories}
       onLogout={handleLogout}
     >
-      <Outlet />
+      <Outlet context={{ role: session.role }} />
     </PortalShell>
   )
 }

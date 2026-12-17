@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import { useOutletContext } from 'react-router-dom'
 import {
   HandCoins,
   Calendar,
@@ -35,6 +36,8 @@ const getWibHour = () => {
 }
 
 export default function FinancePayoutsPage() {
+  const { role } = useOutletContext<{ role?: 'admin' | 'finance' | 'tenant' | '' }>() || {}
+  const isAdmin = role === 'admin'
   const [data, setData] = useState<any>(null)
   const [loading, setLoading] = useState(true)
   const [date, setDate] = useState(() => getWibDateStr())
@@ -138,6 +141,13 @@ export default function FinancePayoutsPage() {
         <div className="fixed top-20 right-6 z-50 bg-emerald-600 text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-2.5">
           <CheckCircle2 className="w-5 h-5" strokeWidth={1.5} />
           <span className="text-xs font-semibold">{successToast}</span>
+        </div>
+      )}
+
+      {/* Info Pemisahan Tugas: Admin hanya dapat melihat laporan */}
+      {isAdmin && (
+        <div className="bg-slate-50 border border-line text-ink-secondary px-4 py-3.5 rounded-2xl text-xs shadow-card">
+          <span className="font-semibold text-ink">Hanya Biro Keuangan yang dapat mencairkan</span>
         </div>
       )}
 
@@ -357,25 +367,31 @@ export default function FinancePayoutsPage() {
                                 <span>Dibatalkan (lewat 15 mnt)</span>
                               </Badge>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => handleMarkTransferred(item.id, item.name, item.amount)}
-                              disabled={isTodayBeforeClosing || claimingId === item.id}
-                              title={
-                                isTodayBeforeClosing
-                                  ? 'Pencairan hari ini baru dibuka setelah pukul 16:00 WIB'
-                                  : 'Cairkan kas stan'
-                              }
-                              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-brand-gold hover:bg-brand-gold-hover text-white font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                            >
-                              {claimingId === item.id
-                                ? 'Memproses...'
-                                : isTodayBeforeClosing
-                                  ? 'Tunggu 16:00 WIB'
-                                  : payoutStatus === 'disputed' || payoutStatus === 'cancelled'
-                                    ? 'Cairkan Ulang'
-                                    : 'Cairkan Kas'}
-                            </button>
+                            {isAdmin ? (
+                              <span className="text-[11px] text-ink-muted italic text-right">
+                                Hanya Biro Keuangan yang dapat mencairkan
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleMarkTransferred(item.id, item.name, item.amount)}
+                                disabled={isTodayBeforeClosing || claimingId === item.id}
+                                title={
+                                  isTodayBeforeClosing
+                                    ? 'Pencairan hari ini baru dibuka setelah pukul 16:00 WIB'
+                                    : 'Cairkan kas stan'
+                                }
+                                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-brand-gold hover:bg-brand-gold-hover text-white font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                              >
+                                {claimingId === item.id
+                                  ? 'Memproses...'
+                                  : isTodayBeforeClosing
+                                    ? 'Tunggu 16:00 WIB'
+                                    : payoutStatus === 'disputed' || payoutStatus === 'cancelled'
+                                      ? 'Cairkan Ulang'
+                                      : 'Cairkan Kas'}
+                              </button>
+                            )}
                           </div>
                         )}
                       </td>
