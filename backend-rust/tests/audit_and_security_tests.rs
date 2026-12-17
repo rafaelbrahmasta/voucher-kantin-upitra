@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use voucher_kantin_backend::cancel_stale_payouts::run_cancel_stale_payouts;
-use voucher_kantin_backend::close_day::run_close_day;
+use voucher_kantin_backend::close_day::{run_close_day, run_close_day_at};
 use voucher_kantin_backend::config::Config;
 use voucher_kantin_backend::crypto;
 use voucher_kantin_backend::db::{self, scan_by_token_hash};
@@ -3745,12 +3745,13 @@ async fn test_close_day_settlements_idempotent_protected_and_claimable(
         .await?;
 
     let first = run_close_day(&pool, Some(business_date)).await?;
+    assert_eq!(first.closed.len(), 1);
     assert!(
-        first.expired_count >= 1,
+        first.closed[0].expired_count >= 1,
         "Voucher issued harus menjadi expired"
     );
     assert!(
-        first.settlement_count >= 2,
+        first.closed[0].settlement_count >= 2,
         "Harus ada settlement untuk tenant A dan B"
     );
 
@@ -3861,7 +3862,7 @@ async fn test_close_day_settlements_idempotent_protected_and_claimable(
     // Idempotent: jalankan ulang pada tanggal yang sama.
     let second = run_close_day(&pool, Some(business_date)).await?;
     assert!(
-        second.expired_count == 0,
+        second.closed[0].expired_count == 0,
         "Tidak ada lagi voucher issued untuk di-expire"
     );
 
@@ -3974,6 +3975,508 @@ async fn test_close_day_settlements_idempotent_protected_and_claimable(
         .bind(&all_tenants)
         .execute(&pool)
         .await;
+
+    Ok(())
+}
+
+async fn cleanup_close_day_audit_window(
+    pool: &PgPool,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM audit_log WHERE action = 'CLOSE_DAY' AND detail->>'business_date' BETWEEN $1 AND $2",
+    )
+    .bind(from.to_string())
+    .bind(to.to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+// Close-day catch-up: data kemarin (issued + used tanpa settlement) harus
+// tertutup saat job dijalankan sesudah 16:05 hari ini.
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_close_day_catch_up_closes_yesterday_after_cutoff(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2032, 3, 10).unwrap();
+    let yesterday = NaiveDate::from_ymd_opt(2032, 3, 9).unwrap();
+    let now = today
+        .and_hms_opt(17, 5, 0)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+    let window_start = today - chrono::Duration::days(7);
+    cleanup_close_day_audit_window(&pool, window_start, today).await?;
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'CU-A', 'Owner CU', 'BCA', '111', true) RETURNING id",
+    )
+    .bind(format!("Stan Catch Up A {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let cashier_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, display_name, password_hash, role, tenant_id) VALUES ($1, 'Kasir CU', 'dummy', 'tenant', $2) RETURNING id",
+    )
+    .bind(format!("cashier_cu_{}", uid))
+    .bind(tenant_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'Staff CU', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("CU-{}", uid))
+    .bind(format!("staff_cu_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_issued_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'Staff CU Issued', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("CU-ISS-{}", uid))
+    .bind(format!("staff_cu_iss_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let v_used: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status, used_by_tenant_id, scanned_by_user_id, used_at)
+        VALUES ($1, $2, 5000, $3, $4, now() - interval '2 days', now() - interval '1 day', 'used', $5, $6, now() - interval '1 day')
+        RETURNING id
+        "#,
+    )
+    .bind(staff_id)
+    .bind(yesterday)
+    .bind(crypto::hash_token(&format!("cu_used_tok_{}", uid)))
+    .bind(crypto::hash_token(&format!("cu_used_sc_{}", uid)))
+    .bind(tenant_id)
+    .bind(cashier_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let v_issued: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status)
+        VALUES ($1, $2, 5000, $3, $4, now() - interval '1 hour', now() + interval '1 hour', 'issued')
+        RETURNING id
+        "#,
+    )
+    .bind(staff_issued_id)
+    .bind(yesterday)
+    .bind(crypto::hash_token(&format!("cu_issued_tok_{}", uid)))
+    .bind(crypto::hash_token(&format!("cu_issued_sc_{}", uid)))
+    .fetch_one(&pool)
+    .await?;
+
+    let result = run_close_day_at(&pool, None, now).await?;
+    assert!(
+        result.failures.is_empty(),
+        "Close-day catch-up tidak boleh gagal: {:?}",
+        result.failures
+    );
+    assert!(
+        result
+            .closed
+            .iter()
+            .any(|s| s.business_date == yesterday.to_string()),
+        "Kemarin harus tertutup dalam catch-up"
+    );
+
+    let used_status: String =
+        sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+            .bind(v_used)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(used_status, "used");
+    let issued_status: String =
+        sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+            .bind(v_issued)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(issued_status, "expired");
+
+    let settlement: Option<(String, i32, i32)> = sqlx::query_as(
+        "SELECT status::text, voucher_count, total_amount FROM settlements WHERE tenant_id = $1 AND business_date = $2",
+    )
+    .bind(tenant_id)
+    .bind(yesterday)
+    .fetch_optional(&pool)
+    .await?;
+    let (status, count, amount) = settlement.expect("Settlement kemarin harus terbentuk");
+    assert_eq!(status, "ready");
+    assert_eq!(count, 1);
+    assert_eq!(amount, 5000);
+
+    let claimed_settlement_id: Option<i64> =
+        sqlx::query_scalar("SELECT settlement_id FROM vouchers WHERE id = $1")
+            .bind(v_used)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        claimed_settlement_id.is_some(),
+        "Voucher used harus terhubung ke settlement"
+    );
+
+    let _ = sqlx::query("DELETE FROM vouchers WHERE id = ANY($1)")
+        .bind(&[v_used, v_issued])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM settlements WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(cashier_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = ANY($1)")
+        .bind(&[staff_id, staff_issued_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = cleanup_close_day_audit_window(&pool, window_start, today).await;
+
+    Ok(())
+}
+
+// Close-day catch-up: hari ini sebelum 16:05 WIB tidak boleh disentuh.
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_close_day_catch_up_skips_today_before_cutoff(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2032, 4, 14).unwrap();
+    let now = today
+        .and_hms_opt(10, 0, 0)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+    let window_start = today - chrono::Duration::days(7);
+    cleanup_close_day_audit_window(&pool, window_start, today).await?;
+
+    let staff_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'Staff CU Cutoff', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("CU-CUT-{}", uid))
+    .bind(format!("staff_cu_cut_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let v_today: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status)
+        VALUES ($1, $2, 5000, $3, $4, now() - interval '1 hour', now() + interval '1 hour', 'issued')
+        RETURNING id
+        "#,
+    )
+    .bind(staff_id)
+    .bind(today)
+    .bind(crypto::hash_token(&format!("cu_cut_tok_{}", uid)))
+    .bind(crypto::hash_token(&format!("cu_cut_sc_{}", uid)))
+    .fetch_one(&pool)
+    .await?;
+
+    let result = run_close_day_at(&pool, None, now).await?;
+    assert!(
+        result.failures.is_empty(),
+        "Close-day sebelum cutoff tidak boleh gagal: {:?}",
+        result.failures
+    );
+    assert!(
+        !result
+            .closed
+            .iter()
+            .any(|s| s.business_date == today.to_string()),
+        "Hari ini sebelum 16:05 tidak boleh ditutup"
+    );
+
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'CLOSE_DAY' AND detail->>'business_date' = $1",
+    )
+    .bind(today.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audit_count, 0, "Tidak boleh ada audit CLOSE_DAY untuk hari ini");
+
+    let status: String = sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+        .bind(v_today)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        status, "issued",
+        "Voucher issued hari ini tidak boleh di-expire sebelum 16:05"
+    );
+
+    let _ = sqlx::query("DELETE FROM vouchers WHERE id = $1")
+        .bind(v_today)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = $1")
+        .bind(staff_id)
+        .execute(&pool)
+        .await;
+    let _ = cleanup_close_day_audit_window(&pool, window_start, today).await;
+
+    Ok(())
+}
+
+// Close-day catch-up: akhir pekan dan hari libur dilewati.
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_close_day_catch_up_skips_weekend_and_holiday(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let monday = NaiveDate::from_ymd_opt(2033, 6, 13).unwrap();
+    let friday_holiday = NaiveDate::from_ymd_opt(2033, 6, 10).unwrap();
+    let saturday = NaiveDate::from_ymd_opt(2033, 6, 11).unwrap();
+    let sunday = NaiveDate::from_ymd_opt(2033, 6, 12).unwrap();
+    let now = monday
+        .and_hms_opt(17, 5, 0)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+    let window_start = monday - chrono::Duration::days(7);
+    cleanup_close_day_audit_window(&pool, window_start, monday).await?;
+
+    sqlx::query(
+        "INSERT INTO holidays (date, description) VALUES ($1, $2) ON CONFLICT (date) DO UPDATE SET description = EXCLUDED.description",
+    )
+    .bind(friday_holiday)
+    .bind(format!("Libur Uji Catch Up {}", uid))
+    .execute(&pool)
+    .await?;
+
+    let staff_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'Staff CU Weekend', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("CU-WK-{}", uid))
+    .bind(format!("staff_cu_wk_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let mut skipped_vouchers = Vec::new();
+    for (idx, date) in [friday_holiday, saturday, sunday].iter().enumerate() {
+        let vid: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status)
+            VALUES ($1, $2, 5000, $3, $4, now() - interval '1 hour', now() + interval '1 hour', 'issued')
+            RETURNING id
+            "#,
+        )
+        .bind(staff_id)
+        .bind(*date)
+        .bind(crypto::hash_token(&format!("cu_wk_tok_{}_{}", idx, uid)))
+        .bind(crypto::hash_token(&format!("cu_wk_sc_{}_{}", idx, uid)))
+        .fetch_one(&pool)
+        .await?;
+        skipped_vouchers.push(vid);
+    }
+
+    let result = run_close_day_at(&pool, None, now).await?;
+    assert!(
+        result.failures.is_empty(),
+        "Close-day catch-up tidak boleh gagal: {:?}",
+        result.failures
+    );
+    assert!(
+        result
+            .closed
+            .iter()
+            .any(|s| s.business_date == monday.to_string()),
+        "Hari kerja (Senin) harus ditutup"
+    );
+
+    for date in [friday_holiday, saturday, sunday].iter() {
+        assert!(
+            !result
+                .closed
+                .iter()
+                .any(|s| s.business_date == date.to_string()),
+            "Tanggal {} tidak boleh ditutup",
+            date
+        );
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE action = 'CLOSE_DAY' AND detail->>'business_date' = $1",
+        )
+        .bind(date.to_string())
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit_count, 0, "Tidak boleh ada audit CLOSE_DAY untuk {}", date);
+    }
+
+    for vid in &skipped_vouchers {
+        let status: String = sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+            .bind(*vid)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(
+            status, "issued",
+            "Voucher pada akhir pekan/hari libur tidak boleh di-expire"
+        );
+    }
+
+    let _ = sqlx::query("DELETE FROM vouchers WHERE id = ANY($1)")
+        .bind(&skipped_vouchers)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM holidays WHERE date = $1")
+        .bind(friday_holiday)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = $1")
+        .bind(staff_id)
+        .execute(&pool)
+        .await;
+    let _ = cleanup_close_day_audit_window(&pool, window_start, monday).await;
+
+    Ok(())
+}
+
+// Close-day catch-up idempotent: dijalankan dua kali tidak menggandakan settlement.
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_close_day_catch_up_idempotent_no_duplicate_settlements(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2034, 5, 10).unwrap();
+    let yesterday = NaiveDate::from_ymd_opt(2034, 5, 9).unwrap();
+    let now = today
+        .and_hms_opt(17, 5, 0)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+    let window_start = today - chrono::Duration::days(7);
+    cleanup_close_day_audit_window(&pool, window_start, today).await?;
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'CU-I', 'Owner CI', 'BCA', '222', true) RETURNING id",
+    )
+    .bind(format!("Stan Catch Up Idem {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let cashier_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, display_name, password_hash, role, tenant_id) VALUES ($1, 'Kasir CI', 'dummy', 'tenant', $2) RETURNING id",
+    )
+    .bind(format!("cashier_ci_{}", uid))
+    .bind(tenant_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let staff_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'Staff CI', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("CI-{}", uid))
+    .bind(format!("staff_ci_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let v_used: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status, used_by_tenant_id, scanned_by_user_id, used_at)
+        VALUES ($1, $2, 5000, $3, $4, now() - interval '2 days', now() - interval '1 day', 'used', $5, $6, now() - interval '1 day')
+        RETURNING id
+        "#,
+    )
+    .bind(staff_id)
+    .bind(yesterday)
+    .bind(crypto::hash_token(&format!("ci_used_tok_{}", uid)))
+    .bind(crypto::hash_token(&format!("ci_used_sc_{}", uid)))
+    .bind(tenant_id)
+    .bind(cashier_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let first = run_close_day_at(&pool, None, now).await?;
+    assert!(
+        first.failures.is_empty(),
+        "Close-day catch-up pertama tidak boleh gagal: {:?}",
+        first.failures
+    );
+
+    let count_after_first: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM settlements WHERE tenant_id = $1 AND business_date = $2",
+    )
+    .bind(tenant_id)
+    .bind(yesterday)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(count_after_first, 1, "Settlement kemarin harus terbentuk satu kali");
+
+    let audit_after_first: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'CLOSE_DAY' AND detail->>'business_date' = $1",
+    )
+    .bind(yesterday.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audit_after_first, 1);
+
+    let second = run_close_day_at(&pool, None, now).await?;
+    assert!(
+        second.failures.is_empty(),
+        "Close-day catch-up kedua tidak boleh gagal: {:?}",
+        second.failures
+    );
+
+    let count_after_second: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM settlements WHERE tenant_id = $1 AND business_date = $2",
+    )
+    .bind(tenant_id)
+    .bind(yesterday)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        count_after_second, 1,
+        "Close-day ulang tidak boleh menggandakan settlement"
+    );
+
+    let audit_after_second: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'CLOSE_DAY' AND detail->>'business_date' = $1",
+    )
+    .bind(yesterday.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        audit_after_second, 1,
+        "Tanggal yang sudah tertutup tidak perlu ditulis ulang"
+    );
+
+    let _ = sqlx::query("DELETE FROM vouchers WHERE id = $1")
+        .bind(v_used)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM settlements WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(cashier_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = $1")
+        .bind(staff_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = cleanup_close_day_audit_window(&pool, window_start, today).await;
 
     Ok(())
 }

@@ -39,20 +39,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match close_day::run_close_day(&pool, target_date).await {
         Ok(res) => {
-            println!("📅 Tanggal bisnis: {}", res.business_date);
-            println!("⏰ Voucher issued -> expired: {}", res.expired_count);
-            println!("🏪 Settlement dibuat/diperbarui: {}", res.settlement_count);
-            println!(
-                "🔗 Voucher terhubung ke settlement: {}",
-                res.linked_voucher_count
-            );
-            println!("🎟️  Total voucher klaim: {}", res.total_voucher_count);
-            println!("💰 Total nominal: Rp{}", res.total_amount);
-            println!("------------------------------------------------------------");
-            for line in res.details {
-                println!("  * {}", line);
+            if res.closed.is_empty() {
+                println!("Tidak ada tanggal kerja yang perlu ditutup.");
+            }
+            for summary in &res.closed {
+                println!("📅 Tanggal bisnis: {}", summary.business_date);
+                println!("⏰ Voucher issued -> expired: {}", summary.expired_count);
+                println!(
+                    "🏪 Settlement dibuat/diperbarui: {}",
+                    summary.settlement_count
+                );
+                println!(
+                    "🔗 Voucher terhubung ke settlement: {}",
+                    summary.linked_voucher_count
+                );
+                println!("🎟️  Total voucher klaim: {}", summary.total_voucher_count);
+                println!("💰 Total nominal: Rp{}", summary.total_amount);
+                println!("------------------------------------------------------------");
+                for line in &summary.details {
+                    println!("  * {}", line);
+                }
+            }
+            for skipped in &res.skipped_dates {
+                println!("⏭️  Dilewati: {}", skipped);
+            }
+            for failure in &res.failures {
+                eprintln!(
+                    "❌ Gagal menutup {}: {}",
+                    failure.business_date, failure.error
+                );
             }
             println!("============================================================");
+            if res.has_failures() {
+                std::process::exit(1);
+            }
         }
         Err(err) => {
             eprintln!("❌ Error saat penutupan harian: {}", err);

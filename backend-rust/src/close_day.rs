@@ -1,5 +1,22 @@
-use chrono::{FixedOffset, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveTime, Utc, Weekday};
 use sqlx::{PgPool, Row};
+use std::collections::HashSet;
+
+/// Batas mundur maksimum saat mengejar tanggal yang terlewat.
+pub const CATCH_UP_MAX_DAYS: i64 = 7;
+
+/// Job close-day baru boleh menyentuh hari ini setelah pukul 16:05 WIB.
+pub const CLOSE_DAY_CUTOFF_HOUR: u32 = 16;
+pub const CLOSE_DAY_CUTOFF_MINUTE: u32 = 5;
+
+fn wib_offset() -> FixedOffset {
+    FixedOffset::east_opt(7 * 3600).unwrap()
+}
+
+/// Waktu "sekarang" dalam zona WIB.
+pub fn wib_now() -> DateTime<FixedOffset> {
+    Utc::now().with_timezone(&wib_offset())
+}
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct CloseDaySummary {
@@ -12,14 +29,177 @@ pub struct CloseDaySummary {
     pub details: Vec<String>,
 }
 
-/// Menjalankan penutupan harian. Jika `target_date` kosong, dipakai tanggal hari ini WIB.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CloseDayFailure {
+    pub business_date: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CloseDayBatchSummary {
+    pub closed: Vec<CloseDaySummary>,
+    pub skipped_dates: Vec<String>,
+    pub failures: Vec<CloseDayFailure>,
+}
+
+impl CloseDayBatchSummary {
+    pub fn has_failures(&self) -> bool {
+        !self.failures.is_empty()
+    }
+}
+
+/// Menjalankan penutupan harian dengan jam sistem WIB.
+///
+/// - `target_date = Some(...)`: tutup satu tanggal eksplisit (perilaku lama).
+/// - `target_date = None`: kejar semua tanggal kerja yang belum tertutup dalam
+///   jendela 7 hari terakhir, dan sertakan hari ini hanya jika sudah >= 16:05 WIB.
 pub async fn run_close_day(
     pool: &PgPool,
     target_date: Option<NaiveDate>,
-) -> Result<CloseDaySummary, String> {
-    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
-    let business_date = target_date.unwrap_or_else(|| Utc::now().with_timezone(&wib).date_naive());
-    close_day_for_date(pool, business_date).await
+) -> Result<CloseDayBatchSummary, String> {
+    run_close_day_at(pool, target_date, wib_now()).await
+}
+
+/// Varian yang menerima waktu "sekarang" secara eksplisit agar mudah diuji.
+pub async fn run_close_day_at(
+    pool: &PgPool,
+    target_date: Option<NaiveDate>,
+    now: DateTime<FixedOffset>,
+) -> Result<CloseDayBatchSummary, String> {
+    if let Some(business_date) = target_date {
+        let summary = close_day_for_date(pool, business_date).await?;
+        return Ok(CloseDayBatchSummary {
+            closed: vec![summary],
+            skipped_dates: Vec::new(),
+            failures: Vec::new(),
+        });
+    }
+
+    let today = now.date_naive();
+    let cutoff =
+        NaiveTime::from_hms_opt(CLOSE_DAY_CUTOFF_HOUR, CLOSE_DAY_CUTOFF_MINUTE, 0).unwrap();
+    let today_is_due = now.time() >= cutoff;
+    let earliest = today - Duration::days(CATCH_UP_MAX_DAYS);
+    let end = if today_is_due {
+        today
+    } else {
+        today - Duration::days(1)
+    };
+
+    let (last_closed, closed_dates) = load_closed_dates(pool, today).await?;
+    let start = first_pending_business_date(pool, earliest, last_closed, &closed_dates).await?;
+
+    let mut result = CloseDayBatchSummary {
+        closed: Vec::new(),
+        skipped_dates: Vec::new(),
+        failures: Vec::new(),
+    };
+
+    let mut business_date = start;
+    while business_date <= end {
+        match is_business_day(pool, business_date).await {
+            Ok(false) => {
+                result
+                    .skipped_dates
+                    .push(format!("{} (akhir pekan/hari libur)", business_date));
+            }
+            Err(err) => {
+                result.failures.push(CloseDayFailure {
+                    business_date: business_date.to_string(),
+                    error: err,
+                });
+            }
+            Ok(true) => {
+                if closed_dates.contains(&business_date) {
+                    result
+                        .skipped_dates
+                        .push(format!("{} (sudah tertutup)", business_date));
+                } else {
+                    match close_day_for_date(pool, business_date).await {
+                        Ok(summary) => result.closed.push(summary),
+                        Err(err) => result.failures.push(CloseDayFailure {
+                            business_date: business_date.to_string(),
+                            error: err,
+                        }),
+                    }
+                }
+            }
+        }
+        business_date += Duration::days(1);
+    }
+
+    Ok(result)
+}
+
+/// Tanggal dianggap sudah tertutup jika audit_log memiliki aksi `CLOSE_DAY`
+/// dengan `detail.business_date` yang sama. Audit log dipilih karena selalu
+/// ditulis job ini (termasuk saat tidak ada voucher), sedangkan settlement bisa
+/// tidak ada bila tidak ada voucher `used`.
+async fn load_closed_dates(
+    pool: &PgPool,
+    today: NaiveDate,
+) -> Result<(Option<NaiveDate>, HashSet<NaiveDate>), String> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        r#"
+        SELECT DISTINCT detail->>'business_date'
+        FROM audit_log
+        WHERE action = 'CLOSE_DAY'
+          AND detail ? 'business_date'
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Gagal membaca riwayat CLOSE_DAY dari audit_log: {}", e))?;
+
+    let mut closed = HashSet::new();
+    let mut last_closed = None;
+    for (value,) in rows {
+        if let Ok(date) = NaiveDate::parse_from_str(&value, "%Y-%m-%d") {
+            closed.insert(date);
+            if date <= today && last_closed.map_or(true, |last: NaiveDate| date > last) {
+                last_closed = Some(date);
+            }
+        }
+    }
+    Ok((last_closed, closed))
+}
+
+/// Cari hari kerja pertama yang belum tertutup. Biasanya mulai dari tanggal
+/// setelah CLOSE_DAY terakhir, tetapi bila ada lubang (mis. kegagalan tanggal
+/// sebelumnya) pencarian mundur sampai batas `earliest` agar tanggal itu ikut
+/// dikejar pada eksekusi berikutnya.
+async fn first_pending_business_date(
+    pool: &PgPool,
+    earliest: NaiveDate,
+    last_closed: Option<NaiveDate>,
+    closed: &HashSet<NaiveDate>,
+) -> Result<NaiveDate, String> {
+    if let Some(last) = last_closed {
+        if last >= earliest {
+            let mut date = earliest;
+            while date <= last {
+                if is_business_day(pool, date).await? && !closed.contains(&date) {
+                    return Ok(date);
+                }
+                date += Duration::days(1);
+            }
+            return Ok(last + Duration::days(1));
+        }
+    }
+    Ok(earliest)
+}
+
+async fn is_business_day(pool: &PgPool, date: NaiveDate) -> Result<bool, String> {
+    if matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
+        return Ok(false);
+    }
+    let holiday: Option<String> =
+        sqlx::query_scalar("SELECT description FROM holidays WHERE date = $1")
+            .bind(date)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| format!("Gagal memeriksa tabel holidays: {}", e))?;
+    Ok(holiday.is_none())
 }
 
 /// Satu transaksi atomik:
