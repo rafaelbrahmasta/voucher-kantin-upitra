@@ -1675,12 +1675,13 @@ pub async fn get_tenant_today_stats(
     let row = sqlx::query(sql).bind(tenant_id).fetch_one(pool).await?;
 
     let recent_sql = r#"
-        SELECT s.name AS staff_name, s.unit, v.amount, v.used_at
+        SELECT s.name AS staff_name, s.unit, v.amount, v.used_at,
+               (v.status = 'void') AS voided
         FROM vouchers v
         JOIN staff s ON s.id = v.staff_id
         WHERE v.used_by_tenant_id = $1
           AND (v.used_at AT TIME ZONE 'Asia/Jakarta')::date = (now() AT TIME ZONE 'Asia/Jakarta')::date
-          AND v.status = 'used'
+          AND v.status IN ('used', 'void')
         ORDER BY v.used_at DESC
         LIMIT 10
     "#;
@@ -1698,6 +1699,7 @@ pub async fn get_tenant_today_stats(
                 unit: r.get("unit"),
                 amount: r.get("amount"),
                 used_at: used_at.to_rfc3339(),
+                voided: r.get("voided"),
             }
         })
         .collect();

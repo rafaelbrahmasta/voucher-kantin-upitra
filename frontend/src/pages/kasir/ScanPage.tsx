@@ -1029,22 +1029,40 @@ export default function ScanPage() {
                   {todayData.recent.map((tx, idx) => (
                     <div
                       key={idx}
-                      className="pt-2 first:pt-0 flex items-center justify-between text-xs"
+                      className={`pt-2 first:pt-0 flex items-center justify-between text-xs ${
+                        tx.voided ? 'opacity-70' : ''
+                      }`}
                     >
                       <div className="min-w-0">
-                        <div className="font-bold text-ink truncate">{tx.staff_name}</div>
+                        <div
+                          className={`font-bold text-ink truncate ${
+                            tx.voided ? 'line-through text-ink-muted' : ''
+                          }`}
+                        >
+                          {tx.staff_name}
+                        </div>
                         <div className="text-[11px] text-ink-secondary flex items-center gap-1.5">
-                          <span>{tx.unit || 'UPITRA'}</span>
+                          <span className={tx.voided ? 'line-through' : ''}>
+                            {tx.unit || 'UPITRA'}
+                          </span>
                           {tx.short_code && (
                             <span className="font-mono bg-subtle border border-line px-1.5 py-0.2 rounded text-ink">
                               {tx.short_code}
                             </span>
                           )}
+                          {tx.voided && <Badge tone="rose">Dibatalkan</Badge>}
                         </div>
                       </div>
                       <div className="text-right shrink-0">
-                        <div className="font-bold text-emerald-700 font-mono">
-                          +Rp{tx.amount.toLocaleString('id')}
+                        <div
+                          className={`font-bold font-mono ${
+                            tx.voided
+                              ? 'text-rose-600 line-through'
+                              : 'text-emerald-700'
+                          }`}
+                        >
+                          {tx.voided ? 'Rp' : '+Rp'}
+                          {tx.amount.toLocaleString('id')}
                         </div>
                         <div className="text-[10px] text-ink-muted font-mono">
                           {new Date(tx.used_at).toLocaleTimeString('id-ID', {

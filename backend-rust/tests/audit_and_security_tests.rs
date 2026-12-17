@@ -10096,3 +10096,518 @@ async fn test_simpeg_issuance_filtering_preview_and_fail_modes(
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Void voucher oleh Admin IT
+// ---------------------------------------------------------------------------
+
+async fn setup_void_fixture(
+    pool: &PgPool,
+    uid: i64,
+) -> Result<(i64, i64, i64, i64, i64), sqlx::Error> {
+    let admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin Void', true) RETURNING id",
+    )
+    .bind(format!("admin_void_{}", uid))
+    .fetch_one(pool)
+    .await?;
+    let finance_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Finance Void', true) RETURNING id",
+    )
+    .bind(format!("finance_void_{}", uid))
+    .fetch_one(pool)
+    .await?;
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'V1', 'Owner Void', 'BCA', '555', true) RETURNING id",
+    )
+    .bind(format!("Stan Void {}", uid))
+    .fetch_one(pool)
+    .await?;
+    let cashier_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, tenant_id, username, password_hash, display_name, is_active) VALUES ('tenant'::user_role, $1, $2, 'x', 'Kasir Void', true) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(format!("kasir_void_{}", uid))
+    .fetch_one(pool)
+    .await?;
+    let staff_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'Staff Void', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("VOID-{}", uid))
+    .bind(format!("void_{}@upitra.ac.id", uid))
+    .fetch_one(pool)
+    .await?;
+    Ok((admin_id, finance_id, staff_id, tenant_id, cashier_id))
+}
+
+async fn cleanup_void_fixture(
+    pool: &PgPool,
+    admin_id: i64,
+    finance_id: i64,
+    staff_id: i64,
+    tenant_id: i64,
+    cashier_id: i64,
+) {
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = ANY($1)")
+        .bind(&[admin_id, finance_id])
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM vouchers WHERE staff_id = $1")
+        .bind(staff_id)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM settlements WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(&[admin_id, finance_id, cashier_id])
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = $1")
+        .bind(staff_id)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(pool)
+        .await;
+}
+
+fn wib_at(date: NaiveDate, hour: u32, minute: u32) -> DateTime<FixedOffset> {
+    use chrono::TimeZone;
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    wib.from_local_datetime(&date.and_hms_opt(hour, minute, 0).unwrap())
+        .unwrap()
+}
+
+fn today_wib_date() -> NaiveDate {
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    Utc::now().with_timezone(&wib).date_naive()
+}
+
+async fn insert_used_voucher(
+    pool: &PgPool,
+    staff_id: i64,
+    tenant_id: i64,
+    cashier_id: i64,
+    voucher_date: NaiveDate,
+    tag: String,
+    amount: i32,
+) -> Result<(i64, Vec<u8>), sqlx::Error> {
+    let token_hash = crypto::hash_token(&format!("{}_token", tag));
+    let short_hash = crypto::hash_token(&format!("{}_short", tag));
+    let id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status, used_by_tenant_id, scanned_by_user_id, used_at)
+        VALUES ($1, $2, $3, $4, $5, now() - interval '2 days', now() + interval '1 day', 'used', $6, $7, now())
+        RETURNING id
+        "#,
+    )
+    .bind(staff_id)
+    .bind(voucher_date)
+    .bind(amount)
+    .bind(&token_hash)
+    .bind(&short_hash)
+    .bind(tenant_id)
+    .bind(cashier_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((id, token_hash))
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_voucher_void_success_writes_audit_before_cutoff(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+        setup_void_fixture(&pool, uid).await?;
+    let date = today_wib_date();
+    let (voucher_id, _) = insert_used_voucher(
+        &pool,
+        staff_id,
+        tenant_id,
+        cashier_id,
+        date,
+        format!("void_ok_{}", uid),
+        5000,
+    )
+    .await?;
+
+    let res = voucher_kantin_backend::routes::admin::void_voucher_at(
+        &pool,
+        voucher_id,
+        admin_id,
+        Some("127.0.0.1"),
+        "Salah input transaksi kasir",
+        wib_at(date, 10, 0),
+    )
+    .await
+    .expect("void sebelum 16:05 WIB dengan alasan valid harus berhasil");
+    assert_eq!(res["ok"], true);
+
+    let (status, reason): (String, Option<String>) = sqlx::query_as(
+        "SELECT status::text, void_reason FROM vouchers WHERE id = $1",
+    )
+    .bind(voucher_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(status, "void");
+    assert_eq!(reason.as_deref(), Some("Salah input transaksi kasir"));
+
+    let audit: Option<(String, Option<i64>, Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT action, voucher_id, reason, user_id::text, host(ip) FROM audit_log WHERE voucher_id = $1 AND action = 'VOUCHER_VOID' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(voucher_id)
+        .fetch_optional(&pool)
+        .await?;
+    let audit = audit.expect("audit_log VOUCHER_VOID wajib ada");
+    assert_eq!(audit.0, "VOUCHER_VOID");
+    assert_eq!(audit.1, Some(voucher_id));
+    assert_eq!(audit.2.as_deref(), Some("Salah input transaksi kasir"));
+    assert_eq!(audit.3.as_deref(), Some(admin_id.to_string().as_str()));
+    assert_eq!(audit.4.as_deref(), Some("127.0.0.1"));
+
+    cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_voucher_void_rejected_after_cutoff() -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+        setup_void_fixture(&pool, uid).await?;
+    let date = today_wib_date();
+    let (voucher_id, _) = insert_used_voucher(
+        &pool,
+        staff_id,
+        tenant_id,
+        cashier_id,
+        date,
+        format!("void_late_{}", uid),
+        5000,
+    )
+    .await?;
+
+    let err = voucher_kantin_backend::routes::admin::void_voucher_at(
+        &pool,
+        voucher_id,
+        admin_id,
+        Some("127.0.0.1"),
+        "Salah input transaksi kasir",
+        wib_at(date, 16, 6),
+    )
+    .await
+    .expect_err("void sesudah 16:05 WIB harus ditolak");
+    assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
+    assert!(err.1 .0["error"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase()
+        .contains("16:05"));
+
+    let status: String = sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+        .bind(voucher_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(status, "used");
+
+    cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_voucher_void_rejects_missing_or_short_reason(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+        setup_void_fixture(&pool, uid).await?;
+    let date = today_wib_date();
+    let (voucher_id, _) = insert_used_voucher(
+        &pool,
+        staff_id,
+        tenant_id,
+        cashier_id,
+        date,
+        format!("void_reason_{}", uid),
+        5000,
+    )
+    .await?;
+
+    for bad_reason in ["", "   ", "abcd", "  abc  "] {
+        let err = voucher_kantin_backend::routes::admin::void_voucher_at(
+            &pool,
+            voucher_id,
+            admin_id,
+            Some("127.0.0.1"),
+            bad_reason,
+            wib_at(date, 10, 0),
+        )
+        .await
+        .expect_err("alasan kosong/terlalu pendek harus ditolak");
+        assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    let status: String = sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+        .bind(voucher_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(status, "used");
+
+    cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_voucher_void_http_rejects_finance_and_anonymous(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::post;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::{admin, auth};
+    use voucher_kantin_backend::AppState;
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+    let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+        setup_void_fixture(&pool, uid).await?;
+    let date = today_wib_date();
+    let (voucher_id, _) = insert_used_voucher(
+        &pool,
+        staff_id,
+        tenant_id,
+        cashier_id,
+        date,
+        format!("void_http_{}", uid),
+        5000,
+    )
+    .await?;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(30, 60),
+        rate_limiter_short_code: RateLimiter::new(30, 60),
+        rate_limiter_pair: RateLimiter::new(30, 60),
+        rate_limiter_login: RateLimiter::new(30, 60),
+    });
+    let routes = axum::Router::new()
+        .route("/vouchers/:id/void", post(admin::handle_admin_voucher_void))
+        .route_layer(from_fn_with_state(state.clone(), auth::admin_auth_middleware));
+    let app = axum::Router::new()
+        .nest("/api/admin", routes)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let now_unix = Utc::now().timestamp();
+    let finance_cookie = format!(
+        "finance_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: finance_id,
+                display_name: "Finance Void".to_string(),
+                role: "finance".to_string(),
+                session_version: 1,
+            },
+            now_unix + 900,
+            now_unix + 3600,
+        )
+    );
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({ "reason": "Alasan void valid" });
+
+    let anon = client
+        .post(format!("http://{}/api/admin/vouchers/{}/void", addr, voucher_id))
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(anon.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let finance = client
+        .post(format!("http://{}/api/admin/vouchers/{}/void", addr, voucher_id))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(finance.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    srv.abort();
+
+    let status: String = sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+        .bind(voucher_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(status, "used");
+
+    cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_voucher_void_rejected_when_settlement_has_payout(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+        setup_void_fixture(&pool, uid).await?;
+    let date = today_wib_date();
+    let (voucher_id, _) = insert_used_voucher(
+        &pool,
+        staff_id,
+        tenant_id,
+        cashier_id,
+        date,
+        format!("void_payout_{}", uid),
+        5000,
+    )
+    .await?;
+
+    let payout_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at) VALUES (NULL, $1, 5000, 'pending'::payout_status, $2, now()) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(finance_id)
+    .fetch_one(&pool)
+    .await?;
+    let settlement_id: i64 = sqlx::query_scalar(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, $2, 1, 5000, 'ready'::settlement_status, $3) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(date)
+    .bind(payout_id)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("UPDATE vouchers SET settlement_id = $1 WHERE id = $2")
+        .bind(settlement_id)
+        .bind(voucher_id)
+        .execute(&pool)
+        .await?;
+
+    let err = voucher_kantin_backend::routes::admin::void_voucher_at(
+        &pool,
+        voucher_id,
+        admin_id,
+        Some("127.0.0.1"),
+        "Salah input transaksi kasir",
+        wib_at(date, 10, 0),
+    )
+    .await
+    .expect_err("voucher yang sudah punya payout tidak boleh di-void");
+    assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
+    assert!(err.1 .0["error"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase()
+        .contains("payout"));
+
+    let status: String = sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+        .bind(voucher_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(status, "used");
+
+    cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_voucher_void_rescan_result_void_and_excluded_from_today_total(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+        setup_void_fixture(&pool, uid).await?;
+    let date = today_wib_date();
+    let staff_id_2: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active) VALUES ($1, 'Staff Void 2', $2, 'IT', true) RETURNING id",
+    )
+    .bind(format!("VOID2-{}", uid))
+    .bind(format!("void2_{}@upitra.ac.id", uid))
+    .fetch_one(&pool)
+    .await?;
+    let (voucher_used_id, _) = insert_used_voucher(
+        &pool,
+        staff_id,
+        tenant_id,
+        cashier_id,
+        date,
+        format!("void_today_ok_{}", uid),
+        5000,
+    )
+    .await?;
+    let (voucher_void_id, token_hash_void) = insert_used_voucher(
+        &pool,
+        staff_id_2,
+        tenant_id,
+        cashier_id,
+        date,
+        format!("void_today_void_{}", uid),
+        7500,
+    )
+    .await?;
+
+    voucher_kantin_backend::routes::admin::void_voucher_at(
+        &pool,
+        voucher_void_id,
+        admin_id,
+        Some("127.0.0.1"),
+        "Salah input transaksi kasir",
+        wib_at(date, 10, 0),
+    )
+    .await
+    .expect("void harus berhasil sebelum cutoff");
+
+    let rescan = scan_by_token_hash(&pool, &token_hash_void, tenant_id, cashier_id, None).await?;
+    assert_eq!(rescan.result, "void");
+    assert!(!rescan.success);
+
+    let stats = db::get_tenant_today_stats(&pool, tenant_id).await?;
+    assert_eq!(stats.count, 1, "hitung hanya voucher used, bukan void");
+    assert_eq!(stats.total, 5000, "total uang tidak boleh menghitung voucher void");
+    assert_eq!(stats.recent.len(), 2);
+    let void_row = stats
+        .recent
+        .iter()
+        .find(|r| r.amount == 7500)
+        .expect("baris void harus tampil di riwayat hari ini");
+    assert!(void_row.voided, "baris void harus ditandai voided");
+    let used_row = stats
+        .recent
+        .iter()
+        .find(|r| r.amount == 7500 && !r.voided);
+    assert!(used_row.is_none());
+    assert!(stats.recent.iter().any(|r| r.amount == 5000 && !r.voided));
+
+    let _ = voucher_used_id;
+    let _ = sqlx::query("DELETE FROM vouchers WHERE staff_id = $1")
+        .bind(staff_id_2)
+        .execute(&pool)
+        .await;
+    cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = $1")
+        .bind(staff_id_2)
+        .execute(&pool)
+        .await;
+    Ok(())
+}

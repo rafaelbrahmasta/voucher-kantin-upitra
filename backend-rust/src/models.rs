@@ -191,6 +191,8 @@ pub struct RecentScanItem {
     pub unit: String,
     pub amount: i32,
     pub used_at: String,
+    #[serde(default)]
+    pub voided: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

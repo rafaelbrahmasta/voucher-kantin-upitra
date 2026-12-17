@@ -431,8 +431,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/transactions", get(routes::admin::handle_transactions))
         .route("/vouchers", get(routes::admin::handle_admin_vouchers_list))
         .route(
-            "/issue-vouchers",
-            post(routes::admin::handle_admin_issue_vouchers),
+            "/vouchers/:id/void",
+            post(routes::admin::handle_admin_voucher_void),
+        )
+        .route(
+            "/vouchers/issue",
+            post(routes::admin::handle_admin_issue_single_voucher),
         )
         .route(
             "/vouchers/issue",

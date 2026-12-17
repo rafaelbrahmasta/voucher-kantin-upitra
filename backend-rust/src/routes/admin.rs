@@ -656,6 +656,7 @@ pub async fn handle_transactions(
                 chrono::Utc::now().with_timezone(&wib).to_rfc3339()
             };
             serde_json::json!({
+                "ID": r.get::<i64, _>("id"),
                 "At": at_iso,
                 "Staff": r.get::<String, _>("staff"),
                 "Unit": r.get::<String, _>("unit"),
@@ -778,6 +779,194 @@ pub async fn handle_admin_vouchers_list(
         .collect();
 
     Ok(Json(serde_json::json!(vouchers)))
+}
+
+// Void Voucher oleh Admin IT
+
+const VOID_CUTOFF_HOUR: u32 = 16;
+const VOID_CUTOFF_MINUTE: u32 = 5;
+const VOID_REASON_MIN_CHARS: usize = 5;
+const VOID_REASON_MAX_CHARS: usize = 500;
+
+#[derive(Deserialize)]
+pub struct VoidVoucherRequest {
+    #[serde(default)]
+    pub reason: String,
+}
+
+type ApiError = (StatusCode, Json<serde_json::Value>);
+
+fn void_api_err(status: StatusCode, msg: impl Into<String>) -> ApiError {
+    (status, Json(serde_json::json!({ "error": msg.into() })))
+}
+
+fn validate_void_reason(raw_reason: &str) -> Result<String, ApiError> {
+    let reason = raw_reason.trim().to_string();
+    let count = reason.chars().count();
+    if count < VOID_REASON_MIN_CHARS {
+        return Err(void_api_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Alasan void wajib diisi minimal {} karakter (setelah trim).",
+                VOID_REASON_MIN_CHARS
+            ),
+        ));
+    }
+    if count > VOID_REASON_MAX_CHARS {
+        return Err(void_api_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Alasan void maksimal {} karakter.",
+                VOID_REASON_MAX_CHARS
+            ),
+        ));
+    }
+    Ok(reason)
+}
+
+/// Inti void voucher: semua pemeriksaan dan penulisan dalam satu transaksi.
+/// `now_wib` diterima sebagai parameter agar batas waktu dapat diuji secara deterministik.
+pub async fn void_voucher_at(
+    pool: &sqlx::PgPool,
+    voucher_id: i64,
+    admin_user_id: i64,
+    ip: Option<&str>,
+    raw_reason: &str,
+    now_wib: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<serde_json::Value, ApiError> {
+    let reason = validate_void_reason(raw_reason)?;
+
+    let internal = |e: sqlx::Error| db_err_internal("Gagal memproses void voucher", e);
+    let mut tx = pool.begin().await.map_err(internal)?;
+
+    let row = sqlx::query(
+        r#"
+        SELECT v.id, v.status::text AS status, v.voucher_date,
+               (s.payout_id IS NOT NULL) AS has_payout
+        FROM vouchers v
+        LEFT JOIN settlements s ON s.id = v.settlement_id
+        WHERE v.id = $1
+        FOR UPDATE OF v
+        "#,
+    )
+    .bind(voucher_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal)?;
+
+    let Some(row) = row else {
+        return Err((StatusCode::NOT_FOUND, Json(serde_json::json!({
+            "error": "Voucher tidak ditemukan."
+        }))));
+    };
+
+    let status: String = row.get("status");
+    if status != "used" {
+        return Err(void_api_err(
+            StatusCode::CONFLICT,
+            format!(
+                "Voucher tidak dapat di-void karena statusnya '{}' (harus 'used'/terpakai).",
+                status
+            ),
+        ));
+    }
+
+    let voucher_date: chrono::NaiveDate = row.get("voucher_date");
+    let today_wib = now_wib.date_naive();
+    if voucher_date != today_wib {
+        return Err(void_api_err(
+            StatusCode::CONFLICT,
+            format!(
+                "Voucher tidak dapat di-void karena tanggal voucher ({}) bukan hari ini WIB ({}).",
+                voucher_date, today_wib
+            ),
+        ));
+    }
+
+    let cutoff = chrono::NaiveTime::from_hms_opt(VOID_CUTOFF_HOUR, VOID_CUTOFF_MINUTE, 0)
+        .expect("jam cutoff valid");
+    if now_wib.time() >= cutoff {
+        return Err(void_api_err(
+            StatusCode::CONFLICT,
+            format!(
+                "Voucher tidak dapat di-void setelah pukul {:02}:{:02} WIB.",
+                VOID_CUTOFF_HOUR, VOID_CUTOFF_MINUTE
+            ),
+        ));
+    }
+
+    let has_payout: bool = row.get("has_payout");
+    if has_payout {
+        return Err(void_api_err(
+            StatusCode::CONFLICT,
+            "Voucher tidak dapat di-void karena sudah tertaut ke settlement yang memiliki payout (dana sudah diklaim).",
+        ));
+    }
+
+    sqlx::query(
+        "UPDATE vouchers SET status = 'void'::voucher_status, void_reason = $2 WHERE id = $1",
+    )
+    .bind(voucher_id)
+    .bind(&reason)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?;
+
+    crate::db::write_audit_log_tx(
+        &mut tx,
+        Some(admin_user_id),
+        "VOUCHER_VOID",
+        Some(voucher_id),
+        serde_json::json!({
+            "voucher_id": voucher_id,
+            "reason": reason,
+            "voucher_date": voucher_date.to_string(),
+        }),
+        Some(&reason),
+        ip,
+    )
+    .await
+    .map_err(internal)?;
+
+    tx.commit().await.map_err(internal)?;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "voucherId": voucher_id,
+        "reason": reason,
+    }))
+}
+
+pub async fn handle_admin_voucher_void(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(voucher_id): Path<i64>,
+    Json(payload): Json<VoidVoucherRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(admin_user_id) = get_admin_user_id(&jar, &state.config.qr_key) else {
+        return Err(void_api_err(
+            StatusCode::UNAUTHORIZED,
+            "Akses ditolak: hanya Admin Super IT yang dapat melakukan void voucher.",
+        ));
+    };
+
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let now_wib = crate::close_day::wib_now();
+
+    let result = void_voucher_at(
+        &state.pool,
+        voucher_id,
+        admin_user_id,
+        Some(&ip),
+        &payload.reason,
+        now_wib,
+    )
+    .await?;
+
+    Ok(Json(result))
 }
 
 // ── Trigger Job Penerbitan Voucher (Admin IT) ─────────────────────

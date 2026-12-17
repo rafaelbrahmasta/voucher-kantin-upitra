@@ -105,6 +105,14 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ staff_id: staffId, date }),
       }),
+    voidVoucher: (voucherId: number, reason: string) =>
+      request<{ ok: boolean; voucherId: number; reason: string }>(
+        `/admin/vouchers/${voucherId}/void`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason }),
+        }
+      ),
     getVouchers: (params?: { status?: string; q?: string; tanggal?: string }) => {
       const search = new URLSearchParams()
       if (params?.status) search.set('status', params.status)

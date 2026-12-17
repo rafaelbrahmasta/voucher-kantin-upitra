@@ -73,6 +73,7 @@ export interface MenuItem {
 }
 
 export interface Transaction {
+  ID?: number
   At: string
   Staff: string
   Unit: string
@@ -142,6 +143,7 @@ export interface RecentScanItem {
   short_code?: string
   amount: number
   used_at: string
+  voided?: boolean
 }
 
 export interface TodayData {

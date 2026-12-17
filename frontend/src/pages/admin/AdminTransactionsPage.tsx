@@ -12,6 +12,22 @@ import { handleUnauthorizedResponse } from '../../services/authSession'
 import { Transaction } from '../../types'
 import { Card, Badge, PageHeader } from '../../components/ui'
 
+const WIB_OFFSET_MS = 7 * 60 * 60 * 1000
+
+function getWibNow(): Date {
+  return new Date(Date.now() + WIB_OFFSET_MS)
+}
+
+function getTodayWibStr(): string {
+  return getWibNow().toISOString().slice(0, 10)
+}
+
+function isBeforeVoidCutoff(): boolean {
+  const now = getWibNow()
+  const minutes = now.getUTCHours() * 60 + now.getUTCMinutes()
+  return minutes < 16 * 60 + 5
+}
+
 export default function AdminTransactionsPage() {
   const [transactions, setTransactions] = useState<Transaction[]>([])
   const [loading, setLoading] = useState(true)
@@ -20,13 +36,18 @@ export default function AdminTransactionsPage() {
   const [pages, setPages] = useState(1)
   const [exporting, setExporting] = useState(false)
 
+  // Modal void voucher (khusus Admin)
+  const [voidTarget, setVoidTarget] = useState<Transaction | null>(null)
+  const [voidReason, setVoidReason] = useState('')
+  const [voidSubmitting, setVoidSubmitting] = useState(false)
+  const [voidError, setVoidError] = useState<string | null>(null)
+
   // Filter options
   const [units, setUnits] = useState<string[]>([])
   const [tenants, setTenants] = useState<Array<{ ID: number; Name: string }>>([])
 
-  const todayStr = () => new Date().toISOString().split('T')[0]
-  const [dari, setDari] = useState(todayStr)
-  const [sampai, setSampai] = useState(todayStr)
+  const [dari, setDari] = useState(getTodayWibStr)
+  const [sampai, setSampai] = useState(getTodayWibStr)
   const [selectedTenant, setSelectedTenant] = useState<number>(0)
   const [selectedUnit, setSelectedUnit] = useState<string>('')
 
@@ -94,6 +115,52 @@ export default function AdminTransactionsPage() {
       currency: 'IDR',
       maximumFractionDigits: 0,
     }).format(val)
+  }
+
+  const canVoid = (tx: Transaction) =>
+    !isFinance &&
+    typeof tx.ID === 'number' &&
+    !tx.Voided &&
+    tx.At.slice(0, 10) === getTodayWibStr() &&
+    isBeforeVoidCutoff()
+
+  const openVoidModal = (tx: Transaction) => {
+    setVoidTarget(tx)
+    setVoidReason('')
+    setVoidError(null)
+  }
+
+  const closeVoidModal = () => {
+    if (voidSubmitting) return
+    setVoidTarget(null)
+    setVoidReason('')
+    setVoidError(null)
+  }
+
+  const handleVoidSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!voidTarget || typeof voidTarget.ID !== 'number') return
+    const reason = voidReason.trim()
+    if (reason.length < 5) {
+      setVoidError('Alasan void wajib diisi minimal 5 karakter.')
+      return
+    }
+    if (reason.length > 500) {
+      setVoidError('Alasan void maksimal 500 karakter.')
+      return
+    }
+    setVoidSubmitting(true)
+    setVoidError(null)
+    try {
+      await api.admin.voidVoucher(voidTarget.ID, reason)
+      setVoidTarget(null)
+      setVoidReason('')
+      await loadTransactions(page)
+    } catch (err) {
+      setVoidError(err instanceof Error ? err.message : 'Gagal membatalkan voucher.')
+    } finally {
+      setVoidSubmitting(false)
+    }
   }
 
   return (
@@ -202,19 +269,20 @@ export default function AdminTransactionsPage() {
                 <th className="py-3.5 px-4">Stan Kantin</th>
                 <th className="py-3.5 px-4">Menu Pesanan</th>
                 <th className="py-3.5 px-4 text-right">Nominal Voucher</th>
+                {!isFinance && <th className="py-3.5 px-4 text-right">Aksi</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={5} className="py-12 text-center text-ink-secondary">
+                  <td colSpan={isFinance ? 5 : 6} className="py-12 text-center text-ink-secondary">
                     <div className="inline-block w-6 h-6 border-2 border-brand-blue border-t-transparent rounded-full animate-spin mb-2"></div>
                     <p>Memuat riwayat transaksi...</p>
                   </td>
                 </tr>
               ) : transactions.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-12 text-center text-ink-secondary">
+                  <td colSpan={isFinance ? 5 : 6} className="py-12 text-center text-ink-secondary">
                     <ReceiptText className="w-8 h-8 mx-auto text-slate-300 mb-2" strokeWidth={1.5} />
                     <p className="font-semibold text-ink">
                       Tidak ada transaksi ditemukan pada rentang ini.
@@ -269,6 +337,21 @@ export default function AdminTransactionsPage() {
                         </span>
                       )}
                     </td>
+                    {!isFinance && (
+                      <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                        {canVoid(tx) ? (
+                          <button
+                            type="button"
+                            onClick={() => openVoidModal(tx)}
+                            className="min-h-[36px] inline-flex items-center px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold rounded-lg transition-colors cursor-pointer"
+                          >
+                            Void
+                          </button>
+                        ) : (
+                          <span className="text-ink-muted">-</span>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 ))
               )}
@@ -308,6 +391,66 @@ export default function AdminTransactionsPage() {
           </div>
         )}
       </Card>
+
+      {voidTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Void Voucher"
+        >
+          <div className="w-full max-w-md bg-surface rounded-2xl border border-line shadow-card p-5 space-y-4">
+            <div>
+              <h2 className="text-sm font-bold text-ink">Void Voucher</h2>
+              <p className="text-xs text-ink-secondary mt-1">
+                Voucher atas nama <strong className="text-ink">{voidTarget.Staff}</strong> (
+                {formatRupiah(voidTarget.Amount)}) akan dibatalkan. Tindakan ini tidak dapat
+                dibatalkan.
+              </p>
+            </div>
+            <form onSubmit={handleVoidSubmit} className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-secondary mb-1.5">
+                  Alasan Void
+                </label>
+                <textarea
+                  value={voidReason}
+                  onChange={(e) => setVoidReason(e.target.value)}
+                  rows={4}
+                  maxLength={500}
+                  placeholder="Tuliskan alasan void (minimal 5 karakter)..."
+                  className="w-full bg-subtle border border-line rounded-xl px-3 py-2.5 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                />
+                <div className="text-[10px] text-ink-muted mt-1 text-right">
+                  {voidReason.trim().length}/500
+                </div>
+              </div>
+              {voidError && (
+                <div className="bg-rose-50 border border-rose-200 text-rose-700 text-[11px] p-3 rounded-xl">
+                  {voidError}
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={closeVoidModal}
+                  disabled={voidSubmitting}
+                  className="min-h-[40px] px-4 py-2 rounded-xl border border-line bg-surface hover:bg-slate-50 text-ink text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={voidSubmitting}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                >
+                  {voidSubmitting ? 'Memproses...' : 'Konfirmasi Void'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
