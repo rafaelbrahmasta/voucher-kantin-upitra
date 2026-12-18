@@ -244,13 +244,58 @@ pub async fn handle_finance_payouts(
         .await
         .map_err(internal_error)?;
 
+    // Tunggakan: tanggal SEBELUM tanggal yang dilihat (maksimal 31 hari ke belakang)
+    // yang memiliki voucher 'used' tetapi belum terbayar. Dianggap belum terbayar bila
+    // settlement belum dibuat, atau settlement masih 'ready' dan belum tertaut payout.
+    let arrears_sql = r#"
+        SELECT v.used_by_tenant_id AS tenant_id,
+               v.voucher_date AS business_date,
+               count(*)::bigint AS count,
+               COALESCE(sum(v.amount), 0)::bigint AS amount
+        FROM vouchers v
+        LEFT JOIN settlements s
+            ON s.tenant_id = v.used_by_tenant_id
+           AND s.business_date = v.voucher_date
+        WHERE v.status = 'used'
+          AND v.used_by_tenant_id IS NOT NULL
+          AND v.voucher_date < $1::date
+          AND v.voucher_date >= $1::date - 31
+          AND (
+              s.id IS NULL
+              OR (s.status = 'ready'::settlement_status AND s.payout_id IS NULL)
+          )
+        GROUP BY v.used_by_tenant_id, v.voucher_date
+        ORDER BY v.used_by_tenant_id ASC, v.voucher_date ASC
+    "#;
+
+    let arrears_rows = sqlx::query(arrears_sql)
+        .bind(&date_str)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?;
+
+    let mut arrears_by_tenant: std::collections::HashMap<i64, Vec<(String, i64, i64)>> =
+        std::collections::HashMap::new();
+    for r in &arrears_rows {
+        let tenant_id: i64 = r.get("tenant_id");
+        let business_date: chrono::NaiveDate = r.get("business_date");
+        let count: i64 = r.get("count");
+        let amount: i64 = r.get("amount");
+        arrears_by_tenant
+            .entry(tenant_id)
+            .or_default()
+            .push((business_date.format("%Y-%m-%d").to_string(), count, amount));
+    }
+
     let mut total_count: i64 = 0;
     let mut total_amount: i64 = 0;
+    let mut total_arrears_amount: i64 = 0;
     let mut pending_bank_changes_count: usize = 0;
 
     let payouts: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
+            let tenant_id: i64 = r.get("id");
             let count: i64 = r.get("count");
             let amount: i64 = r.get("amount");
             let settlement_paid: bool = r.get("transferred");
@@ -271,8 +316,23 @@ pub async fn handle_finance_payouts(
             total_count += count;
             total_amount += amount;
 
+            let tenant_arrears = arrears_by_tenant.remove(&tenant_id).unwrap_or_default();
+            let arrears_amount: i64 = tenant_arrears.iter().map(|(_, _, a)| *a).sum();
+            let total_with_arrears = amount + arrears_amount;
+            total_arrears_amount += arrears_amount;
+            let arrears_json: Vec<serde_json::Value> = tenant_arrears
+                .into_iter()
+                .map(|(date, count, amount)| {
+                    serde_json::json!({
+                        "date": date,
+                        "count": count,
+                        "amount": amount,
+                    })
+                })
+                .collect();
+
             serde_json::json!({
-                "id": r.get::<i64, _>("id"),
+                "id": tenant_id,
                 "name": r.get::<String, _>("name"),
                 "stall": r.get::<String, _>("stall"),
                 "owner": r.get::<String, _>("owner"),
@@ -289,6 +349,8 @@ pub async fn handle_finance_payouts(
                 "receiptNo": receipt_no,
                 "disputeReason": dispute_reason,
                 "cancelledReason": cancelled_reason,
+                "arrears": arrears_json,
+                "totalWithArrears": total_with_arrears,
             })
         })
         .collect();
@@ -299,15 +361,22 @@ pub async fn handle_finance_payouts(
         "payouts": payouts,
         "totalCount": total_count,
         "totalAmount": total_amount,
+        "totalWithArrears": total_amount + total_arrears_amount,
         "pendingBankChangesCount": pending_bank_changes_count,
     })))
 }
+
+/// Batas maksimum jumlah tanggal pada satu klaim pencairan multi-hari.
+pub const MAX_CLAIM_DATES: usize = 31;
 
 #[derive(serde::Deserialize)]
 pub struct PayoutClaimRequest {
     #[serde(rename = "tenantId")]
     pub tenant_id: i64,
     pub date: String,
+    /// Opsional: daftar tanggal bisnis yang akan dicairkan dalam satu payout.
+    #[serde(default)]
+    pub dates: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -316,7 +385,10 @@ pub struct ClaimResult {
     /// sehingga payout `pending` selalu `None` dan tidak menghabiskan nomor urut.
     pub receipt_no: Option<String>,
     pub payout_id: i64,
+    /// Dipertahankan untuk kompatibilitas: berisi settlement pertama.
     pub settlement_id: i64,
+    /// Seluruh settlement yang tercakup dalam payout ini (satu per tanggal bisnis).
+    pub settlement_ids: Vec<i64>,
     pub count: i64,
     pub amount: i64,
 }
@@ -550,16 +622,126 @@ pub async fn claim_payout_with_ip(
     now_wib: chrono::DateTime<chrono::FixedOffset>,
     client_ip: Option<&str>,
 ) -> Result<ClaimResult, ClaimError> {
+    claim_payout_internal(
+        pool,
+        tenant_id,
+        vec![claim_date],
+        false,
+        user_id,
+        now_wib,
+        client_ip,
+    )
+    .await
+}
+
+/// Klaim pencairan untuk beberapa tanggal bisnis sekaligus dalam satu payout.
+pub async fn claim_payout_dates(
+    pool: &sqlx::PgPool,
+    tenant_id: i64,
+    dates: &[chrono::NaiveDate],
+    user_id: i64,
+    now_wib: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<ClaimResult, ClaimError> {
+    claim_payout_dates_with_ip(pool, tenant_id, dates, user_id, now_wib, None).await
+}
+
+/// Sama seperti `claim_payout_dates`, tetapi mencatat IP pemanggil pada audit_log.
+pub async fn claim_payout_dates_with_ip(
+    pool: &sqlx::PgPool,
+    tenant_id: i64,
+    dates: &[chrono::NaiveDate],
+    user_id: i64,
+    now_wib: chrono::DateTime<chrono::FixedOffset>,
+    client_ip: Option<&str>,
+) -> Result<ClaimResult, ClaimError> {
+    if dates.is_empty() {
+        return Err(ClaimError::InvalidDate(
+            "Daftar tanggal pencairan wajib berisi minimal satu tanggal.".to_string(),
+        ));
+    }
+    if dates.len() > MAX_CLAIM_DATES {
+        return Err(ClaimError::InvalidDate(format!(
+            "Maksimal {} tanggal dalam satu pencairan.",
+            MAX_CLAIM_DATES
+        )));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for d in dates {
+        if !seen.insert(*d) {
+            return Err(ClaimError::InvalidDate(format!(
+                "Tanggal duplikat dalam daftar pencairan: {}.",
+                d
+            )));
+        }
+    }
+
+    let mut sorted = dates.to_vec();
+    sorted.sort();
+
+    let today_wib = now_wib.date_naive();
+    let closing_time = chrono::NaiveTime::from_hms_opt(16, 0, 0).unwrap();
+    for d in &sorted {
+        if *d > today_wib {
+            return Err(ClaimError::FutureDate);
+        }
+        if *d == today_wib && now_wib.time() < closing_time {
+            return Err(ClaimError::BeforeCutoff);
+        }
+        if matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+            return Err(ClaimError::InvalidDate(format!(
+                "Tanggal {} bukan hari kerja (akhir pekan).",
+                d
+            )));
+        }
+    }
+
+    let holiday_date: Option<chrono::NaiveDate> = sqlx::query_scalar(
+        "SELECT date FROM holidays WHERE date = ANY($1) ORDER BY date ASC LIMIT 1",
+    )
+    .bind(&sorted)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ClaimError::DbError(format!("Gagal memeriksa hari libur: {}", e)))?;
+    if let Some(h) = holiday_date {
+        return Err(ClaimError::InvalidDate(format!(
+            "Tanggal {} adalah hari libur sehingga tidak dapat dicairkan.",
+            h
+        )));
+    }
+
+    claim_payout_internal(
+        pool,
+        tenant_id,
+        sorted,
+        true,
+        user_id,
+        now_wib,
+        client_ip,
+    )
+    .await
+}
+
+async fn claim_payout_internal(
+    pool: &sqlx::PgPool,
+    tenant_id: i64,
+    dates: Vec<chrono::NaiveDate>,
+    multi_day: bool,
+    user_id: i64,
+    now_wib: chrono::DateTime<chrono::FixedOffset>,
+    client_ip: Option<&str>,
+) -> Result<ClaimResult, ClaimError> {
     use sqlx::Row;
 
     let today_wib = now_wib.date_naive();
-    if claim_date > today_wib {
-        return Err(ClaimError::FutureDate);
-    }
-
     let closing_time = chrono::NaiveTime::from_hms_opt(16, 0, 0).unwrap();
-    if claim_date == today_wib && now_wib.time() < closing_time {
-        return Err(ClaimError::BeforeCutoff);
+    for d in &dates {
+        if *d > today_wib {
+            return Err(ClaimError::FutureDate);
+        }
+        if *d == today_wib && now_wib.time() < closing_time {
+            return Err(ClaimError::BeforeCutoff);
+        }
     }
 
     // Seluruh proses pencairan kas dibungkus dalam SATU transaksi database dengan ROW LOCKING
@@ -592,30 +774,52 @@ pub async fn claim_payout_with_ip(
     //    Urutan kunci voucher -> settlement harus sama dengan void_voucher_at
     //    agar dua transaksi tidak saling menunggu (deadlock).
     //    (a) belum punya settlement_id, atau
-    //    (b) sudah ter-link ke settlement tenant+tanggal ini
+    //    (b) sudah ter-link ke settlement tenant+tanggal yang sama
     //        (mis. dibuat close_day, atau payout sebelumnya dibatalkan/disanggah).
     //    Filter payout_id sengaja tidak dipakai di sini karena settlement dengan
     //    payout pending basi baru dilepaskan pada langkah 1b di bawah.
-    // B1: Pakai claim_date (NaiveDate) untuk bind SQL
     let lock_vouchers_sql = r#"
-        SELECT v.id, v.amount
+        SELECT v.id, v.amount, v.voucher_date
         FROM vouchers v
         LEFT JOIN settlements s ON s.id = v.settlement_id
         WHERE v.used_by_tenant_id = $1
-          AND v.voucher_date = $2
+          AND v.voucher_date = ANY($2)
           AND v.status = 'used'
           AND (
               v.settlement_id IS NULL
-              OR (s.tenant_id = $1 AND s.business_date = $2)
+              OR (s.tenant_id = $1 AND s.business_date = v.voucher_date)
           )
+        ORDER BY v.voucher_date ASC, v.id ASC
         FOR UPDATE OF v
     "#;
-    let voucher_rows: Vec<(i64, i32)> = sqlx::query_as(lock_vouchers_sql)
+    let voucher_rows: Vec<(i64, i32, chrono::NaiveDate)> = sqlx::query_as(lock_vouchers_sql)
         .bind(tenant_id)
-        .bind(claim_date)
+        .bind(&dates)
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| ClaimError::DbError(e.to_string()))?;
+
+    let mut vouchers_by_date: std::collections::BTreeMap<
+        chrono::NaiveDate,
+        Vec<(i64, i32)>,
+    > = std::collections::BTreeMap::new();
+    for (id, amount, business_date) in voucher_rows {
+        vouchers_by_date
+            .entry(business_date)
+            .or_default()
+            .push((id, amount));
+    }
+
+    if multi_day {
+        for d in &dates {
+            if vouchers_by_date
+                .get(d)
+                .map_or(true, |vouchers| vouchers.is_empty())
+            {
+                return Err(ClaimError::NoVouchers);
+            }
+        }
+    }
 
     // 1b. Batalkan payout pending basi milik tenant ini (created_at <= now() - 15 menit)
     //     sebelum INSERT payout baru, agar indeks unik parsial pending tidak memblokir klaim.
@@ -643,24 +847,43 @@ pub async fn claim_payout_with_ip(
 
     if !stale_rows.is_empty() {
         let stale_payout_ids: Vec<i64> = stale_rows.iter().map(|r| r.get("id")).collect();
-        let released_settlement_count = sqlx::query(
+        let released_rows = sqlx::query(
             r#"
             UPDATE settlements
             SET payout_id = NULL
             WHERE payout_id = ANY($1)
               AND status = 'ready'::settlement_status
+            RETURNING id, business_date, voucher_count, total_amount
             "#,
         )
         .bind(&stale_payout_ids)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| {
             ClaimError::DbError(format!(
                 "Gagal melepaskan settlement dari payout yang dibatalkan: {}",
                 e
             ))
-        })?
-        .rows_affected();
+        })?;
+
+        let mut released_settlement_ids = Vec::new();
+        let mut released_settlement_dates = Vec::new();
+        let mut released_settlements_json = Vec::new();
+        for row in &released_rows {
+            let sid: i64 = row.get("id");
+            let business_date: chrono::NaiveDate = row.get("business_date");
+            let voucher_count: i32 = row.get("voucher_count");
+            let total_amount: i32 = row.get("total_amount");
+            released_settlement_ids.push(sid);
+            released_settlement_dates.push(business_date.to_string());
+            released_settlements_json.push(serde_json::json!({
+                "settlement_id": sid,
+                "business_date": business_date.to_string(),
+                "voucher_count": voucher_count,
+                "total_amount": total_amount,
+            }));
+        }
+        let released_settlement_count = released_rows.len() as u64;
 
         let mut payouts_json = Vec::new();
         for row in &stale_rows {
@@ -684,6 +907,9 @@ pub async fn claim_payout_with_ip(
                 "tenant_id": tenant_id,
                 "cancelled_count": stale_rows.len(),
                 "released_settlement_count": released_settlement_count,
+                "released_settlement_ids": released_settlement_ids,
+                "released_settlement_dates": released_settlement_dates,
+                "released_settlements": released_settlements_json,
                 "payouts": payouts_json,
                 "rule": "pending lebih dari 15 menit (now() database) dibatalkan otomatis saat klaim baru",
             }),
@@ -699,41 +925,104 @@ pub async fn claim_payout_with_ip(
         })?;
     }
 
-    // 3. Kunci baris settlement jika ada dan cek status klaim (paid / sudah punya payout pending)
-    // B3: Penanganan eksplisit, error DB dibubbling up dan transaksi dirollback!
-    let check_sql = "SELECT status::text AS status, payout_id FROM settlements WHERE tenant_id = $1 AND business_date = $2 FOR UPDATE";
-    let settlement_opt: Option<(String, Option<i64>)> = sqlx::query_as(check_sql)
+    // 3. Kunci baris settlement dan cek status klaim (paid / sudah punya payout pending)
+    let mut settlement_status_by_date: std::collections::HashMap<
+        chrono::NaiveDate,
+        (String, Option<i64>),
+    > = std::collections::HashMap::new();
+
+    if multi_day {
+        let settlement_rows: Vec<(chrono::NaiveDate, String, Option<i64>)> = sqlx::query_as(
+            r#"
+            SELECT business_date, status::text AS status, payout_id
+            FROM settlements
+            WHERE tenant_id = $1 AND business_date = ANY($2)
+            ORDER BY business_date ASC
+            FOR UPDATE
+            "#,
+        )
         .bind(tenant_id)
-        .bind(claim_date)
-        .fetch_optional(&mut *tx)
+        .bind(&dates)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| ClaimError::DbError(format!("Gagal memeriksa status settlement: {}", e)))?;
+        for (business_date, status, payout_id) in settlement_rows {
+            settlement_status_by_date.insert(business_date, (status, payout_id));
+        }
+    } else {
+        let claim_date = dates[0];
+        let check_sql = "SELECT status::text AS status, payout_id FROM settlements WHERE tenant_id = $1 AND business_date = $2 FOR UPDATE";
+        let settlement_opt: Option<(String, Option<i64>)> = sqlx::query_as(check_sql)
+            .bind(tenant_id)
+            .bind(claim_date)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ClaimError::DbError(format!("Gagal memeriksa status settlement: {}", e)))?;
 
-    if let Some((status, payout_id)) = settlement_opt {
-        if status == "paid" {
+        if let Some((status, payout_id)) = settlement_opt.clone() {
+            if status == "paid" {
+                return Err(ClaimError::AlreadyPaid);
+            }
+            if payout_id.is_some() {
+                return Err(ClaimError::Conflict(
+                    "Pencairan untuk stan dan tanggal ini sudah dibuat dan masih menunggu konfirmasi."
+                        .to_string(),
+                ));
+            }
+        }
+        if let Some(value) = settlement_opt {
+            settlement_status_by_date.insert(claim_date, value);
+        }
+    }
+
+    let mut saw_paid = false;
+    let mut saw_conflict = false;
+    let mut claimable: Vec<(chrono::NaiveDate, Vec<i64>, i64, i64)> = Vec::new();
+    for d in &dates {
+        if let Some((status, payout_id)) = settlement_status_by_date.get(d) {
+            if status == "paid" {
+                saw_paid = true;
+                continue;
+            }
+            if payout_id.is_some() {
+                saw_conflict = true;
+                continue;
+            }
+        }
+
+        let vouchers = vouchers_by_date.get(d).cloned().unwrap_or_default();
+        if vouchers.is_empty() {
+            if multi_day {
+                continue;
+            }
+            return Err(ClaimError::NoVouchers);
+        }
+
+        let count = vouchers.len() as i64;
+        let amount: i64 = vouchers.iter().map(|(_, a)| *a as i64).sum();
+        let voucher_ids = vouchers.into_iter().map(|(id, _)| id).collect();
+        claimable.push((*d, voucher_ids, count, amount));
+    }
+
+    if claimable.is_empty() {
+        if saw_paid {
             return Err(ClaimError::AlreadyPaid);
         }
-        if payout_id.is_some() {
+        if saw_conflict {
             return Err(ClaimError::Conflict(
                 "Pencairan untuk stan dan tanggal ini sudah dibuat dan masih menunggu konfirmasi."
                     .to_string(),
             ));
         }
-    }
-
-    if voucher_rows.is_empty() {
         return Err(ClaimError::NoVouchers);
     }
 
-    let count = voucher_rows.len() as i64;
-    let amount: i64 = voucher_rows.iter().map(|(_, a)| *a as i64).sum();
-    let voucher_ids: Vec<i64> = voucher_rows.into_iter().map(|(id, _)| id).collect();
+    let total_count: i64 = claimable.iter().map(|(_, _, c, _)| *c).sum();
+    let total_amount: i64 = claimable.iter().map(|(_, _, _, a)| *a).sum();
 
-    // 4. Buat catatan payout berstatus 'pending'.
+    // 4. Buat satu catatan payout berstatus 'pending' untuk seluruh tanggal.
     //    Nomor kwitansi (KW-YYYYMMDD-XXX) SENGAJA dibiarkan NULL saat pending dan
     //    baru diterbitkan di `handle_payout_confirm` (saat status menjadi `transferred`).
-    //    Dengan begitu payout yang batal/disanggah/kedaluwarsa tidak menghabiskan
-    //    nomor urut kuitansi, sehingga urutan kuitansi tetap rapat (-001, -002, ...).
     // B2: Hapus ON CONFLICT DO UPDATE. Gunakan INSERT biasa; unique violation (23505) -> 409 Conflict.
     let ins_payout_sql = r#"
         INSERT INTO payouts (tenant_id, amount, status, created_by)
@@ -743,7 +1032,7 @@ pub async fn claim_payout_with_ip(
 
     let payout_row = match sqlx::query(ins_payout_sql)
         .bind(tenant_id)
-        .bind(amount as i32)
+        .bind(total_amount as i32)
         .bind(user_id)
         .fetch_one(&mut *tx)
         .await
@@ -764,7 +1053,7 @@ pub async fn claim_payout_with_ip(
 
     let payout_id: i64 = payout_row.get("id");
 
-    // 5. Upsert settlement. Status tetap 'ready' sampai payout dikonfirmasi.
+    // 5. Upsert settlement per tanggal. Status tetap 'ready' sampai payout dikonfirmasi.
     //    Update bersyarat + unique pending index mencegah dua klaim menggantung.
     let upsert_settlement_sql = r#"
         INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id, closed_at)
@@ -778,37 +1067,55 @@ pub async fn claim_payout_with_ip(
         WHERE settlements.status = 'ready' AND settlements.payout_id IS NULL
         RETURNING id
     "#;
-
-    let settlement_row: Option<(i64,)> = sqlx::query_as(upsert_settlement_sql)
-        .bind(tenant_id)
-        .bind(claim_date)
-        .bind(count as i32)
-        .bind(amount as i32)
-        .bind(payout_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| ClaimError::DbError(format!("Gagal mencatat settlement: {}", e)))?;
-
-    let settlement_id: i64 = settlement_row.map(|(id,)| id).ok_or_else(|| {
-        ClaimError::Conflict(
-            "Settlement untuk stan dan tanggal ini sudah terhubung ke payout lain.".to_string(),
-        )
-    })?;
-
-    // 6. Hubungkan seluruh voucher yang dikunci tadi ke settlement_id ini
     let upd_vouchers_sql = r#"
         UPDATE vouchers
         SET settlement_id = $1
         WHERE id = ANY($2)
     "#;
-    sqlx::query(upd_vouchers_sql)
-        .bind(settlement_id)
-        .bind(&voucher_ids)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            ClaimError::DbError(format!("Gagal menghubungkan voucher ke settlement: {}", e))
+
+    let mut settlement_ids = Vec::new();
+    let mut business_dates = Vec::new();
+    let mut settlements_json = Vec::new();
+    for (business_date, voucher_ids, count, amount) in &claimable {
+        let settlement_row: Option<(i64,)> = sqlx::query_as(upsert_settlement_sql)
+            .bind(tenant_id)
+            .bind(business_date)
+            .bind(*count as i32)
+            .bind(*amount as i32)
+            .bind(payout_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ClaimError::DbError(format!("Gagal mencatat settlement: {}", e)))?;
+
+        let settlement_id: i64 = settlement_row.map(|(id,)| id).ok_or_else(|| {
+            ClaimError::Conflict(
+                "Settlement untuk stan dan tanggal ini sudah terhubung ke payout lain.".to_string(),
+            )
         })?;
+
+        // 6. Hubungkan seluruh voucher pada tanggal ini ke settlement_id-nya.
+        sqlx::query(upd_vouchers_sql)
+            .bind(settlement_id)
+            .bind(voucher_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                ClaimError::DbError(format!("Gagal menghubungkan voucher ke settlement: {}", e))
+            })?;
+
+        settlement_ids.push(settlement_id);
+        business_dates.push(business_date.to_string());
+        settlements_json.push(serde_json::json!({
+            "settlement_id": settlement_id,
+            "business_date": business_date.to_string(),
+            "voucher_count": count,
+            "amount": amount,
+        }));
+    }
+
+    let first_settlement_id = *settlement_ids
+        .first()
+        .expect("minimal satu settlement berhasil diklaim");
 
     // 7. Audit sebagai langkah TERAKHIR sebelum commit (satu transaksi atomik).
     crate::db::write_audit_log_tx(
@@ -818,12 +1125,15 @@ pub async fn claim_payout_with_ip(
         None,
         serde_json::json!({
             "tenant_id": tenant_id,
-            "business_date": claim_date.to_string(),
+            "business_date": business_dates[0],
+            "business_dates": business_dates,
             "receipt_no": serde_json::Value::Null,
             "payout_id": payout_id,
-            "settlement_id": settlement_id,
-            "voucher_count": count,
-            "total_amount": amount,
+            "settlement_id": first_settlement_id,
+            "settlement_ids": settlement_ids,
+            "settlements": settlements_json,
+            "voucher_count": total_count,
+            "total_amount": total_amount,
         }),
         Some("Pencairan dana klaim kasir stan kantin (pending)"),
         client_ip,
@@ -839,9 +1149,10 @@ pub async fn claim_payout_with_ip(
     Ok(ClaimResult {
         receipt_no: None,
         payout_id,
-        settlement_id,
-        count,
-        amount,
+        settlement_id: first_settlement_id,
+        settlement_ids,
+        count: total_count,
+        amount: total_amount,
     })
 }
 
@@ -875,15 +1186,35 @@ pub async fn handle_finance_payout_claim(
     let now_wib = chrono::Utc::now().with_timezone(&wib);
 
     // C1: Panggil fungsi inti klaim pencairan (audit ditulis di dalam transaksi yang sama)
-    let res = claim_payout_with_ip(
-        &state.pool,
-        payload.tenant_id,
-        claim_date,
-        current_user_id,
-        now_wib,
-        Some(&client_ip),
-    )
-    .await
+    let res = match payload.dates {
+        None => {
+            claim_payout_with_ip(
+                &state.pool,
+                payload.tenant_id,
+                claim_date,
+                current_user_id,
+                now_wib,
+                Some(&client_ip),
+            )
+            .await
+        }
+        Some(raw_dates) => {
+            let mut parsed_dates = Vec::with_capacity(raw_dates.len());
+            for raw in &raw_dates {
+                let parsed = parse_strict_date(raw).map_err(|e| e.to_status_and_json())?;
+                parsed_dates.push(parsed);
+            }
+            claim_payout_dates_with_ip(
+                &state.pool,
+                payload.tenant_id,
+                &parsed_dates,
+                current_user_id,
+                now_wib,
+                Some(&client_ip),
+            )
+            .await
+        }
+    }
     .map_err(|e| e.to_status_and_json())?;
 
     Ok(Json(serde_json::json!({
@@ -891,6 +1222,7 @@ pub async fn handle_finance_payout_claim(
         "receiptNo": res.receipt_no,
         "payoutId": res.payout_id,
         "settlementId": res.settlement_id,
+        "settlementIds": res.settlement_ids,
         "amount": res.amount,
         "count": res.count,
     })))
@@ -1010,26 +1342,41 @@ pub async fn handle_payout_confirm(
         ));
     }
 
-    let settlement_row: Option<(i64,)> = sqlx::query_as(
+    let settlement_rows: Vec<(i64, chrono::NaiveDate, i32, i32)> = sqlx::query_as(
         r#"
         UPDATE settlements
         SET status = 'paid'::settlement_status,
             payout_id = $1,
             closed_at = now()
         WHERE payout_id = $1
-        RETURNING id
+        RETURNING id, business_date, voucher_count, total_amount
         "#,
     )
     .bind(payout_id)
-    .fetch_optional(&mut *tx)
+    .fetch_all(&mut *tx)
     .await
     .map_err(internal_error)?;
 
-    let Some((settlement_id,)) = settlement_row else {
+    if settlement_rows.is_empty() {
         return Err(conflict(
             "Settlement terkait payout ini tidak ditemukan; konfirmasi dibatalkan.",
         ));
-    };
+    }
+
+    let mut settlement_ids = Vec::new();
+    let mut settlement_dates = Vec::new();
+    let mut settlements_json = Vec::new();
+    for (sid, business_date, voucher_count, total_amount) in &settlement_rows {
+        settlement_ids.push(*sid);
+        settlement_dates.push(business_date.to_string());
+        settlements_json.push(serde_json::json!({
+            "settlement_id": sid,
+            "business_date": business_date.to_string(),
+            "voucher_count": voucher_count,
+            "amount": total_amount,
+        }));
+    }
+    let settlement_id = settlement_ids[0];
 
     crate::db::write_audit_log_tx(
         &mut tx,
@@ -1041,6 +1388,9 @@ pub async fn handle_payout_confirm(
             "tenant_confirmed_by": tenant_user_id,
             "payout_id": payout_id,
             "settlement_id": settlement_id,
+            "settlement_ids": settlement_ids,
+            "settlement_dates": settlement_dates,
+            "settlements": settlements_json,
             "receipt_no": receipt_no,
             "amount": amount,
             "window_minutes": PAYOUT_CONFIRM_WINDOW_MINUTES,
@@ -1057,6 +1407,7 @@ pub async fn handle_payout_confirm(
         "ok": true,
         "payoutId": payout_id,
         "settlementId": settlement_id,
+        "settlementIds": settlement_ids,
         "status": "transferred",
         "receiptNo": receipt_no,
         "amount": amount,
@@ -1152,14 +1503,34 @@ pub async fn handle_payout_dispute(
         return Err(conflict("Payout tidak dapat disanggah (sudah diproses)."));
     }
 
-    // Lepaskan settlement agar dana bisa diklaim ulang; voucher tetap ter-link.
-    let settlement_row: Option<(i64,)> =
-        sqlx::query_as("UPDATE settlements SET payout_id = NULL WHERE payout_id = $1 RETURNING id")
-            .bind(payout_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(internal_error)?;
-    let settlement_id = settlement_row.map(|(id,)| id);
+    // Lepaskan semua settlement agar dana bisa diklaim ulang; voucher tetap ter-link.
+    let settlement_rows: Vec<(i64, chrono::NaiveDate, i32, i32)> = sqlx::query_as(
+        r#"
+        UPDATE settlements
+        SET payout_id = NULL
+        WHERE payout_id = $1
+        RETURNING id, business_date, voucher_count, total_amount
+        "#,
+    )
+    .bind(payout_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+
+    let mut settlement_ids = Vec::new();
+    let mut settlement_dates = Vec::new();
+    let mut settlements_json = Vec::new();
+    for (sid, business_date, voucher_count, total_amount) in &settlement_rows {
+        settlement_ids.push(*sid);
+        settlement_dates.push(business_date.to_string());
+        settlements_json.push(serde_json::json!({
+            "settlement_id": sid,
+            "business_date": business_date.to_string(),
+            "voucher_count": voucher_count,
+            "amount": total_amount,
+        }));
+    }
+    let settlement_id = settlement_ids.first().copied();
 
     crate::db::write_audit_log_tx(
         &mut tx,
@@ -1171,6 +1542,9 @@ pub async fn handle_payout_dispute(
             "tenant_confirmed_by": tenant_user_id,
             "payout_id": payout_id,
             "settlement_id": settlement_id,
+            "settlement_ids": settlement_ids,
+            "settlement_dates": settlement_dates,
+            "settlements": settlements_json,
             "receipt_no": receipt_no,
             "amount": amount,
             "dispute_reason": reason,
@@ -1187,6 +1561,7 @@ pub async fn handle_payout_dispute(
         "ok": true,
         "payoutId": payout_id,
         "settlementId": settlement_id,
+        "settlementIds": settlement_ids,
         "status": "disputed",
     })))
 }
@@ -1992,13 +2367,36 @@ pub async fn handle_finance_payout_cancel(
         ));
     }
 
-    let released_settlement_ids: Vec<i64> = sqlx::query_scalar(
-        "UPDATE settlements SET payout_id = NULL WHERE payout_id = $1 RETURNING id",
+    let released_settlement_rows: Vec<(i64, chrono::NaiveDate, i32, i32)> = sqlx::query_as(
+        r#"
+        UPDATE settlements
+        SET payout_id = NULL
+        WHERE payout_id = $1
+        RETURNING id, business_date, voucher_count, total_amount
+        "#,
     )
     .bind(payout_id)
     .fetch_all(&mut *tx)
     .await
     .map_err(internal_error)?;
+
+    let released_settlement_ids: Vec<i64> =
+        released_settlement_rows.iter().map(|(id, ..)| *id).collect();
+    let released_settlement_dates: Vec<String> = released_settlement_rows
+        .iter()
+        .map(|(_, d, ..)| d.to_string())
+        .collect();
+    let released_settlements: Vec<serde_json::Value> = released_settlement_rows
+        .iter()
+        .map(|(id, business_date, voucher_count, total_amount)| {
+            serde_json::json!({
+                "settlement_id": id,
+                "business_date": business_date.to_string(),
+                "voucher_count": voucher_count,
+                "amount": total_amount,
+            })
+        })
+        .collect();
 
     crate::db::write_audit_log_tx(
         &mut tx,
@@ -2012,6 +2410,8 @@ pub async fn handle_finance_payout_cancel(
             "amount": amount,
             "cancelled_reason": reason,
             "released_settlement_ids": released_settlement_ids,
+            "released_settlement_dates": released_settlement_dates,
+            "released_settlements": released_settlements,
         }),
         Some(&reason),
         Some(&client_ip),

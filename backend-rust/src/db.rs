@@ -1,6 +1,6 @@
 use crate::crypto::{self, generate_pairing_code, hash_pairing_code};
 use crate::models::*;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Utc};
 use sqlx::{PgPool, Row};
 
 pub async fn create_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
@@ -1708,6 +1708,121 @@ pub async fn get_tenant_today_stats(
         count: row.get("count"),
         total: row.get("total"),
         recent,
+    })
+}
+
+/// Riwayat scan voucher bulanan untuk satu stan kantin (`tenant_id`).
+/// Seluruh pengelompokan tanggal & jam memakai zona waktu WIB (`Asia/Jakarta`).
+/// Voucher berstatus `void` tetap ditampilkan pada daftar harian dengan `voided = true`,
+/// namun tidak dihitung ke total scan sah (`count`) maupun total nominal (`total`).
+pub async fn get_tenant_monthly_history(
+    pool: &PgPool,
+    tenant_id: i64,
+    month: NaiveDate,
+) -> Result<TenantHistoryData, sqlx::Error> {
+    use std::collections::BTreeMap;
+
+    let month_start = NaiveDate::from_ymd_opt(month.year(), month.month(), 1)
+        .expect("tanggal awal bulan selalu valid");
+    let next_month_start = if month_start.month() == 12 {
+        NaiveDate::from_ymd_opt(month_start.year() + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(month_start.year(), month_start.month() + 1, 1)
+    }
+    .expect("tanggal awal bulan berikutnya selalu valid");
+
+    let wib = FixedOffset::east_opt(7 * 3600).expect("offset WIB selalu valid");
+    let start_utc = month_start
+        .and_hms_opt(0, 0, 0)
+        .expect("jam 00:00:00 selalu valid")
+        .and_local_timezone(wib)
+        .unwrap()
+        .with_timezone(&Utc);
+    let end_utc = next_month_start
+        .and_hms_opt(0, 0, 0)
+        .expect("jam 00:00:00 selalu valid")
+        .and_local_timezone(wib)
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let rows = sqlx::query(
+        r#"
+        SELECT v.id,
+               s.name AS staff_name,
+               s.unit,
+               v.amount,
+               v.used_at,
+               (v.status = 'void') AS voided,
+               (v.used_at AT TIME ZONE 'Asia/Jakarta')::date AS wib_date,
+               TO_CHAR(v.used_at AT TIME ZONE 'Asia/Jakarta', 'HH24:MI') AS wib_time
+        FROM vouchers v
+        JOIN staff s ON s.id = v.staff_id
+        WHERE v.used_by_tenant_id = $1
+          AND v.used_at IS NOT NULL
+          AND v.used_at >= $2
+          AND v.used_at < $3
+          AND v.status IN ('used', 'void')
+        ORDER BY v.used_at DESC, v.id DESC
+        "#,
+    )
+    .bind(tenant_id)
+    .bind(start_utc)
+    .bind(end_utc)
+    .fetch_all(pool)
+    .await?;
+
+    let mut total_count: i64 = 0;
+    let mut total_amount: i64 = 0;
+    let mut total_void: i64 = 0;
+    let mut grouped: BTreeMap<NaiveDate, HistoryDayGroup> = BTreeMap::new();
+
+    for r in rows {
+        let id: i64 = r.get("id");
+        let staff_name: String = r.get("staff_name");
+        let unit: String = r.get("unit");
+        let amount: i32 = r.get("amount");
+        let used_at: DateTime<Utc> = r.get("used_at");
+        let voided: bool = r.get("voided");
+        let wib_date: NaiveDate = r.get("wib_date");
+        let wib_time: String = r.get("wib_time");
+
+        let day = grouped.entry(wib_date).or_insert_with(|| HistoryDayGroup {
+            date: wib_date.format("%Y-%m-%d").to_string(),
+            count: 0,
+            total: 0,
+            void_count: 0,
+            items: Vec::new(),
+        });
+
+        if voided {
+            total_void += 1;
+            day.void_count += 1;
+        } else {
+            total_count += 1;
+            total_amount += amount as i64;
+            day.count += 1;
+            day.total += amount as i64;
+        }
+
+        day.items.push(HistoryScanItem {
+            id,
+            staff_name,
+            unit,
+            amount,
+            used_at: used_at.to_rfc3339(),
+            time_wib: wib_time,
+            voided,
+        });
+    }
+
+    let days: Vec<HistoryDayGroup> = grouped.into_values().rev().collect();
+
+    Ok(TenantHistoryData {
+        month: month_start.format("%Y-%m").to_string(),
+        count: total_count,
+        total: total_amount,
+        void_count: total_void,
+        days,
     })
 }
 

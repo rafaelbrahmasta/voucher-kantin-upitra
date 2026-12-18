@@ -203,6 +203,36 @@ pub struct TodayData {
     pub recent: Vec<RecentScanItem>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryScanItem {
+    pub id: i64,
+    pub staff_name: String,
+    pub unit: String,
+    pub amount: i32,
+    pub used_at: String,
+    pub time_wib: String,
+    #[serde(default)]
+    pub voided: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryDayGroup {
+    pub date: String,
+    pub count: i64,
+    pub total: i64,
+    pub void_count: i64,
+    pub items: Vec<HistoryScanItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TenantHistoryData {
+    pub month: String,
+    pub count: i64,
+    pub total: i64,
+    pub void_count: i64,
+    pub days: Vec<HistoryDayGroup>,
+}
+
 // ── Transaksi ─────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

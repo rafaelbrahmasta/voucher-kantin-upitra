@@ -151,6 +151,277 @@ pub fn static_files_router(dist_path: &str) -> Router<()> {
     assets.merge(sw_js).merge(scan_entry).merge(spa)
 }
 
+/// Membentuk `Router` aplikasi lengkap beserta middleware keamanan, CORS, CSRF, dan berkas statis.
+pub fn build_app(state: Arc<AppState>) -> Router {
+    // CORS: Whitelist eksplisit — TIDAK mirror_request + allow_credentials.
+    // Sumber daftar origin yang sama juga dipakai middleware CSRF (csrf::allowed_origins).
+    let allowed_origins: Vec<axum::http::HeaderValue> = csrf::allowed_origins()
+        .iter()
+        .filter_map(|origin| origin.parse().ok())
+        .collect();
+
+    let cors = CorsLayer::new()
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::PUT,
+            axum::http::Method::PATCH,
+            axum::http::Method::DELETE,
+            axum::http::Method::OPTIONS,
+        ])
+        .allow_headers([
+            axum::http::header::AUTHORIZATION,
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::ACCEPT,
+            axum::http::HeaderName::from_static("x-requested-with"),
+        ])
+        .allow_credentials(true)
+        .allow_origin(tower_http::cors::AllowOrigin::list(allowed_origins));
+
+    // Cari letak frontend/dist
+    let dist_path = if Path::new("frontend/dist/index.html").exists() {
+        "frontend/dist"
+    } else if Path::new("../frontend/dist/index.html").exists() {
+        "../frontend/dist"
+    } else {
+        "frontend/dist"
+    };
+
+    // ── Rute Terproteksi: Admin Super IT ──────────────────────────────
+    let admin_routes = Router::new()
+        .route("/summary", get(routes::admin::handle_admin_summary))
+        .route(
+            "/staff",
+            get(routes::admin::handle_admin_staff_list)
+                .post(routes::admin::handle_admin_staff_create),
+        )
+        .route(
+            "/staff/:id",
+            get(routes::admin::handle_admin_staff_get)
+                .put(routes::admin::handle_admin_staff_update)
+                .delete(routes::admin::handle_admin_staff_delete),
+        )
+        .route(
+            "/staff/:id/toggle",
+            post(routes::admin::handle_admin_staff_toggle),
+        )
+        .route(
+            "/staff/:id/resend-voucher",
+            post(routes::admin::handle_admin_staff_resend_voucher),
+        )
+        .route(
+            "/staff/:id/voucher",
+            get(routes::admin::handle_admin_staff_get_voucher),
+        )
+        .route(
+            "/tenants",
+            get(routes::admin::handle_admin_tenants_list)
+                .post(routes::admin::handle_admin_tenant_create),
+        )
+        .route(
+            "/tenants/:id",
+            put(routes::admin::handle_admin_tenant_update)
+                .delete(routes::admin::handle_admin_tenant_delete),
+        )
+        .route(
+            "/tenants/:id/code",
+            post(routes::admin::handle_admin_tenant_issue_code),
+        )
+        .route(
+            "/tenants/:id/revoke",
+            post(routes::admin::handle_admin_tenant_revoke),
+        )
+        .route(
+            "/tenants/:id/menu",
+            get(routes::admin::handle_admin_tenant_menu_list)
+                .post(routes::admin::handle_admin_tenant_menu_create),
+        )
+        .route(
+            "/tenants/:id/menu/:menu_id",
+            put(routes::admin::handle_admin_tenant_menu_update)
+                .delete(routes::admin::handle_admin_tenant_menu_delete),
+        )
+        .route("/transactions", get(routes::admin::handle_transactions))
+        .route("/vouchers", get(routes::admin::handle_admin_vouchers_list))
+        .route(
+            "/issue-vouchers",
+            post(routes::admin::handle_admin_issue_vouchers),
+        )
+        .route(
+            "/vouchers/:id/void",
+            post(routes::admin::handle_admin_voucher_void),
+        )
+        .route(
+            "/vouchers/issue",
+            post(routes::admin::handle_admin_issue_single_voucher),
+        )
+        .route(
+            "/voucher-preview",
+            get(routes::admin::handle_admin_voucher_preview),
+        )
+        .route(
+            "/payouts/:id/adjust",
+            post(routes::admin::handle_admin_payout_adjust),
+        )
+        .route("/audit", get(routes::admin::handle_admin_audit))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            routes::auth::admin_auth_middleware,
+        ));
+
+    // ── Rute Terproteksi: Pegawai & Mail Outbox (Admin Super IT Only) ─
+    let employee_routes = routes::employees::employee_router(state.clone());
+    let mail_admin_routes = routes::mail_admin::mail_admin_router(state.clone());
+
+    // ── Rute Terproteksi: Biro Keuangan ───────────────────────────────
+    let finance_routes = Router::new()
+        .route("/summary", get(routes::finance::handle_finance_summary))
+        .route("/payouts", get(routes::finance::handle_finance_payouts))
+        .route(
+            "/payouts/claim",
+            post(routes::finance::handle_finance_payout_claim),
+        )
+        .route(
+            "/payouts/:id/cancel",
+            post(routes::finance::handle_finance_payout_cancel),
+        )
+        .route(
+            "/payouts/:id/receipt.pdf",
+            get(routes::finance::handle_finance_payout_receipt_pdf),
+        )
+        .route(
+            "/cash-report.pdf",
+            get(routes::finance::handle_finance_cash_report_pdf),
+        )
+        .route(
+            "/monthly.xlsx",
+            get(routes::finance::handle_finance_monthly_xlsx),
+        )
+        .route("/transactions", get(routes::admin::handle_transactions))
+        .route("/export", get(routes::finance::handle_finance_export))
+        .route(
+            "/tenants/:id/verify-bank",
+            post(routes::finance::handle_finance_verify_bank),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            routes::auth::finance_auth_middleware,
+        ));
+
+    let sso_enabled = state.config.is_ms_sso_enabled();
+    let disabled_sso = || async {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "error": "Login Microsoft SSO dinonaktifkan karena konfigurasi Entra ID (MS_TENANT_ID / CLIENT / REDIRECT_URI) belum lengkap."
+            })),
+        )
+    };
+
+    // Seluruh rute API (termasuk auth, employees, payout, scan) melewati
+    // middleware CSRF. Layer ini berada di luar route_layer autentikasi,
+    // sehingga pemeriksaan Origin/Referer berjalan SEBELUM cek sesi.
+    // Layanan file statis sengaja TIDAK memakai layer ini.
+    let mut api_routes = Router::new()
+        // Auth API publik
+        .route("/api/auth/me", get(routes::auth::handle_auth_me))
+        .route("/api/auth/login", post(routes::auth::handle_auth_login))
+        .route("/api/auth/logout", post(routes::auth::handle_auth_logout));
+
+    if sso_enabled {
+        api_routes = api_routes
+            .route(
+                "/api/auth/microsoft",
+                get(routes::auth::handle_microsoft_login),
+            )
+            .route(
+                "/api/auth/microsoft/callback",
+                get(routes::auth::handle_microsoft_callback),
+            );
+    } else {
+        api_routes = api_routes
+            .route("/api/auth/microsoft", get(disabled_sso))
+            .route("/api/auth/microsoft/callback", get(disabled_sso));
+    }
+
+    let api_routes = api_routes
+        // Scan / Kasir API
+        .route("/api/scan/me", get(routes::scan::handle_scan_me))
+        .route("/api/scan/pair", post(routes::scan::handle_scan_pair))
+        .route("/api/scan/tenants", get(routes::scan::handle_scan_tenants))
+        .route("/api/scan", post(routes::scan::handle_scan_qr))
+        .route("/api/scan/code", post(routes::scan::handle_scan_code))
+        .route("/api/today", get(routes::scan::handle_today))
+        .route("/api/history", get(routes::scan::handle_history))
+        .route("/api/menu", get(routes::scan::handle_menu))
+        // Logout kasir — hapus cookie tenant_sess & putus sesi di server
+        .route("/keluar", post(routes::scan::handle_scan_logout))
+        .route("/api/scan/logout", post(routes::scan::handle_scan_logout))
+        // Payout tenant (proteksi sesi tenant di dalam handler)
+        .route(
+            "/api/payout/pending",
+            get(routes::finance::handle_payout_pending),
+        )
+        .route(
+            "/api/payout/:id/confirm",
+            post(routes::finance::handle_payout_confirm),
+        )
+        .route(
+            "/api/payout/:id/dispute",
+            post(routes::finance::handle_payout_dispute),
+        )
+        // Pasang router admin, employees, dan finance yang terproteksi middleware
+        .nest("/api/admin", admin_routes)
+        .merge(employee_routes)
+        .merge(mail_admin_routes)
+        .nest("/api/finance", finance_routes)
+        .route_layer(middleware::from_fn(csrf::csrf_middleware));
+
+    let mut app_base = Router::new()
+        // Health check (tanpa CSRF & tanpa autentikasi)
+        .route("/healthz", get(routes::healthz::handle_healthz));
+
+    if sso_enabled {
+        app_base = app_base
+            .route("/auth/microsoft", get(routes::auth::handle_microsoft_login))
+            .route(
+                "/auth/microsoft/callback",
+                get(routes::auth::handle_microsoft_callback),
+            );
+    } else {
+        app_base = app_base
+            .route("/auth/microsoft", get(disabled_sso))
+            .route("/auth/microsoft/callback", get(disabled_sso));
+    }
+
+    app_base
+        .merge(api_routes)
+        // File statis frontend (kompresi gzip + Cache-Control hanya di sini;
+        // /api, /auth, dan PDF kuitansi tidak melalui layanan ini)
+        .merge(static_files_router(dist_path).with_state(()))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_CONTENT_TYPE_OPTIONS,
+            header::HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_FRAME_OPTIONS,
+            header::HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::HeaderName::from_static("referrer-policy"),
+            header::HeaderValue::from_static("strict-origin-when-cross-origin"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::HeaderName::from_static("content-security-policy"),
+            header::HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            ),
+        ))
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::registry()
@@ -338,274 +609,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rate_limiter_login: RateLimiter::new(5, 60), // Maksimal 5 percobaan login salah per menit
     });
 
-    // CORS: Whitelist eksplisit — TIDAK mirror_request + allow_credentials.
-    // Sumber daftar origin yang sama juga dipakai middleware CSRF (csrf::allowed_origins).
-    let allowed_origins: Vec<axum::http::HeaderValue> = csrf::allowed_origins()
-        .iter()
-        .filter_map(|origin| origin.parse().ok())
-        .collect();
-
-    let cors = CorsLayer::new()
-        .allow_methods([
-            axum::http::Method::GET,
-            axum::http::Method::POST,
-            axum::http::Method::PUT,
-            axum::http::Method::PATCH,
-            axum::http::Method::DELETE,
-            axum::http::Method::OPTIONS,
-        ])
-        .allow_headers([
-            axum::http::header::AUTHORIZATION,
-            axum::http::header::CONTENT_TYPE,
-            axum::http::header::ACCEPT,
-            axum::http::HeaderName::from_static("x-requested-with"),
-        ])
-        .allow_credentials(true)
-        .allow_origin(tower_http::cors::AllowOrigin::list(allowed_origins));
-
-    // Cari letak frontend/dist
-    let dist_path = if Path::new("frontend/dist/index.html").exists() {
-        "frontend/dist"
-    } else if Path::new("../frontend/dist/index.html").exists() {
-        "../frontend/dist"
-    } else {
-        "frontend/dist"
-    };
-
-
-
-    // ── Rute Terproteksi: Admin Super IT ──────────────────────────────
-    let admin_routes = Router::new()
-        .route("/summary", get(routes::admin::handle_admin_summary))
-        .route(
-            "/staff",
-            get(routes::admin::handle_admin_staff_list)
-                .post(routes::admin::handle_admin_staff_create),
-        )
-        .route(
-            "/staff/:id",
-            get(routes::admin::handle_admin_staff_get)
-                .put(routes::admin::handle_admin_staff_update)
-                .delete(routes::admin::handle_admin_staff_delete),
-        )
-        .route(
-            "/staff/:id/toggle",
-            post(routes::admin::handle_admin_staff_toggle),
-        )
-        .route(
-            "/staff/:id/resend-voucher",
-            post(routes::admin::handle_admin_staff_resend_voucher),
-        )
-        .route(
-            "/staff/:id/voucher",
-            get(routes::admin::handle_admin_staff_get_voucher),
-        )
-        .route(
-            "/tenants",
-            get(routes::admin::handle_admin_tenants_list)
-                .post(routes::admin::handle_admin_tenant_create),
-        )
-        .route(
-            "/tenants/:id",
-            put(routes::admin::handle_admin_tenant_update)
-                .delete(routes::admin::handle_admin_tenant_delete),
-        )
-        .route(
-            "/tenants/:id/code",
-            post(routes::admin::handle_admin_tenant_issue_code),
-        )
-        .route(
-            "/tenants/:id/revoke",
-            post(routes::admin::handle_admin_tenant_revoke),
-        )
-        .route(
-            "/tenants/:id/menu",
-            get(routes::admin::handle_admin_tenant_menu_list)
-                .post(routes::admin::handle_admin_tenant_menu_create),
-        )
-        .route(
-            "/tenants/:id/menu/:menu_id",
-            put(routes::admin::handle_admin_tenant_menu_update)
-                .delete(routes::admin::handle_admin_tenant_menu_delete),
-        )
-        .route("/transactions", get(routes::admin::handle_transactions))
-        .route("/vouchers", get(routes::admin::handle_admin_vouchers_list))
-        .route(
-            "/vouchers/:id/void",
-            post(routes::admin::handle_admin_voucher_void),
-        )
-        .route(
-            "/vouchers/issue",
-            post(routes::admin::handle_admin_issue_single_voucher),
-        )
-        .route(
-            "/vouchers/issue",
-            post(routes::admin::handle_admin_issue_single_voucher),
-        )
-        .route(
-            "/voucher-preview",
-            get(routes::admin::handle_admin_voucher_preview),
-        )
-        .route(
-            "/payouts/:id/adjust",
-            post(routes::admin::handle_admin_payout_adjust),
-        )
-        .route("/audit", get(routes::admin::handle_admin_audit))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            routes::auth::admin_auth_middleware,
-        ));
-
-    // ── Rute Terproteksi: Pegawai & Mail Outbox (Admin Super IT Only) ─
-    let employee_routes = routes::employees::employee_router(state.clone());
-    let mail_admin_routes = routes::mail_admin::mail_admin_router(state.clone());
-
-    // ── Rute Terproteksi: Biro Keuangan ───────────────────────────────
-    let finance_routes = Router::new()
-        .route("/summary", get(routes::finance::handle_finance_summary))
-        .route("/payouts", get(routes::finance::handle_finance_payouts))
-        .route(
-            "/payouts/claim",
-            post(routes::finance::handle_finance_payout_claim),
-        )
-        .route(
-            "/payouts/:id/cancel",
-            post(routes::finance::handle_finance_payout_cancel),
-        )
-        .route(
-            "/payouts/:id/receipt.pdf",
-            get(routes::finance::handle_finance_payout_receipt_pdf),
-        )
-        .route(
-            "/cash-report.pdf",
-            get(routes::finance::handle_finance_cash_report_pdf),
-        )
-        .route(
-            "/monthly.xlsx",
-            get(routes::finance::handle_finance_monthly_xlsx),
-        )
-        .route("/transactions", get(routes::admin::handle_transactions))
-        .route("/export", get(routes::finance::handle_finance_export))
-        .route(
-            "/tenants/:id/verify-bank",
-            post(routes::finance::handle_finance_verify_bank),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            routes::auth::finance_auth_middleware,
-        ));
-
-    let sso_enabled = state.config.is_ms_sso_enabled();
-    let disabled_sso = || async {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({
-                "error": "Login Microsoft SSO dinonaktifkan karena konfigurasi Entra ID (MS_TENANT_ID / CLIENT / REDIRECT_URI) belum lengkap."
-            })),
-        )
-    };
-
-    // Seluruh rute API (termasuk auth, employees, payout, scan) melewati
-    // middleware CSRF. Layer ini berada di luar route_layer autentikasi,
-    // sehingga pemeriksaan Origin/Referer berjalan SEBELUM cek sesi.
-    // Layanan file statis sengaja TIDAK memakai layer ini.
-    let mut api_routes = Router::new()
-        // Auth API publik
-        .route("/api/auth/me", get(routes::auth::handle_auth_me))
-        .route("/api/auth/login", post(routes::auth::handle_auth_login))
-        .route("/api/auth/logout", post(routes::auth::handle_auth_logout));
-
-    if sso_enabled {
-        api_routes = api_routes
-            .route(
-                "/api/auth/microsoft",
-                get(routes::auth::handle_microsoft_login),
-            )
-            .route(
-                "/api/auth/microsoft/callback",
-                get(routes::auth::handle_microsoft_callback),
-            );
-    } else {
-        api_routes = api_routes
-            .route("/api/auth/microsoft", get(disabled_sso))
-            .route("/api/auth/microsoft/callback", get(disabled_sso));
-    }
-
-    let api_routes = api_routes
-        // Scan / Kasir API
-        .route("/api/scan/me", get(routes::scan::handle_scan_me))
-        .route("/api/scan/pair", post(routes::scan::handle_scan_pair))
-        .route("/api/scan/tenants", get(routes::scan::handle_scan_tenants))
-        .route("/api/scan", post(routes::scan::handle_scan_qr))
-        .route("/api/scan/code", post(routes::scan::handle_scan_code))
-        .route("/api/today", get(routes::scan::handle_today))
-        .route("/api/menu", get(routes::scan::handle_menu))
-        // Logout kasir — hapus cookie tenant_sess & putus sesi di server
-        .route("/keluar", post(routes::scan::handle_scan_logout))
-        .route("/api/scan/logout", post(routes::scan::handle_scan_logout))
-        // Payout tenant (proteksi sesi tenant di dalam handler)
-        .route(
-            "/api/payout/pending",
-            get(routes::finance::handle_payout_pending),
-        )
-        .route(
-            "/api/payout/:id/confirm",
-            post(routes::finance::handle_payout_confirm),
-        )
-        .route(
-            "/api/payout/:id/dispute",
-            post(routes::finance::handle_payout_dispute),
-        )
-        // Pasang router admin, employees, dan finance yang terproteksi middleware
-        .nest("/api/admin", admin_routes)
-        .merge(employee_routes)
-        .merge(mail_admin_routes)
-        .nest("/api/finance", finance_routes)
-        .route_layer(middleware::from_fn(csrf::csrf_middleware));
-
-    let mut app_base = Router::new()
-        // Health check (tanpa CSRF & tanpa autentikasi)
-        .route("/healthz", get(routes::healthz::handle_healthz));
-
-    if sso_enabled {
-        app_base = app_base
-            .route("/auth/microsoft", get(routes::auth::handle_microsoft_login))
-            .route(
-                "/auth/microsoft/callback",
-                get(routes::auth::handle_microsoft_callback),
-            );
-    } else {
-        app_base = app_base
-            .route("/auth/microsoft", get(disabled_sso))
-            .route("/auth/microsoft/callback", get(disabled_sso));
-    }
-
-    let app = app_base
-        .merge(api_routes)
-        // File statis frontend (kompresi gzip + Cache-Control hanya di sini;
-        // /api, /auth, dan PDF kuitansi tidak melalui layanan ini)
-        .merge(static_files_router(dist_path).with_state(()))
-        .layer(SetResponseHeaderLayer::overriding(
-            header::X_CONTENT_TYPE_OPTIONS,
-            header::HeaderValue::from_static("nosniff"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            header::X_FRAME_OPTIONS,
-            header::HeaderValue::from_static("DENY"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            header::HeaderName::from_static("referrer-policy"),
-            header::HeaderValue::from_static("strict-origin-when-cross-origin"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            header::HeaderName::from_static("content-security-policy"),
-            header::HeaderValue::from_static(
-                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
-            ),
-        ))
-        .layer(cors)
-        .layer(TraceLayer::new_for_http())
-        .with_state(state);
+    let app = build_app(state);
 
     let bind_addr = if cfg.addr.starts_with(':') {
         format!("0.0.0.0{}", cfg.addr)
@@ -927,5 +931,176 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dummy_test_state(sso_enabled: bool) -> Arc<AppState> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/dummy")
+            .expect("lazy pool gagal dibuat");
+        let cfg = config::Config {
+            env: "dev".to_string(),
+            addr: "127.0.0.1:8080".to_string(),
+            database_url: "postgres://postgres:postgres@127.0.0.1:1/dummy".to_string(),
+            qr_key: b"smoke-test-qr-key-32-bytes-len!!".to_vec(),
+            short_key: b"smoke-test-short-key-32-bytes!!".to_vec(),
+            dev_tenant_id: 1,
+            dev_user_id: 1,
+            cookie_samesite: "strict".to_string(),
+            cookie_secure: false,
+            tenant_cookie_cross_site: false,
+            trust_proxy: false,
+            allow_password_login: true,
+            voucher_auto_issue_enabled: false,
+            simpeg_base_url: "http://127.0.0.1:5000".to_string(),
+            simpeg_api_key: String::new(),
+            simpeg_enabled: false,
+            simpeg_fail_open: true,
+            simpeg_timeout_secs: 10,
+            simpeg_retry_count: 1,
+            mail_provider: "dry_run".to_string(),
+            mail_sender: None,
+            mail_sender_name: "Voucher Kantin UPITRA".to_string(),
+            graph_tenant_id: None,
+            graph_client_id: None,
+            graph_client_secret: None,
+            mail_rate_per_minute: 20,
+            mail_max_attempts: 5,
+            mail_dry_run_log: true,
+            mail_helpdesk_contact: None,
+            mail_test_allowed_domains: vec![],
+            mail_outbox_retention_days: 30,
+            mail_save_to_sent_items: false,
+            smtp_host: Some("localhost".to_string()),
+            smtp_port: 1025,
+            smtp_user: None,
+            smtp_pass: None,
+            ms_tenant_id: if sso_enabled {
+                Some("tenant-upitra-test".to_string())
+            } else {
+                None
+            },
+            ms_client_id: if sso_enabled {
+                Some("client-upitra-test".to_string())
+            } else {
+                None
+            },
+            ms_client_secret: if sso_enabled {
+                Some("secret-upitra-test".to_string())
+            } else {
+                None
+            },
+            ms_redirect_uri: if sso_enabled {
+                Some("http://localhost:8080/auth/microsoft/callback".to_string())
+            } else {
+                None
+            },
+            ms_mail_from: None,
+        };
+        Arc::new(AppState {
+            pool,
+            config: cfg,
+            rate_limiter_code: RateLimiter::new(8, 60),
+            rate_limiter_short_code: RateLimiter::new(10, 60),
+            rate_limiter_pair: RateLimiter::new(8, 60),
+            rate_limiter_login: RateLimiter::new(5, 60),
+        })
+    }
+
+    #[tokio::test]
+    async fn build_app_smoke_tidak_panik_dan_void_terlindungi_admin() {
+        // Akan panik jika ada pasangan method+path tumpang tindih di router mana pun.
+        let app_no_sso = build_app(dummy_test_state(false));
+        let app_sso = build_app(dummy_test_state(true));
+        let _ = app_sso;
+
+        // Pastikan POST /api/admin/vouchers/:id/void terdaftar dan dilindungi admin_auth_middleware.
+        let res_no_auth = app_no_sso
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/api/admin/vouchers/1/void")
+                    .header(header::ORIGIN, "http://localhost:8080")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"reason":"Uji proteksi route void"}"#))
+                    .expect("gagal membangun permintaan void tanpa auth"),
+            )
+            .await
+            .expect("gagal memanggil route void");
+        assert_eq!(res_no_auth.status(), StatusCode::UNAUTHORIZED);
+
+        // Pastikan role finance juga ditolak oleh admin_auth_middleware pada route void.
+        let now = chrono::Utc::now().timestamp();
+        let finance_tok = voucher_kantin_backend::crypto::encode_admin_session_with_abs(
+            b"smoke-test-qr-key-32-bytes-len!!",
+            &voucher_kantin_backend::crypto::AdminSession {
+                user_id: 99,
+                display_name: "Finance Smoke".to_string(),
+                role: "finance".to_string(),
+                session_version: 1,
+            },
+            now + 900,
+            now + 3600,
+        );
+        let res_finance = app_no_sso
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/api/admin/vouchers/1/void")
+                    .header(header::ORIGIN, "http://localhost:8080")
+                    .header(header::COOKIE, format!("admin_sess={finance_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"reason":"Uji proteksi role finance"}"#))
+                    .expect("gagal membangun permintaan void finance"),
+            )
+            .await
+            .expect("gagal memanggil route void sebagai finance");
+        assert_eq!(res_finance.status(), StatusCode::UNAUTHORIZED);
+
+        // Pastikan POST /api/admin/issue-vouchers (terbit massal) terdaftar & terlindungi (bukan 405).
+        let res_bulk_issue_no_auth = app_no_sso
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/api/admin/issue-vouchers")
+                    .header(header::ORIGIN, "http://localhost:8080")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"date":"2026-12-17","force":false}"#))
+                    .expect("gagal membangun permintaan issue-vouchers tanpa auth"),
+            )
+            .await
+            .expect("gagal memanggil route issue-vouchers");
+        assert_eq!(res_bulk_issue_no_auth.status(), StatusCode::UNAUTHORIZED);
+
+        // Pastikan POST /api/admin/vouchers/issue juga terdaftar & terlindungi.
+        let res_issue_no_auth = app_no_sso
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/api/admin/vouchers/issue")
+                    .header(header::ORIGIN, "http://localhost:8080")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"staff_id":1}"#))
+                    .expect("gagal membangun permintaan issue tanpa auth"),
+            )
+            .await
+            .expect("gagal memanggil route issue");
+        assert_eq!(res_issue_no_auth.status(), StatusCode::UNAUTHORIZED);
+
+        // Pastikan GET /api/history terdaftar & mengembalikan 401 tanpa sesi kasir.
+        let res_history_no_auth = app_no_sso
+            .oneshot(
+                Request::builder()
+                    .method(axum::http::Method::GET)
+                    .uri("/api/history")
+                    .body(Body::empty())
+                    .expect("gagal membangun permintaan history tanpa auth"),
+            )
+            .await
+            .expect("gagal memanggil route history");
+        assert_eq!(res_history_no_auth.status(), StatusCode::UNAUTHORIZED);
     }
 }

@@ -1,29 +1,91 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react'
 import {
-  QrCode,
   CheckCircle2,
   XCircle,
   AlertCircle,
   Clock,
   LogOut,
-  Plus,
-  Minus,
-  ShoppingCart,
   ChevronRight,
   Loader2,
   RotateCcw,
   Keyboard,
   Camera,
   List,
-  Banknote,
   Wallet,
 } from 'lucide-react'
 import { api, ApiError } from '../../services/api'
-import { MenuItemScan, ScanResult, TodayData, PayoutPending } from '../../types'
+import { ScanResult, TenantHistoryData, PayoutPending } from '../../types'
 import { BrandLogo, Card, Badge } from '../../components/ui'
 
 // ─── Tipe tampilan utama ───────────────────────────────────────────────
-type View = 'scan' | 'result' | 'today' | 'payout'
+type View = 'scan' | 'result' | 'history' | 'payout'
+
+const NAMA_BULAN_ID = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+]
+
+function getTodayWibParts(): { year: number; month: number; day: number } {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date())
+  return {
+    year: Number(parts.find((p) => p.type === 'year')?.value ?? 2026),
+    month: Number(parts.find((p) => p.type === 'month')?.value ?? 1),
+    day: Number(parts.find((p) => p.type === 'day')?.value ?? 1),
+  }
+}
+
+function getCurrentMonthWib(): string {
+  const { year, month } = getTodayWibParts()
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`
+}
+
+function getTodayDateWib(): string {
+  const { year, month, day } = getTodayWibParts()
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+}
+
+function buildMonthOptionsWib(currentMonth: string, maxBack = 12): Array<{ value: string; label: string }> {
+  const [yStr, mStr] = currentMonth.split('-')
+  const baseYear = Number(yStr) || 2026
+  const baseMonth = Number(mStr) || 1
+  const out: Array<{ value: string; label: string }> = []
+  for (let i = 0; i <= maxBack; i++) {
+    const idx = baseYear * 12 + (baseMonth - 1) - i
+    const yr = Math.floor(idx / 12)
+    const moIdx = ((idx % 12) + 12) % 12
+    const val = `${String(yr).padStart(4, '0')}-${String(moIdx + 1).padStart(2, '0')}`
+    const nama = `${NAMA_BULAN_ID[moIdx]} ${yr}`
+    out.push({ value: val, label: i === 0 ? `${nama} (Bulan Ini)` : nama })
+  }
+  return out
+}
+
+function formatWibDateHeader(dateStr: string): string {
+  const [y, m, d] = dateStr.split('-').map(Number)
+  if (!y || !m || !d) return dateStr
+  return new Date(Date.UTC(y, m - 1, d, 12, 0, 0)).toLocaleDateString('id-ID', {
+    weekday: 'long',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'Asia/Jakarta',
+  })
+}
 
 // ─── Format hitung mundur dari detik server ────────────────────────────
 function formatCountdown(totalSeconds: number): string {
@@ -119,39 +181,6 @@ function ResultCard({
         </div>
       )}
 
-      {/* Rincian pesanan */}
-      {isOk && result.order && result.order.items.length > 0 && (
-        <div className="bg-surface rounded-xl p-3.5 border border-line text-xs space-y-2">
-          <div className="text-[11px] font-semibold text-ink-secondary uppercase tracking-wider mb-1">
-            Rincian Pesanan
-          </div>
-          {result.order.items.map((item, i) => (
-            <div key={i} className="flex justify-between text-ink">
-              <span>
-                {item.name} ×{item.qty}
-              </span>
-              <span className="font-medium">Rp{item.subtotal.toLocaleString('id')}</span>
-            </div>
-          ))}
-          <div className="border-t border-slate-100 pt-2 mt-2 flex justify-between font-bold">
-            <span className="text-ink-secondary">Total Pesanan</span>
-            <span className="text-ink">Rp{result.order.total.toLocaleString('id')}</span>
-          </div>
-          {result.order.pay > 0 && (
-            <div className="flex justify-between text-amber-800 font-bold bg-amber-50 p-2 rounded-lg border border-amber-200">
-              <span>Bayar Tunai (selisih)</span>
-              <span>Rp{result.order.pay.toLocaleString('id')}</span>
-            </div>
-          )}
-          {result.order.pay <= 0 && (
-            <div className="flex justify-between text-emerald-800 font-bold bg-emerald-50 p-2 rounded-lg border border-emerald-200">
-              <span>Voucher menutup seluruh pesanan</span>
-              <span>✓</span>
-            </div>
-          )}
-        </div>
-      )}
-
       <button
         type="button"
         onClick={onReset}
@@ -160,64 +189,6 @@ function ResultCard({
         <RotateCcw className="w-4 h-4" strokeWidth={1.5} />
         <span>Scan Berikutnya</span>
       </button>
-    </div>
-  )
-}
-
-// ─── Komponen pilih menu ───────────────────────────────────────────────
-function MenuPicker({
-  items,
-  cart,
-  onChange,
-}: {
-  items: MenuItemScan[]
-  cart: Record<number, number>
-  onChange: (id: number, qty: number) => void
-}) {
-  if (items.length === 0) return null
-  return (
-    <div className="space-y-2">
-      <div className="text-[11px] font-semibold text-ink-secondary uppercase tracking-wider">
-        Pilih Menu (Opsional)
-      </div>
-      {items.map((item) => {
-        const qty = cart[item.id] ?? 0
-        return (
-          <div
-            key={item.id}
-            className="flex items-center justify-between bg-surface border border-line rounded-xl px-4 py-2.5 shadow-card"
-          >
-            <div>
-              <div className="text-xs font-bold text-ink">{item.name}</div>
-              <div className="text-[11px] text-ink-secondary font-medium">
-                Rp{item.price.toLocaleString('id')}
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => onChange(item.id, Math.max(0, qty - 1))}
-                disabled={qty === 0}
-                aria-label={`Kurangi ${item.name}`}
-                className="w-10 h-10 rounded-xl bg-subtle hover:bg-slate-200/70 disabled:opacity-30 flex items-center justify-center transition-colors text-ink cursor-pointer disabled:cursor-not-allowed"
-              >
-                <Minus className="w-4 h-4" strokeWidth={1.5} />
-              </button>
-              <span className="w-6 text-center text-xs font-bold text-ink tabular-nums">
-                {qty}
-              </span>
-              <button
-                type="button"
-                onClick={() => onChange(item.id, qty + 1)}
-                aria-label={`Tambah ${item.name}`}
-                className="w-10 h-10 rounded-xl bg-brand-blue hover:bg-brand-blue-hover text-white flex items-center justify-center transition-colors cursor-pointer"
-              >
-                <Plus className="w-4 h-4" strokeWidth={1.5} />
-              </button>
-            </div>
-          </div>
-        )
-      })}
     </div>
   )
 }
@@ -239,14 +210,15 @@ export default function ScanPage() {
   const [scanning, setScanning] = useState(false)
   const [result, setResult] = useState<ScanResult | null>(null)
 
-  // State menu & keranjang
-  const [menuItems, setMenuItems] = useState<MenuItemScan[]>([])
-  const [cart, setCart] = useState<Record<number, number>>({})
-  const [menuLoading, setMenuLoading] = useState(false)
-  const [showMenu, setShowMenu] = useState(false)
-
-  // State hari ini
-  const [todayData, setTodayData] = useState<TodayData | null>(null)
+  // State riwayat bulanan (WIB)
+  const [selectedMonth, setSelectedMonth] = useState<string>(() => getCurrentMonthWib())
+  const [historyData, setHistoryData] = useState<TenantHistoryData | null>(null)
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+  const [expandedDates, setExpandedDates] = useState<Record<string, boolean>>({})
+  const selectedMonthRef = useRef(selectedMonth)
+  selectedMonthRef.current = selectedMonth
+  const historyReqIdRef = useRef(0)
 
   // State pencairan (payout)
   const [payoutPending, setPayoutPending] = useState<PayoutPending | null>(null)
@@ -302,8 +274,6 @@ export default function ScanPage() {
             stall: name,
           })
         )
-        loadMenu()
-        loadToday()
         return
       }
       goToKasirLogin()
@@ -314,28 +284,96 @@ export default function ScanPage() {
     }
   }
 
-  // ── Muat menu stan ──────────────────────────────────────────────────
-  const loadMenu = async () => {
+  // ── Muat riwayat bulanan stan ───────────────────────────────────────
+  const fetchHistory = useCallback(async (month: string) => {
+    const reqId = ++historyReqIdRef.current
+    setHistoryLoading(true)
+    setHistoryError(null)
     try {
-      setMenuLoading(true)
-      const res = await api.kasir.getMenu()
-      setMenuItems(res.items ?? [])
-    } catch {
-      // Menu opsional, biarkan kosong jika error
+      const res = await api.kasir.getHistory(month)
+      if (reqId !== historyReqIdRef.current) return
+      setHistoryData(res)
+    } catch (err) {
+      if (reqId !== historyReqIdRef.current) return
+      if (err instanceof ApiError && err.status === 401) {
+        goToKasirLogin()
+        return
+      }
+      setHistoryError(
+        err instanceof Error ? err.message : 'Gagal memuat riwayat transaksi bulanan.'
+      )
     } finally {
-      setMenuLoading(false)
+      if (reqId === historyReqIdRef.current) {
+        setHistoryLoading(false)
+      }
     }
-  }
+  }, [])
 
-  // ── Muat rekap hari ini ─────────────────────────────────────────────
-  const loadToday = async () => {
-    try {
-      const res = await api.kasir.getToday()
-      setTodayData(res)
-    } catch {
-      // Abaikan jika gagal
+  // ── Muat ulang otomatis tab Riwayat: saat dibuka, fokus, 30s terlihat; stop saat tersembunyi ──
+  useEffect(() => {
+    if (view !== 'history' || authLoading) return
+
+    let stopped = false
+    let intervalId: number | undefined
+    let lastTriggerAt = 0
+
+    const stopPolling = () => {
+      if (intervalId !== undefined) {
+        window.clearInterval(intervalId)
+        intervalId = undefined
+      }
     }
-  }
+
+    const startPolling = () => {
+      stopPolling()
+      if (stopped || document.hidden) return
+      intervalId = window.setInterval(() => {
+        if (!stopped && !document.hidden) {
+          void fetchHistory(selectedMonthRef.current)
+        }
+      }, 30_000)
+    }
+
+    const triggerRefresh = (force: boolean) => {
+      if (stopped || document.hidden) return
+      const nowMs = Date.now()
+      if (!force && nowMs - lastTriggerAt < 500) {
+        startPolling()
+        return
+      }
+      lastTriggerAt = nowMs
+      void fetchHistory(selectedMonthRef.current)
+      startPolling()
+    }
+
+    if (!document.hidden) {
+      triggerRefresh(true)
+    }
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        stopPolling()
+      } else {
+        triggerRefresh(false)
+      }
+    }
+
+    const handleFocus = () => {
+      if (!document.hidden) {
+        triggerRefresh(false)
+      }
+    }
+
+    document.addEventListener('visibilitychange', handleVisibility)
+    window.addEventListener('focus', handleFocus)
+
+    return () => {
+      stopped = true
+      stopPolling()
+      document.removeEventListener('visibilitychange', handleVisibility)
+      window.removeEventListener('focus', handleFocus)
+    }
+  }, [view, authLoading, selectedMonth, fetchHistory])
 
   // ── Muat payout pending milik tenant (tanpa request bertumpuk) ───────
   const fetchPendingPayout = useCallback(async () => {
@@ -672,23 +710,13 @@ export default function ScanPage() {
     setScanning(true)
     stopCamera()
 
-    const items = Object.entries(cart)
-      .filter(([_, qty]) => qty > 0)
-      .map(([id, qty]) => ({ id: Number(id), qty }))
-
     try {
-      const res = await api.kasir.scanVoucher(payload, items.length > 0 ? items : undefined)
+      const res = await api.kasir.scanVoucher(payload)
       setResult(res)
-      if (res.result === 'ok' && typeof res.todayCount === 'number') {
-        const nextCount = res.todayCount
-        setTodayData((prev) => ({
-          count: nextCount,
-          total: (prev?.total ?? 0) + (res.amount ?? 0),
-          recent: prev?.recent ?? [],
-        }))
-      }
       setView('result')
-      loadToday()
+      if (res.result === 'ok') {
+        void fetchHistory(selectedMonthRef.current)
+      }
     } catch (err: any) {
       setResult({
         result: 'invalid',
@@ -711,7 +739,6 @@ export default function ScanPage() {
   const resetScan = () => {
     setResult(null)
     setManualCode('')
-    setCart({})
     setView('scan')
     if (inputMode === 'camera') {
       startCamera()
@@ -728,11 +755,9 @@ export default function ScanPage() {
     }
   }
 
-  // Hitung total keranjang sementara
-  const cartTotal = Object.entries(cart).reduce((sum, [id, qty]) => {
-    const item = menuItems.find((m) => m.id === Number(id))
-    return sum + (item ? item.price * qty : 0)
-  }, 0)
+  const currentMonthWib = getCurrentMonthWib()
+  const todayDateWib = getTodayDateWib()
+  const monthOptions = buildMonthOptionsWib(currentMonthWib, 12)
 
   if (authLoading) {
     return (
@@ -763,14 +788,6 @@ export default function ScanPage() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {todayData && (
-              <div className="hidden sm:flex items-center gap-1.5 bg-blue-50 border border-blue-100 rounded-full px-3 py-1 text-xs text-brand-blue font-semibold">
-                <Banknote className="w-3.5 h-3.5" strokeWidth={1.5} />
-                <span>
-                  {todayData.count} scan · Rp{todayData.total.toLocaleString('id')}
-                </span>
-              </div>
-            )}
             <button
               type="button"
               onClick={handleLogout}
@@ -786,7 +803,7 @@ export default function ScanPage() {
         <div className="flex gap-1.5 mt-3 bg-subtle p-1 rounded-xl border border-line">
           {[
             { id: 'scan', label: 'Scanner', icon: Camera },
-            { id: 'today', label: 'Hari Ini', icon: List },
+            { id: 'history', label: 'Riwayat', icon: List },
             { id: 'payout', label: 'Pencairan', icon: Wallet },
           ].map(({ id, label, icon: Icon }) => (
             <button
@@ -958,37 +975,6 @@ export default function ScanPage() {
                     </form>
                   </Card>
                 )}
-
-                {/* Pemilih menu */}
-                {!menuLoading && menuItems.length > 0 && (
-                  <div className="space-y-3">
-                    <button
-                      type="button"
-                      onClick={() => setShowMenu(!showMenu)}
-                      className="w-full min-h-[44px] flex items-center justify-between text-xs font-semibold text-ink bg-surface border border-line rounded-xl px-4 py-3 hover:bg-slate-50 transition-colors shadow-card cursor-pointer"
-                    >
-                      <div className="flex items-center gap-2">
-                        <ShoppingCart className="w-4 h-4 text-brand-blue" strokeWidth={1.5} />
-                        <span>Tambah Pesanan Menu</span>
-                        {cartTotal > 0 && (
-                          <Badge tone="blue">Rp{cartTotal.toLocaleString('id')}</Badge>
-                        )}
-                      </div>
-                      <ChevronRight
-                        className={`w-4 h-4 transition-transform ${showMenu ? 'rotate-90' : ''}`}
-                        strokeWidth={1.5}
-                      />
-                    </button>
-
-                    {showMenu && (
-                      <MenuPicker
-                        items={menuItems}
-                        cart={cart}
-                        onChange={(id, qty) => setCart((c) => ({ ...c, [id]: qty }))}
-                      />
-                    )}
-                  </div>
-                )}
               </>
             )}
 
@@ -997,105 +983,191 @@ export default function ScanPage() {
           </>
         )}
 
-        {/* ======= VIEW: HARI INI ======= */}
-        {view === 'today' && (
+        {/* ======= VIEW: RIWAYAT BULANAN ======= */}
+        {view === 'history' && (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-3">
+            {/* Pemilih Bulan (WIB) */}
+            <Card padding="sm" className="flex items-center justify-between gap-3">
+              <label
+                htmlFor="history-month-select"
+                className="text-xs font-bold text-ink shrink-0"
+              >
+                Bulan (WIB)
+              </label>
+              <select
+                id="history-month-select"
+                value={selectedMonth}
+                onChange={(e) => setSelectedMonth(e.target.value)}
+                className="flex-1 min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-xs font-semibold text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue cursor-pointer"
+              >
+                {monthOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </Card>
+
+            {historyError && (
+              <div className="bg-rose-50 border border-rose-200 text-rose-700 text-[11px] p-3 rounded-xl flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" strokeWidth={1.5} />
+                <span>{historyError}</span>
+              </div>
+            )}
+
+            {/* Ringkasan Bulan */}
+            <div className="grid grid-cols-3 gap-2.5">
               <Card padding="sm" className="text-center">
-                <div className="text-3xl font-extrabold text-brand-blue tabular-nums">
-                  {todayData?.count ?? 0}
+                <div className="text-2xl font-extrabold text-brand-blue tabular-nums">
+                  {historyData?.count ?? 0}
                 </div>
-                <div className="text-xs text-ink-secondary font-medium mt-1">Voucher Diklaim</div>
+                <div className="text-[11px] text-ink-secondary font-medium mt-1">
+                  Jumlah Scan
+                </div>
               </Card>
               <Card padding="sm" className="text-center">
-                <div className="text-2xl font-extrabold text-emerald-700 font-mono tabular-nums">
-                  Rp{(todayData?.total ?? 0).toLocaleString('id')}
+                <div className="text-base sm:text-lg font-extrabold text-emerald-700 font-mono tabular-nums leading-8">
+                  Rp{(historyData?.total ?? 0).toLocaleString('id')}
                 </div>
-                <div className="text-xs text-ink-secondary font-medium mt-1">
-                  Total Kas Hari Ini
+                <div className="text-[11px] text-ink-secondary font-medium mt-1">
+                  Total Nominal
+                </div>
+              </Card>
+              <Card padding="sm" className="text-center">
+                <div className="text-2xl font-extrabold text-rose-600 tabular-nums">
+                  {historyData?.void_count ?? 0}
+                </div>
+                <div className="text-[11px] text-ink-secondary font-medium mt-1">
+                  Dibatalkan
                 </div>
               </Card>
             </div>
 
-            {/* Riwayat Scan Terakhir Stan Ini */}
+            {/* Daftar Dikelompokkan per Tanggal */}
             <Card padding="sm" className="space-y-3">
               <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-                <span className="text-xs font-bold text-ink">Riwayat Scan Terakhir Stan Ini</span>
-                <Badge tone="slate">Hari ini</Badge>
+                <span className="text-xs font-bold text-ink">Log Transaksi per Tanggal</span>
+                {historyLoading ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-brand-blue font-medium">
+                    <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.5} />
+                    <span>Memuat...</span>
+                  </span>
+                ) : (
+                  <Badge tone="slate">
+                    {monthOptions.find((o) => o.value === selectedMonth)?.value ?? selectedMonth}
+                  </Badge>
+                )}
               </div>
 
-              {todayData?.recent && todayData.recent.length > 0 ? (
-                <div className="space-y-2 max-h-60 overflow-y-auto divide-y divide-slate-100">
-                  {todayData.recent.map((tx, idx) => (
-                    <div
-                      key={idx}
-                      className={`pt-2 first:pt-0 flex items-center justify-between text-xs ${
-                        tx.voided ? 'opacity-70' : ''
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div
-                          className={`font-bold text-ink truncate ${
-                            tx.voided ? 'line-through text-ink-muted' : ''
-                          }`}
+              {historyLoading && !historyData ? (
+                <div className="py-8 flex items-center justify-center gap-2 text-xs text-ink-secondary">
+                  <Loader2 className="w-4 h-4 animate-spin text-brand-blue" strokeWidth={1.5} />
+                  <span>Memuat riwayat bulan...</span>
+                </div>
+              ) : historyData && historyData.days.length > 0 ? (
+                <div className="space-y-2.5">
+                  {historyData.days.map((day, dayIdx) => {
+                    const isOpen = expandedDates[day.date] ?? dayIdx === 0
+                    const isTodayWib = day.date === todayDateWib
+                    return (
+                      <div
+                        key={day.date}
+                        className="border border-line rounded-xl overflow-hidden bg-surface"
+                      >
+                        <button
+                          type="button"
+                          aria-expanded={isOpen}
+                          onClick={() =>
+                            setExpandedDates((prev) => ({ ...prev, [day.date]: !isOpen }))
+                          }
+                          className="w-full px-3.5 py-2.5 bg-subtle/70 hover:bg-subtle flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
                         >
-                          {tx.staff_name}
-                        </div>
-                        <div className="text-[11px] text-ink-secondary flex items-center gap-1.5">
-                          <span className={tx.voided ? 'line-through' : ''}>
-                            {tx.unit || 'UPITRA'}
-                          </span>
-                          {tx.short_code && (
-                            <span className="font-mono bg-subtle border border-line px-1.5 py-0.2 rounded text-ink">
-                              {tx.short_code}
-                            </span>
-                          )}
-                          {tx.voided && <Badge tone="rose">Dibatalkan</Badge>}
-                        </div>
+                          <div className="flex items-center gap-2 min-w-0">
+                            <ChevronRight
+                              className={`w-4 h-4 text-ink-secondary shrink-0 transition-transform ${
+                                isOpen ? 'rotate-90' : ''
+                              }`}
+                              strokeWidth={1.5}
+                            />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-xs font-bold text-ink">
+                                  {formatWibDateHeader(day.date)}
+                                </span>
+                                {isTodayWib && <Badge tone="blue">Hari ini</Badge>}
+                                {day.void_count > 0 && (
+                                  <Badge tone="rose">{day.void_count} batal</Badge>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <div className="text-xs font-bold text-ink tabular-nums">
+                              {day.count} scan ·{' '}
+                              <span className="text-emerald-700 font-mono">
+                                Rp{day.total.toLocaleString('id')}
+                              </span>
+                            </div>
+                          </div>
+                        </button>
+
+                        {isOpen && (
+                          <div className="px-3.5 py-2 divide-y divide-slate-100">
+                            {day.items.map((tx) => (
+                              <div
+                                key={tx.id}
+                                className={`py-2 first:pt-1 last:pb-1 flex items-center justify-between gap-2 text-xs ${
+                                  tx.voided ? 'opacity-75' : ''
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div
+                                    className={`font-bold truncate ${
+                                      tx.voided ? 'line-through text-ink-muted' : 'text-ink'
+                                    }`}
+                                  >
+                                    {tx.staff_name}
+                                  </div>
+                                  <div className="text-[11px] text-ink-secondary flex items-center gap-1.5 flex-wrap">
+                                    <span className={tx.voided ? 'line-through' : ''}>
+                                      {tx.unit || 'UPITRA'}
+                                    </span>
+                                    {tx.voided && <Badge tone="rose">Dibatalkan</Badge>}
+                                  </div>
+                                </div>
+                                <div className="text-right shrink-0">
+                                  <div
+                                    className={`font-bold font-mono tabular-nums ${
+                                      tx.voided
+                                        ? 'text-rose-600 line-through'
+                                        : 'text-emerald-700'
+                                    }`}
+                                  >
+                                    {tx.voided ? 'Rp' : '+Rp'}
+                                    {tx.amount.toLocaleString('id')}
+                                  </div>
+                                  <div className="text-[10px] text-ink-muted font-mono tabular-nums">
+                                    {tx.time_wib} WIB
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                      <div className="text-right shrink-0">
-                        <div
-                          className={`font-bold font-mono ${
-                            tx.voided
-                              ? 'text-rose-600 line-through'
-                              : 'text-emerald-700'
-                          }`}
-                        >
-                          {tx.voided ? 'Rp' : '+Rp'}
-                          {tx.amount.toLocaleString('id')}
-                        </div>
-                        <div className="text-[10px] text-ink-muted font-mono">
-                          {new Date(tx.used_at).toLocaleTimeString('id-ID', {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                            timeZone: 'Asia/Jakarta',
-                          })}{' '}
-                          WIB
-                        </div>
-                      </div>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               ) : (
                 <div className="py-6 text-center text-xs text-ink-muted italic">
-                  Belum ada voucher yang di-scan di stan ini hari ini.
+                  Belum ada voucher yang di-scan di stan ini pada bulan yang dipilih.
                 </div>
               )}
             </Card>
 
             <div className="bg-blue-50/70 border border-blue-100 rounded-xl p-3 text-center text-[11px] text-blue-900 font-medium">
-              Seluruh voucher yang berhasil di-scan akan otomatis masuk ke daftar pencairan kas kasir
-              setelah cut-off pukul 16:00 WIB.
+              Seluruh voucher sah masuk ke daftar pencairan kas stan setelah cut-off pukul 16:00 WIB.
             </div>
-
-            <button
-              type="button"
-              onClick={loadToday}
-              className="w-full min-h-[42px] flex items-center justify-center gap-2 bg-surface hover:bg-slate-50 border border-line rounded-xl py-2.5 text-xs font-semibold text-ink transition-colors shadow-card cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5 text-brand-blue" strokeWidth={1.5} />
-              <span>Refresh Data</span>
-            </button>
           </div>
         )}
 

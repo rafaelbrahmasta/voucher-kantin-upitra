@@ -152,6 +152,32 @@ export interface TodayData {
   recent?: RecentScanItem[]
 }
 
+export interface HistoryScanItem {
+  id: number
+  staff_name: string
+  unit: string
+  amount: number
+  used_at: string
+  time_wib: string
+  voided: boolean
+}
+
+export interface HistoryDayGroup {
+  date: string
+  count: number
+  total: number
+  void_count: number
+  items: HistoryScanItem[]
+}
+
+export interface TenantHistoryData {
+  month: string
+  count: number
+  total: number
+  void_count: number
+  days: HistoryDayGroup[]
+}
+
 // Pencairan (payout) tenant
 export interface PayoutPending {
   id: number

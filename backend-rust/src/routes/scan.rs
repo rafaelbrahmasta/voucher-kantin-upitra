@@ -1,14 +1,14 @@
-use axum::extract::{ConnectInfo, Extension, State};
+use axum::extract::{ConnectInfo, Extension, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use axum_extra::extract::cookie::CookieJar;
-use chrono::Utc;
+use chrono::{Datelike, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::crypto::{self, TenantSession};
-use crate::models::{OrderLineIn, ScanResult, TodayData};
+use crate::models::{OrderLineIn, ScanResult, TenantHistoryData, TodayData};
 use crate::AppState;
 const TENANT_COOKIE: &str = "tenant_sess";
 
@@ -575,6 +575,86 @@ pub async fn handle_today(State(state): State<Arc<AppState>>, jar: CookieJar) ->
     Json(stats)
 }
 
+#[derive(Deserialize)]
+pub struct HistoryQuery {
+    pub month: Option<String>,
+}
+
+/// Validasi parameter `month` (`YYYY-MM`) untuk riwayat kasir:
+/// default bulan berjalan dalam WIB, menolak format tidak valid, bulan masa depan,
+/// atau lebih dari 12 bulan ke belakang dengan HTTP 400.
+pub fn resolve_history_month(
+    raw: Option<&str>,
+    today_wib: NaiveDate,
+) -> Result<NaiveDate, (StatusCode, Json<serde_json::Value>)> {
+    let current_month = NaiveDate::from_ymd_opt(today_wib.year(), today_wib.month(), 1)
+        .expect("tanggal awal bulan selalu valid");
+
+    let target_month = match raw {
+        Some(m) => crate::routes::finance::parse_strict_month(m)
+            .map_err(|e| e.to_status_and_json())?,
+        None => current_month,
+    };
+
+    let months_back = (current_month.year() - target_month.year()) * 12
+        + (current_month.month() as i32 - target_month.month() as i32);
+
+    if months_back < 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Bulan tidak boleh di masa depan."
+            })),
+        ));
+    }
+    if months_back > 12 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Riwayat kasir hanya tersedia maksimal 12 bulan ke belakang."
+            })),
+        ));
+    }
+
+    Ok(target_month)
+}
+
+/// GET /api/history?month=YYYY-MM — riwayat scan voucher bulanan khusus stan sesi kasir aktif.
+pub async fn handle_history(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    Query(query): Query<HistoryQuery>,
+) -> Result<Json<TenantHistoryData>, (StatusCode, Json<serde_json::Value>)> {
+    let now_unix = Utc::now().timestamp();
+    let tenant_id = extract_tenant_id(&state, &jar, now_unix).await;
+    if tenant_id <= 0 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "Sesi kasir tidak sah atau kedaluwarsa. Silakan hubungkan perangkat kembali."
+            })),
+        ));
+    }
+
+    let wib = FixedOffset::east_opt(7 * 3600).expect("offset WIB selalu valid");
+    let today_wib = Utc::now().with_timezone(&wib).date_naive();
+    let month_start = resolve_history_month(query.month.as_deref(), today_wib)?;
+
+    let history = crate::db::get_tenant_monthly_history(&state.pool, tenant_id, month_start)
+        .await
+        .map_err(|e| {
+            tracing::error!("Gagal memuat riwayat bulanan stan {}: {}", tenant_id, e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "Gagal memuat riwayat transaksi bulanan dari database."
+                })),
+            )
+        })?;
+
+    Ok(Json(history))
+}
+
 pub async fn handle_menu(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
@@ -706,5 +786,57 @@ mod tests {
         };
 
         assert_eq!(issuer_hash, crypto::short_code_hash(key, date, &normalized));
+    }
+
+    #[test]
+    fn resolve_history_month_validation_and_12_month_limit() {
+        let today_wib = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        assert_eq!(
+            resolve_history_month(None, today_wib).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
+        );
+        assert_eq!(
+            resolve_history_month(Some("2026-01"), today_wib).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+        );
+        assert_eq!(
+            resolve_history_month(Some("2025-12"), today_wib).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 12, 1).unwrap()
+        );
+
+        for invalid in [
+            "",
+            "2026-1",
+            "2026-00",
+            "2026-13",
+            "26-12",
+            "2026/12",
+            "2026-12-17",
+            "2027-01", // masa depan
+            "2025-11", // 13 bulan ke belakang (> 12 bulan)
+            "abc",
+        ] {
+            let (status, _) = resolve_history_month(Some(invalid), today_wib)
+                .expect_err(&format!("bulan '{}' wajib ditolak", invalid));
+            assert_eq!(status, StatusCode::BAD_REQUEST, "bulan '{}'", invalid);
+        }
+    }
+
+    #[tokio::test]
+    async fn history_endpoint_without_session_returns_401() {
+        let res = handle_history(
+            State(test_state()),
+            CookieJar::new(),
+            Query(HistoryQuery {
+                month: Some("2026-12".to_string()),
+            }),
+        )
+        .await;
+
+        match res {
+            Err((status, _)) => assert_eq!(status, StatusCode::UNAUTHORIZED),
+            Ok(_) => panic!("GET /api/history tanpa sesi wajib mengembalikan 401"),
+        }
     }
 }

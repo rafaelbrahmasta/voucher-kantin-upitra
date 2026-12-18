@@ -10,6 +10,7 @@ import {
   MenuItemScan,
   ScanResult,
   TodayData,
+  TenantHistoryData,
   PayoutPendingResponse,
   PayoutConfirmResult,
   PayoutDisputeResult,
@@ -308,6 +309,8 @@ export const api = {
     },
     today: () => request<TodayData>('/today'),
     getToday: () => request<TodayData>('/today'),
+    getHistory: (month?: string) =>
+      request<TenantHistoryData>(`/history${month ? `?month=${encodeURIComponent(month)}` : ''}`),
     menu: () => request<{ items: MenuItemScan[] }>('/menu'),
     getMenu: () => request<{ items: MenuItemScan[] }>('/menu'),
     pair: (payload: { code: string }) =>
