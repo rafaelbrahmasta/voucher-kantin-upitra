@@ -11,9 +11,14 @@ import {
   Clock,
   Ticket,
   Coins,
+  X,
+  Landmark,
+  AlertTriangle,
+  History,
 } from 'lucide-react'
 import { api } from '../../services/api'
 import { isSessionUnauthorized } from '../../services/authSession'
+import { FinanceTenantDetailData, FinanceTenantPayoutHistoryItem } from '../../types'
 import { Card, Badge, StatCard, PageHeader } from '../../components/ui'
 
 // Helper tanggal & jam zona waktu WIB (Asia/Jakarta, UTC+7) (B4)
@@ -35,6 +40,65 @@ const getWibHour = () => {
   return parseInt(hourStr, 10)
 }
 
+const formatDateLabel = (dateStr: string) => {
+  const d = new Date(`${dateStr}T12:00:00+07:00`)
+  if (Number.isNaN(d.getTime())) return dateStr
+  return new Intl.DateTimeFormat('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  }).format(d)
+}
+
+const formatDateTimeWib = (iso: string | null | undefined) => {
+  if (!iso) return '-'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return '-'
+  return new Intl.DateTimeFormat('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(d) + ' WIB'
+}
+
+const formatCountdown = (seconds: number) => {
+  const s = Math.max(0, Math.floor(seconds))
+  const m = Math.floor(s / 60)
+  const r = s % 60
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+}
+
+const historyStatusLabel = (status: string) => {
+  switch (status) {
+    case 'transferred':
+    case 'confirmed':
+      return 'Cair'
+    case 'pending':
+      return 'Menunggu konfirmasi'
+    case 'disputed':
+      return 'Disanggah'
+    case 'cancelled':
+      return 'Dibatalkan'
+    default:
+      return status
+  }
+}
+
+const historyStatusTone = (
+  status: string
+): 'emerald' | 'amber' | 'rose' | 'slate' => {
+  if (status === 'transferred' || status === 'confirmed') return 'emerald'
+  if (status === 'pending') return 'amber'
+  if (status === 'disputed') return 'rose'
+  return 'slate'
+}
+
 export default function FinancePayoutsPage() {
   const { role } = useOutletContext<{ role?: 'admin' | 'finance' | 'tenant' | '' }>() || {}
   const isAdmin = role === 'admin'
@@ -45,8 +109,21 @@ export default function FinancePayoutsPage() {
   const [downloadingId, setDownloadingId] = useState<number | null>(null)
   const [successToast, setSuccessToast] = useState('')
 
+  // Panel rincian per stan
+  const [selectedTenantId, setSelectedTenantId] = useState<number | null>(null)
+  const [detail, setDetail] = useState<FinanceTenantDetailData | null>(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [detailError, setDetailError] = useState<string | null>(null)
+  const [selectedDates, setSelectedDates] = useState<string[]>([])
+  const [claimingMulti, setClaimingMulti] = useState(false)
+  const [nowTick, setNowTick] = useState(() => Date.now())
+  const [detailFetchedAt, setDetailFetchedAt] = useState(() => Date.now())
+
   useEffect(() => {
     loadPayouts(date)
+    if (selectedTenantId !== null) {
+      void loadDetail(selectedTenantId, date, { resetSelection: true })
+    }
   }, [date])
 
   // Live Auto-Refresh Polling setiap 5 detik khusus hari ini
@@ -74,6 +151,137 @@ export default function FinancePayoutsPage() {
       console.error('Failed to load payouts', err)
     } finally {
       if (!silent) setLoading(false)
+    }
+  }
+
+  // Hitung mundur pending berjalan tiap detik selama panel terbuka.
+  useEffect(() => {
+    if (!detail?.pending) return
+    const interval = setInterval(() => setNowTick(Date.now()), 1000)
+    return () => clearInterval(interval)
+  }, [detail?.pending])
+
+  // Segarkan detail stan tiap 5 detik untuk tanggal hari ini.
+  useEffect(() => {
+    if (selectedTenantId === null || date !== getWibDateStr()) return
+    const interval = setInterval(() => {
+      if (isSessionUnauthorized()) {
+        clearInterval(interval)
+        return
+      }
+      void loadDetail(selectedTenantId, date, { silent: true })
+    }, 5000)
+    return () => clearInterval(interval)
+  }, [selectedTenantId, date])
+
+  const candidateDateList = (d: FinanceTenantDetailData): string[] => {
+    const list = d.arrears.map((a) => a.date)
+    if (d.today.count > 0 && !list.includes(d.date)) list.push(d.date)
+    return list
+  }
+
+  const loadDetail = async (
+    tenantId: number,
+    selectedDate: string,
+    opts?: { silent?: boolean; resetSelection?: boolean }
+  ) => {
+    try {
+      if (!opts?.silent) setDetailLoading(true)
+      setDetailError(null)
+      const res = await api.finance.getTenantDetail(tenantId, selectedDate)
+      setDetail(res)
+      setDetailFetchedAt(Date.now())
+      setNowTick(Date.now())
+      if (!opts?.silent || opts?.resetSelection) {
+        const candidates = candidateDateList(res)
+        const todayStr = getWibDateStr()
+        const beforeCutoff =
+          res.date === todayStr && getWibHour() < 16
+        setSelectedDates(
+          candidates.filter((d) => !(d === res.date && beforeCutoff))
+        )
+      }
+    } catch (err: any) {
+      if (!opts?.silent) {
+        setDetail(null)
+        setDetailError(err?.message || 'Gagal memuat rincian stan.')
+      }
+    } finally {
+      if (!opts?.silent) setDetailLoading(false)
+    }
+  }
+
+  const selectTenant = (tenantId: number) => {
+    setSelectedTenantId(tenantId)
+    setDetail(null)
+    setSelectedDates([])
+    setDetailError(null)
+    void loadDetail(tenantId, date, { resetSelection: true })
+  }
+
+  const closeDetail = () => {
+    setSelectedTenantId(null)
+    setDetail(null)
+    setDetailError(null)
+    setSelectedDates([])
+  }
+
+  const detailTodayStr = detail?.date || date
+  const detailIsToday = detailTodayStr === getWibDateStr()
+  const detailBeforeCutoff = detailIsToday && getWibHour() < 16
+
+  const toggleDate = (d: string) => {
+    const isTodayCandidate = detail ? d === detail.date : false
+    if (isTodayCandidate && detailBeforeCutoff) return
+    setSelectedDates((prev) =>
+      prev.includes(d) ? prev.filter((x) => x !== d) : [...prev, d]
+    )
+  }
+
+  const selectedTotalAmount = detail
+    ? selectedDates.reduce((sum, d) => {
+        if (d === detail.date) return sum + detail.today.amount
+        const ar = detail.arrears.find((a) => a.date === d)
+        return sum + (ar ? ar.amount : 0)
+      }, 0)
+    : 0
+
+  const handleClaimSelected = async () => {
+    if (!selectedTenantId || !detail || claimingMulti) return
+    if (selectedDates.length === 0) return
+    const name = detail.tenant.name
+    if (
+      !window.confirm(
+        `Bayar tunai ${formatRupiah(selectedTotalAmount)} untuk "${name}" pada ${selectedDates.length} tanggal (${selectedDates
+          .map(formatDateLabel)
+          .join(', ')})?`
+      )
+    )
+      return
+    try {
+      setClaimingMulti(true)
+      const res = await api.finance.claimPayoutDates(
+        selectedTenantId,
+        selectedDates
+      )
+      await loadPayouts(date, true)
+      await loadDetail(selectedTenantId, date, {
+        silent: true,
+        resetSelection: true,
+      })
+      setSuccessToast(
+        `Pengajuan pencairan ${res.receiptNo ? `(${res.receiptNo}) ` : ''}untuk ${name} dibuat — menunggu konfirmasi tenant`
+      )
+      setTimeout(() => setSuccessToast(''), 4000)
+    } catch (err: any) {
+      alert(err?.message || 'Gagal membuat pengajuan pencairan kas.')
+      await loadPayouts(date, true)
+      await loadDetail(selectedTenantId, date, {
+        silent: true,
+        resetSelection: true,
+      })
+    } finally {
+      setClaimingMulti(false)
     }
   }
 
@@ -133,6 +341,14 @@ export default function FinancePayoutsPage() {
 
   const todayStr = getWibDateStr()
   const isTodayBeforeClosing = date === todayStr && getWibHour() < 16
+  const pendingRemaining = detail?.pending
+    ? Math.max(
+        0,
+        detail.pending.remaining_seconds -
+          Math.floor((nowTick - detailFetchedAt) / 1000)
+      )
+    : 0
+  const detailCandidates = detail ? candidateDateList(detail) : []
 
   return (
     <div className="space-y-6">
@@ -261,7 +477,13 @@ export default function FinancePayoutsPage() {
                   const payoutStatus: 'pending' | 'transferred' | 'cancelled' | 'disputed' | null =
                     item.payoutStatus ?? (item.transferred ? 'transferred' : null)
                   return (
-                    <tr key={item.id} className="hover:bg-subtle/80 transition-colors">
+                    <tr
+                      key={item.id}
+                      onClick={() => selectTenant(item.id)}
+                      className={`hover:bg-subtle/80 transition-colors cursor-pointer ${
+                        selectedTenantId === item.id ? 'bg-brand-blue/5' : ''
+                      }`}
+                    >
                       <td className="py-3.5 px-4">
                         <div className="font-bold text-ink text-sm">{item.name}</div>
                         <div className="text-[11px] text-ink-muted mt-0.5">
@@ -317,9 +539,10 @@ export default function FinancePayoutsPage() {
                             {item.payoutId && (
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={(e) => {
+                                  e.stopPropagation()
                                   handleDownloadReceipt(item.payoutId, item.receiptNo)
-                                }
+                                }}
                                 disabled={downloadingId === item.payoutId}
                                 title="Unduh kuitansi PDF pencairan"
                                 className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-brand-blue hover:opacity-90 text-white font-semibold text-[11px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
@@ -374,7 +597,10 @@ export default function FinancePayoutsPage() {
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => handleMarkTransferred(item.id, item.name, item.amount)}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  handleMarkTransferred(item.id, item.name, item.amount)
+                                }}
                                 disabled={isTodayBeforeClosing || claimingId === item.id}
                                 title={
                                   isTodayBeforeClosing
@@ -403,6 +629,299 @@ export default function FinancePayoutsPage() {
           </table>
         </div>
       </Card>
+
+      {/* Panel Rincian Stan */}
+      {selectedTenantId !== null && (
+        <Card padding="sm" className="space-y-5">
+          {detailLoading && !detail ? (
+            <div className="py-10 text-center text-xs text-ink-secondary">
+              <div className="inline-block w-6 h-6 border-2 border-brand-blue border-t-transparent rounded-full animate-spin mb-2"></div>
+              <p>Memuat rincian stan...</p>
+            </div>
+          ) : detailError && !detail ? (
+            <div className="flex items-center justify-between gap-3 py-3 text-xs text-rose-700">
+              <span>{detailError}</span>
+              <button
+                type="button"
+                onClick={closeDetail}
+                className="min-h-[36px] px-3 rounded-xl border border-line bg-surface text-ink font-semibold cursor-pointer"
+              >
+                Tutup
+              </button>
+            </div>
+          ) : detail ? (
+            <>
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-sm font-bold text-ink flex items-center gap-2">
+                    {detail.tenant.name}
+                    {detail.tenant.active ? (
+                      <Badge tone="emerald">Aktif</Badge>
+                    ) : (
+                      <Badge tone="slate">Nonaktif</Badge>
+                    )}
+                    {detail.tenant.bankChangePending && (
+                      <Badge tone="amber">
+                        <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
+                        Rekening perlu verifikasi
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-ink-secondary mt-0.5">
+                    {detail.tenant.stall || 'Pujasera'} • Pemilik: {detail.tenant.owner || '-'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={closeDetail}
+                  aria-label="Tutup rincian stan"
+                  className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-slate-50 text-ink-secondary cursor-pointer"
+                >
+                  <X className="w-4 h-4" strokeWidth={1.5} />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div className="bg-subtle rounded-xl px-4 py-3 flex items-start gap-2">
+                  <Landmark className="w-4 h-4 text-brand-blue shrink-0 mt-0.5" strokeWidth={1.5} />
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                      Rekening Tujuan
+                    </div>
+                    <div className="font-mono font-semibold text-ink">
+                      {detail.tenant.bankName || '-'} {detail.tenant.bankAccount || '-'}
+                    </div>
+                    {detail.tenant.bankChangedAt && (
+                      <div className="text-[10px] text-ink-muted mt-0.5">
+                        Diubah: {formatDateTimeWib(detail.tenant.bankChangedAt)}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <div className="bg-subtle rounded-xl px-4 py-3">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                    Total Bulan {detail.month.month}
+                  </div>
+                  <div className="font-semibold text-ink">
+                    {detail.month.count} voucher •{' '}
+                    <span className="font-mono text-emerald-700">
+                      {formatRupiah(detail.month.total)}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-ink-muted mt-0.5">
+                    {detail.month.voidCount} voucher dibatalkan
+                  </div>
+                </div>
+              </div>
+
+              {/* Pending payout + countdown */}
+              {detail.pending && (
+                <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <Badge tone="amber" dot>
+                        Menunggu konfirmasi tenant
+                      </Badge>
+                      <span className="font-mono font-bold text-ink">
+                        {formatRupiah(detail.pending.amount)}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 font-mono font-bold text-amber-900 tabular-nums">
+                      <Clock className="w-3.5 h-3.5" strokeWidth={1.5} />
+                      {formatCountdown(pendingRemaining)}
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-amber-800">
+                    Diajukan {formatDateTimeWib(detail.pending.created_at)}
+                    {detail.pending.dates.length > 0 && (
+                      <span>
+                        {' '}
+                        • {detail.pending.dates.length} tanggal:{' '}
+                        {detail.pending.dates.map((d) => formatDateLabel(d.date)).join(', ')}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Tunggakan + pilih tanggal bayar tunai */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold text-ink">Tunggakan & Pembayaran Tunai</h3>
+                  <span className="text-[11px] text-ink-secondary">
+                    Tunggakan {detail.arrearsTotalCount} voucher •{' '}
+                    <span className="font-mono text-ink">
+                      {formatRupiah(detail.arrearsTotalAmount)}
+                    </span>
+                  </span>
+                </div>
+
+                {detailCandidates.length === 0 ? (
+                  <div className="text-[11px] text-ink-muted italic bg-subtle rounded-xl px-4 py-3">
+                    Tidak ada tunggakan maupun transaksi pada tanggal ini.
+                  </div>
+                ) : (
+                  <div className="rounded-2xl border border-line overflow-hidden divide-y divide-slate-100">
+                    {detailCandidates.map((d) => {
+                      const ar = detail.arrears.find((a) => a.date === d)
+                      const isTodayRow = !ar && d === detail.date
+                      const count = ar ? ar.count : detail.today.count
+                      const amount = ar ? ar.amount : detail.today.amount
+                      const disabled = d === detail.date && detailBeforeCutoff
+                      const checked = selectedDates.includes(d)
+                      return (
+                        <label
+                          key={d}
+                          className={`flex items-center justify-between gap-3 px-4 py-2.5 text-xs ${
+                            disabled
+                              ? 'bg-slate-50 opacity-70 cursor-not-allowed'
+                              : 'hover:bg-subtle/70 cursor-pointer'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2.5">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={disabled}
+                              onChange={() => toggleDate(d)}
+                              className="w-4 h-4 accent-brand-blue cursor-pointer disabled:cursor-not-allowed"
+                            />
+                            <span>
+                              <span className="font-semibold text-ink block">
+                                {formatDateLabel(d)}
+                              </span>
+                              <span className="text-[10px] text-ink-muted">
+                                {isTodayRow ? 'Hari ini' : 'Tunggakan'} • {count} voucher
+                                {disabled ? ' • dibuka pukul 16:00 WIB' : ''}
+                              </span>
+                            </span>
+                          </span>
+                          <span className="font-mono font-bold text-emerald-700 tabular-nums whitespace-nowrap">
+                            {formatRupiah(amount)}
+                          </span>
+                        </label>
+                      )
+                    })}
+                  </div>
+                )}
+
+                {isAdmin ? (
+                  <div className="text-[11px] text-ink-muted italic">
+                    Hanya Biro Keuangan yang dapat mencairkan dana.
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <div className="text-[11px] text-ink-secondary">
+                      {selectedDates.length} tanggal dipilih •{' '}
+                      <span className="font-mono font-bold text-ink">
+                        {formatRupiah(selectedTotalAmount)}
+                      </span>
+                      {detail.pending && (
+                        <span className="text-amber-700">
+                          {' '}
+                          • selesaikan payout pending terlebih dahulu
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleClaimSelected}
+                      disabled={
+                        claimingMulti ||
+                        selectedDates.length === 0 ||
+                        selectedDates.length > 31 ||
+                        !!detail.pending
+                      }
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-brand-gold hover:bg-brand-gold-hover text-white font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      {claimingMulti
+                        ? 'Memproses...'
+                        : `Bayar Tunai (${selectedDates.length} tanggal)`}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Riwayat Pencairan Stan */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold text-ink flex items-center gap-1.5">
+                  <History className="w-3.5 h-3.5 text-ink-secondary" strokeWidth={1.5} />
+                  Riwayat Pencairan
+                </h3>
+                {detail.history.length === 0 ? (
+                  <div className="text-[11px] text-ink-muted italic bg-subtle rounded-xl px-4 py-3">
+                    Belum ada riwayat pencairan untuk stan ini.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {detail.history.map((h: FinanceTenantPayoutHistoryItem) => (
+                      <div
+                        key={h.id}
+                        className="rounded-2xl border border-line px-4 py-3 text-xs space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <Badge tone={historyStatusTone(h.status)}>
+                              {historyStatusLabel(h.status)}
+                            </Badge>
+                            <span className="font-mono font-bold text-emerald-700">
+                              {formatRupiah(h.amount)}
+                            </span>
+                            {h.receipt_no && (
+                              <span className="font-mono text-[10px] text-ink-muted">
+                                {h.receipt_no}
+                              </span>
+                            )}
+                          </div>
+                          {(h.receipt_no || h.status === 'transferred' || h.status === 'confirmed') && (
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadReceipt(h.id, h.receipt_no)}
+                              disabled={downloadingId === h.id}
+                              className="min-h-[32px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-brand-blue hover:opacity-90 text-white font-semibold text-[10px] disabled:opacity-50 cursor-pointer"
+                            >
+                              <Download className="w-3 h-3" strokeWidth={1.5} />
+                              {downloadingId === h.id ? 'Mengunduh...' : 'Kuitansi'}
+                            </button>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-ink-secondary">
+                          Diajukan {formatDateTimeWib(h.created_at)}
+                          {h.confirmed_at && ` • Dikonfirmasi ${formatDateTimeWib(h.confirmed_at)}`}
+                          {(h.officer || h.created_by) &&
+                            ` • Petugas: ${h.officer || h.created_by}`}
+                          {h.adjustment_amount !== 0 && (
+                            <span>
+                              {' '}
+                              • Penyesuaian {formatRupiah(h.adjustment_amount)}
+                              {h.adjustment_note ? ` (${h.adjustment_note})` : ''}
+                            </span>
+                          )}
+                        </div>
+                        {h.dates.length > 0 && (
+                          <div className="text-[11px] text-ink-secondary">
+                            Tanggal dicakup: {h.dates.map((d) => formatDateLabel(d.date)).join(', ')}
+                          </div>
+                        )}
+                        {h.dispute_reason && (
+                          <div className="text-[11px] text-rose-700">
+                            Sanggahan: {h.dispute_reason}
+                          </div>
+                        )}
+                        {h.cancelled_reason && (
+                          <div className="text-[11px] text-ink-muted">
+                            Alasan batal: {h.cancelled_reason}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : null}
+        </Card>
+      )}
     </div>
   )
 }

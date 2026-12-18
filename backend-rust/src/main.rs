@@ -312,6 +312,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/transactions", get(routes::admin::handle_transactions))
         .route("/export", get(routes::finance::handle_finance_export))
         .route(
+            "/tenants/:id/detail",
+            get(routes::finance::handle_finance_tenant_detail),
+        )
+        .route(
             "/tenants/:id/verify-bank",
             post(routes::finance::handle_finance_verify_bank),
         )

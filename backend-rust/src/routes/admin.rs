@@ -1162,6 +1162,72 @@ pub struct TxQuery {
     pub tenant: Option<i64>,
     pub unit: Option<String>,
     pub halaman: Option<i64>,
+    pub status: Option<String>,
+    pub payout: Option<String>,
+    pub q: Option<String>,
+}
+
+/// SELECT bersama untuk daftar transaksi. Dipakai juga oleh ekspor finance agar
+/// kolom dan filter tidak menyimpang. Tidak pernah mengambil short_code/qr_payload.
+pub const TX_SELECT_SQL: &str = r#"
+    SELECT v.id, v.used_at, v.voucher_date, v.amount,
+           v.status::text AS status, v.void_reason,
+           s.name AS staff, s.unit,
+           COALESCE(t.name, 'Stan Kantin') AS tenant,
+           t.id AS tenant_id,
+           dev.label AS device_label,
+           pay.status AS payout_status,
+           pay.receipt_no,
+           COALESCE((
+               SELECT string_agg(vi.name || ' x' || vi.qty, ', ')
+               FROM voucher_items vi
+               WHERE vi.voucher_id = v.id
+           ), '') AS items
+"#;
+
+/// FROM/WHERE bersama. Parameter: $1 dari, $2 sampai, $3 tenant, $4 unit (pola LIKE),
+/// $5 status voucher (used/void), $6 status pencairan (unpaid/pending/paid), $7 cari nama staf.
+pub const TX_FROM_WHERE_SQL: &str = r#"
+    FROM vouchers v
+    JOIN staff s ON s.id = v.staff_id
+    LEFT JOIN tenants t ON t.id = v.used_by_tenant_id
+    LEFT JOIN LATERAL (
+        SELECT p.status::text AS status, p.receipt_no
+        FROM settlements s2
+        JOIN payouts p ON p.id = s2.payout_id
+        WHERE s2.id = v.settlement_id
+           OR (s2.tenant_id = v.used_by_tenant_id AND s2.business_date = v.voucher_date)
+        ORDER BY (s2.id = v.settlement_id) DESC NULLS LAST, p.id DESC
+        LIMIT 1
+    ) pay ON true
+    LEFT JOIN LATERAL (
+        SELECT d.label
+        FROM tenant_devices d
+        WHERE d.user_id = v.scanned_by_user_id
+        ORDER BY (d.revoked_at IS NULL) DESC, d.approved_at DESC, d.id DESC
+        LIMIT 1
+    ) dev ON true
+    WHERE v.status IN ('used', 'void')
+      AND COALESCE((v.used_at AT TIME ZONE 'Asia/Jakarta')::date, v.voucher_date)
+          BETWEEN $1::date AND $2::date
+      AND ($3::bigint IS NULL OR v.used_by_tenant_id = $3)
+      AND ($4::text IS NULL OR $4 = '' OR LOWER(s.unit) LIKE LOWER($4))
+      AND ($5::text IS NULL OR $5 = '' OR v.status::text = $5)
+      AND (
+          $6::text IS NULL OR $6 = ''
+          OR ($6 = 'paid' AND pay.status IN ('transferred', 'confirmed'))
+          OR ($6 = 'pending' AND pay.status = 'pending')
+          OR ($6 = 'unpaid' AND (pay.status IS NULL OR pay.status NOT IN ('transferred', 'confirmed', 'pending')))
+      )
+      AND ($7::text IS NULL OR $7 = '' OR s.name ILIKE $7)
+"#;
+
+pub fn tx_payout_state(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("transferred") | Some("confirmed") => "paid",
+        Some("pending") => "pending",
+        _ => "unpaid",
+    }
 }
 
 pub async fn handle_transactions(
@@ -1191,23 +1257,40 @@ pub async fn handle_transactions(
     let page = query.halaman.unwrap_or(1).max(1);
     let offset = (page - 1) * per_page;
 
-    // Hitung total rows untuk pagination
-    let count_sql = r#"
-        SELECT count(*) AS cnt
-        FROM vouchers v
-        JOIN staff s ON s.id = v.staff_id
-        LEFT JOIN tenants t ON t.id = v.used_by_tenant_id
-        WHERE v.status IN ('used', 'void')
-          AND v.voucher_date BETWEEN $1::date AND $2::date
-          AND ($3::bigint IS NULL OR v.used_by_tenant_id = $3)
-          AND ($4::text IS NULL OR $4 = '' OR LOWER(s.unit) LIKE LOWER($4))
-    "#;
+    let unit_pat = query
+        .unit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|u| format!("%{}%", u));
+    let status = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let payout = query
+        .payout
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let search = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s));
 
-    let total_rows: i64 = sqlx::query_scalar(count_sql)
+    let count_sql = format!("SELECT count(*) AS cnt {}", TX_FROM_WHERE_SQL);
+    let total_rows: i64 = sqlx::query_scalar(&count_sql)
         .bind(&dari)
         .bind(&sampai)
         .bind(query.tenant)
-        .bind(query.unit.as_deref().map(|u| format!("%{}%", u)))
+        .bind(unit_pat.as_deref())
+        .bind(status.as_deref())
+        .bind(payout.as_deref())
+        .bind(search.as_deref())
         .fetch_one(&state.pool)
         .await
         .unwrap_or(0);
@@ -1215,48 +1298,58 @@ pub async fn handle_transactions(
     let total_pages = ((total_rows as f64) / (per_page as f64)).ceil() as i64;
     let total_pages = total_pages.max(1);
 
-    // Query utama dengan filter lengkap
-    let sql = r#"
-        SELECT v.id, v.used_at, s.name AS staff, s.unit, COALESCE(t.name, 'Stan Kantin') AS tenant,
-               v.amount, (v.status = 'void') AS voided,
-               COALESCE((
-                   SELECT string_agg(vi.name || ' x' || vi.qty, ', ')
-                   FROM voucher_items vi
-                   WHERE vi.voucher_id = v.id
-               ), '') AS items
-        FROM vouchers v
-        JOIN staff s ON s.id = v.staff_id
-        LEFT JOIN tenants t ON t.id = v.used_by_tenant_id
-        WHERE v.status IN ('used', 'void')
-          AND v.voucher_date BETWEEN $1::date AND $2::date
-          AND ($3::bigint IS NULL OR v.used_by_tenant_id = $3)
-          AND ($4::text IS NULL OR $4 = '' OR LOWER(s.unit) LIKE LOWER($4))
-        ORDER BY v.used_at DESC, v.id DESC
-        LIMIT $5 OFFSET $6
-    "#;
-
-    let rows = sqlx::query(sql)
+    let sql = format!(
+        "{} {} ORDER BY COALESCE(v.used_at, v.created_at) DESC, v.id DESC LIMIT $8 OFFSET $9",
+        TX_SELECT_SQL, TX_FROM_WHERE_SQL
+    );
+    let rows = sqlx::query(&sql)
         .bind(&dari)
         .bind(&sampai)
         .bind(query.tenant)
-        .bind(query.unit.as_deref().map(|u| format!("%{}%", u)))
+        .bind(unit_pat.as_deref())
+        .bind(status.as_deref())
+        .bind(payout.as_deref())
+        .bind(search.as_deref())
         .bind(per_page)
         .bind(offset)
         .fetch_all(&state.pool)
         .await
         .unwrap_or_default();
 
-    // Konversi ke WIB untuk tampilan
+    // Konversi ke WIB untuk tampilan (batas tengah malam mengikuti Asia/Jakarta)
     let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
     let txs: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
             let at_utc_opt: Option<chrono::DateTime<chrono::Utc>> = r.get("used_at");
-            let at_iso = if let Some(utc) = at_utc_opt {
-                utc.with_timezone(&wib).to_rfc3339()
+            let voucher_date: chrono::NaiveDate = r.get("voucher_date");
+            let at_wib = at_utc_opt.map(|utc| utc.with_timezone(&wib));
+            let at_iso = at_wib
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_else(|| {
+                    voucher_date
+                        .and_hms_opt(0, 0, 0)
+                        .expect("tengah malam selalu valid")
+                        .and_local_timezone(wib)
+                        .unwrap()
+                        .to_rfc3339()
+                });
+            let date_wib = at_wib
+                .map(|t| t.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| voucher_date.format("%Y-%m-%d").to_string());
+            let time_wib = at_wib
+                .map(|t| t.format("%H:%M").to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let status_raw: String = r.get("status");
+            let voided = status_raw == "void";
+            let items: String = r.get("items");
+            let items_out = if items.trim().is_empty() {
+                "-".to_string()
             } else {
-                chrono::Utc::now().with_timezone(&wib).to_rfc3339()
+                items
             };
+            let payout_raw: Option<String> = r.get("payout_status");
+            let payout_state = tx_payout_state(payout_raw.as_deref());
             serde_json::json!({
                 "ID": r.get::<i64, _>("id"),
                 "At": at_iso,
@@ -1264,11 +1357,89 @@ pub async fn handle_transactions(
                 "Unit": r.get::<String, _>("unit"),
                 "Tenant": r.get::<String, _>("tenant"),
                 "Amount": r.get::<i32, _>("amount"),
-                "Voided": r.get::<bool, _>("voided"),
-                "Items": r.get::<String, _>("items"),
+                "Voided": voided,
+                "Items": items_out,
+                // Field tambahan (field lama tetap dipertahankan).
+                "TenantId": r.get::<Option<i64>, _>("tenant_id"),
+                "DateWib": date_wib,
+                "TimeWib": time_wib,
+                "Status": status_raw,
+                "VoidReason": r.get::<Option<String>, _>("void_reason"),
+                "Device": r.get::<Option<String>, _>("device_label"),
+                "PayoutStatus": payout_state,
+                "ReceiptNo": r.get::<Option<String>, _>("receipt_no"),
             })
         })
         .collect();
+
+    // Ringkasan seluruh hasil filter (bukan hanya halaman aktif).
+    let summary_sql = format!(
+        "SELECT count(*) AS total,
+                COALESCE(sum(v.amount) FILTER (WHERE v.status = 'used'), 0)::bigint AS total_amount,
+                count(*) FILTER (WHERE v.status = 'void') AS void_count
+         {}",
+        TX_FROM_WHERE_SQL
+    );
+    let summary_row = sqlx::query(&summary_sql)
+        .bind(&dari)
+        .bind(&sampai)
+        .bind(query.tenant)
+        .bind(unit_pat.as_deref())
+        .bind(status.as_deref())
+        .bind(payout.as_deref())
+        .bind(search.as_deref())
+        .fetch_one(&state.pool)
+        .await
+        .ok();
+
+    let per_tenant_sql = format!(
+        "SELECT COALESCE(t.id, 0) AS tenant_id,
+                COALESCE(t.name, 'Stan Kantin') AS tenant_name,
+                count(*) FILTER (WHERE v.status = 'used') AS used_count,
+                COALESCE(sum(v.amount) FILTER (WHERE v.status = 'used'), 0)::bigint AS used_amount,
+                count(*) FILTER (WHERE v.status = 'void') AS void_count
+         {} GROUP BY t.id, t.name
+         ORDER BY used_count DESC, tenant_name ASC",
+        TX_FROM_WHERE_SQL
+    );
+    let per_tenant_rows = sqlx::query(&per_tenant_sql)
+        .bind(&dari)
+        .bind(&sampai)
+        .bind(query.tenant)
+        .bind(unit_pat.as_deref())
+        .bind(status.as_deref())
+        .bind(payout.as_deref())
+        .bind(search.as_deref())
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default();
+    let per_tenant: Vec<serde_json::Value> = per_tenant_rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.get::<i64, _>("tenant_id"),
+                "name": r.get::<String, _>("tenant_name"),
+                "count": r.get::<i64, _>("used_count"),
+                "amount": r.get::<i64, _>("used_amount"),
+                "voidCount": r.get::<i64, _>("void_count"),
+            })
+        })
+        .collect();
+
+    let summary = match summary_row {
+        Some(r) => serde_json::json!({
+            "total": r.get::<i64, _>("total"),
+            "totalAmount": r.get::<i64, _>("total_amount"),
+            "voidCount": r.get::<i64, _>("void_count"),
+            "perTenant": per_tenant,
+        }),
+        None => serde_json::json!({
+            "total": total_rows,
+            "totalAmount": 0,
+            "voidCount": 0,
+            "perTenant": per_tenant,
+        }),
+    };
 
     // Ambil daftar unit untuk filter dropdown
     let unit_rows = sqlx::query_scalar::<_, String>(
@@ -1296,6 +1467,7 @@ pub async fn handle_transactions(
         "sampai": sampai,
         "units": unit_rows,
         "tenants": tenant_options,
+        "summary": summary,
     })))
 }
 

@@ -81,6 +81,27 @@ export interface Transaction {
   Amount: number
   Voided: boolean
   Items: string
+  TenantId?: number
+  DateWib?: string
+  TimeWib?: string
+  Status?: 'used' | 'void' | string
+  VoidReason?: string | null
+  Device?: string
+  PayoutStatus?: 'unpaid' | 'pending' | 'paid' | string
+  ReceiptNo?: string | null
+}
+
+export interface FinanceTransactionSummary {
+  total: number
+  totalAmount: number
+  voidCount: number
+  perTenant: Array<{
+    id: number
+    name: string
+    count: number
+    amount: number
+    voidCount: number
+  }>
 }
 
 export interface AdminSummaryData {
@@ -235,6 +256,52 @@ export interface TenantPayoutsData {
   total: number
 }
 
+export interface FinanceTenantPayoutHistoryItem {
+  id: number
+  receipt_no: string | null
+  amount: number
+  adjustment_amount: number
+  adjustment_note: string | null
+  status: string
+  created_at: string
+  confirmed_at: string | null
+  officer: string | null
+  created_by: string | null
+  confirmed_by: string | null
+  dispute_reason: string | null
+  cancelled_reason: string | null
+  dates: TenantPayoutDate[]
+}
+
+export interface FinanceTenantDetailData {
+  date: string
+  tenant: {
+    id: number
+    name: string
+    stall: string
+    owner: string
+    bankName: string
+    bankAccount: string
+    bankChangePending: boolean
+    bankChangedAt: string | null
+    active: boolean
+  }
+  today: { count: number; amount: number }
+  arrears: Array<{ date: string; count: number; amount: number }>
+  arrearsTotalCount: number
+  arrearsTotalAmount: number
+  pending: {
+    id: number
+    receipt_no: string | null
+    amount: number
+    created_at: string
+    remaining_seconds: number
+    dates: Array<{ date: string; voucher_count: number; total_amount: number }>
+  } | null
+  history: FinanceTenantPayoutHistoryItem[]
+  month: { month: string; count: number; total: number; voidCount: number }
+}
+
 export interface AuthSession {
   authenticated: boolean
   role: 'admin' | 'finance' | 'tenant' | ''
@@ -318,6 +385,7 @@ export interface PayoutPending {
   amount: number
   created_at: string
   remaining_seconds: number
+  dates?: Array<{ date: string; voucher_count: number; total_amount: number; status?: string }>
 }
 
 export interface PayoutPendingResponse {

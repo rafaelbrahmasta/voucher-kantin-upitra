@@ -17,6 +17,8 @@ import {
   TenantOverviewData,
   TenantTransactionsData,
   TenantPayoutsData,
+  FinanceTransactionSummary,
+  FinanceTenantDetailData,
 } from '../types'
 import { handleUnauthorizedResponse, resetSessionUnauthorized } from './authSession'
 
@@ -194,12 +196,24 @@ export const api = {
       ),
 
     // Transaksi
-    getTransactions: (params?: { dari?: string; sampai?: string; tenant?: number; unit?: string; halaman?: number }) => {
+    getTransactions: (params?: {
+      dari?: string
+      sampai?: string
+      tenant?: number
+      unit?: string
+      status?: string
+      payout?: string
+      q?: string
+      halaman?: number
+    }) => {
       const search = new URLSearchParams()
       if (params?.dari) search.set('dari', params.dari)
       if (params?.sampai) search.set('sampai', params.sampai)
       if (params?.tenant) search.set('tenant', params.tenant.toString())
       if (params?.unit) search.set('unit', params.unit)
+      if (params?.status) search.set('status', params.status)
+      if (params?.payout) search.set('payout', params.payout)
+      if (params?.q) search.set('q', params.q)
       if (params?.halaman) search.set('halaman', params.halaman.toString())
       return request<{
         transactions: Transaction[]
@@ -211,6 +225,7 @@ export const api = {
         sampai: string
         units: string[]
         tenants: Array<{ ID: number; Name: string }>
+        summary?: FinanceTransactionSummary
       }>(`/admin/transactions?${search.toString()}`)
     },
   },
@@ -283,12 +298,42 @@ export const api = {
         body: JSON.stringify({ tenantId, date }),
       }),
 
-    getTransactions: (params?: { dari?: string; sampai?: string; tenant?: number; unit?: string; halaman?: number }) => {
+    claimPayoutDates: (tenantId: number, dates: string[]) =>
+      request<{
+        ok: boolean
+        receiptNo?: string | null
+        payoutId: number
+        amount: number
+        merged?: boolean
+        dates?: string[]
+      }>('/finance/payouts/claim', {
+        method: 'POST',
+        body: JSON.stringify({ tenantId, date: dates[0] || '', dates }),
+      }),
+
+    getTenantDetail: (tenantId: number, tanggal?: string) =>
+      request<FinanceTenantDetailData>(
+        `/finance/tenants/${tenantId}/detail${tanggal ? `?tanggal=${encodeURIComponent(tanggal)}` : ''}`
+      ),
+
+    getTransactions: (params?: {
+      dari?: string
+      sampai?: string
+      tenant?: number
+      unit?: string
+      status?: string
+      payout?: string
+      q?: string
+      halaman?: number
+    }) => {
       const search = new URLSearchParams()
       if (params?.dari) search.set('dari', params.dari)
       if (params?.sampai) search.set('sampai', params.sampai)
       if (params?.tenant) search.set('tenant', params.tenant.toString())
       if (params?.unit) search.set('unit', params.unit)
+      if (params?.status) search.set('status', params.status)
+      if (params?.payout) search.set('payout', params.payout)
+      if (params?.q) search.set('q', params.q)
       if (params?.halaman) search.set('halaman', params.halaman.toString())
       return request<{
         transactions: Transaction[]
@@ -300,6 +345,7 @@ export const api = {
         sampai: string
         units: string[]
         tenants: Array<{ ID: number; Name: string }>
+        summary?: FinanceTransactionSummary
       }>(`/finance/transactions?${search.toString()}`)
     },
   },

@@ -1254,6 +1254,38 @@ export default function ScanPage() {
                   </div>
                 </div>
 
+                {payoutPending.dates && payoutPending.dates.length > 0 && (
+                  <div className="rounded-xl border border-line overflow-hidden">
+                    <div className="bg-subtle px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-ink-secondary">
+                      Rincian Tanggal Pencairan
+                    </div>
+                    <div className="divide-y divide-slate-100">
+                      {payoutPending.dates.map((d) => (
+                        <div
+                          key={d.date}
+                          className="flex items-center justify-between gap-2 px-3 py-2 text-[11px]"
+                        >
+                          <div>
+                            <div className="font-semibold text-ink">
+                              {new Intl.DateTimeFormat('id-ID', {
+                                timeZone: 'Asia/Jakarta',
+                                weekday: 'short',
+                                day: 'numeric',
+                                month: 'short',
+                                year: 'numeric',
+                              }).format(new Date(`${d.date}T12:00:00+07:00`))}
+                            </div>
+                            <div className="text-ink-muted">{d.voucher_count} voucher</div>
+                          </div>
+                          <span className="font-mono font-bold text-ink tabular-nums">
+                            Rp{d.total_amount.toLocaleString('id')}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div className="rounded-xl border border-line bg-subtle p-3 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-[11px] font-semibold text-ink-secondary">
                     <Clock className="w-3.5 h-3.5" strokeWidth={1.5} />

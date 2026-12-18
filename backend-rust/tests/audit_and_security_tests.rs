@@ -11844,3 +11844,900 @@ async fn test_cashier_monthly_history_rules() -> Result<(), Box<dyn std::error::
 
     Ok(())
 }
+
+fn test_app_state(pool: PgPool, cfg: Config) -> Arc<voucher_kantin_backend::AppState> {
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    Arc::new(voucher_kantin_backend::AppState {
+        pool,
+        config: cfg,
+        rate_limiter_code: RateLimiter::new(60, 60),
+        rate_limiter_short_code: RateLimiter::new(60, 60),
+        rate_limiter_pair: RateLimiter::new(60, 60),
+        rate_limiter_login: RateLimiter::new(60, 60),
+    })
+}
+
+fn finance_test_router(state: Arc<voucher_kantin_backend::AppState>) -> axum::Router {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::get;
+    use voucher_kantin_backend::routes::{admin, auth, finance};
+
+    let routes = axum::Router::new()
+        .route("/transactions", get(admin::handle_transactions))
+        .route("/export", get(finance::handle_finance_export))
+        .route(
+            "/tenants/:id/detail",
+            get(finance::handle_finance_tenant_detail),
+        )
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::finance_auth_middleware,
+        ));
+    axum::Router::new()
+        .nest("/api/finance", routes)
+        .with_state(state)
+}
+
+fn test_session_cookie(
+    cfg: &Config,
+    cookie_name: &str,
+    user_id: i64,
+    display_name: &str,
+    role: &str,
+) -> String {
+    let now_unix = Utc::now().timestamp();
+    let token = crypto::encode_admin_session_with_abs(
+        &cfg.qr_key,
+        &crypto::AdminSession {
+            user_id,
+            display_name: display_name.to_string(),
+            role: role.to_string(),
+            session_version: 1,
+        },
+        now_unix + 900,
+        now_unix + 3600,
+    );
+    format!("{}={}", cookie_name, token)
+}
+
+async fn insert_tx_voucher(
+    pool: &PgPool,
+    staff_id: i64,
+    tenant_id: i64,
+    cashier_id: i64,
+    voucher_date: NaiveDate,
+    tag: &str,
+    amount: i32,
+    used_at_wib: DateTime<FixedOffset>,
+    status: &str,
+    void_reason: Option<&str>,
+) -> Result<i64, sqlx::Error> {
+    let token_hash = crypto::hash_token(&format!("{}_token", tag));
+    let short_hash = crypto::hash_token(&format!("{}_short", tag));
+    let used_at_utc: DateTime<Utc> = used_at_wib.with_timezone(&Utc);
+    sqlx::query_scalar(
+        r#"
+        INSERT INTO vouchers (
+            staff_id, voucher_date, amount, token_hash, short_code_hash,
+            valid_from, valid_until, status, used_by_tenant_id,
+            scanned_by_user_id, used_at, void_reason
+        )
+        VALUES (
+            $1, $2, $3, $4, $5,
+            now() - interval '2 days', now() + interval '1 day', $6::voucher_status, $7,
+            $8, $9, $10
+        )
+        RETURNING id
+        "#,
+    )
+    .bind(staff_id)
+    .bind(voucher_date)
+    .bind(amount)
+    .bind(&token_hash)
+    .bind(&short_hash)
+    .bind(status)
+    .bind(tenant_id)
+    .bind(cashier_id)
+    .bind(used_at_utc)
+    .bind(void_reason)
+    .fetch_one(pool)
+    .await
+}
+
+async fn seed_bulk_used_vouchers(
+    pool: &PgPool,
+    tenant_id: i64,
+    cashier_id: i64,
+    date: NaiveDate,
+    count: i32,
+    tag: &str,
+) -> Result<(), sqlx::Error> {
+    let nip_prefix = format!("BULK-{}-", tag);
+    let email_prefix = format!("bulk_{}", tag);
+    let tok_prefix = format!("bulk_tok_{}_", tag);
+    let sc_prefix = format!("bulk_sc_{}_", tag);
+    let base_utc = wib_at(date, 9, 0).with_timezone(&Utc);
+
+    sqlx::query(
+        r#"
+        INSERT INTO staff (nip, name, email, unit, is_active)
+        SELECT $1 || g::text, 'Staff Bulk ' || g::text, $2 || '_' || g::text || '@upitra.ac.id', 'IT', true
+        FROM generate_series(1, $3) AS g
+        "#,
+    )
+    .bind(&nip_prefix)
+    .bind(&email_prefix)
+    .bind(count)
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO vouchers (
+            staff_id, voucher_date, amount, token_hash, short_code_hash,
+            valid_from, valid_until, status, used_by_tenant_id,
+            scanned_by_user_id, used_at
+        )
+        SELECT s.id, $1, 5000,
+               decode(md5($2 || s.id::text), 'hex'),
+               decode(md5($3 || s.id::text), 'hex'),
+               now() - interval '2 days', now() + interval '1 day', 'used',
+               $4, $5, $6::timestamptz + ((s.id % 1000) || ' seconds')::interval
+        FROM staff s
+        WHERE s.nip LIKE $7 || '%'
+        "#,
+    )
+    .bind(date)
+    .bind(&tok_prefix)
+    .bind(&sc_prefix)
+    .bind(tenant_id)
+    .bind(cashier_id)
+    .bind(base_utc)
+    .bind(&nip_prefix)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn cleanup_bulk_staff(pool: &PgPool, tag: &str) {
+    let nip_prefix = format!("BULK-{}-", tag);
+    let _ = sqlx::query(
+        "DELETE FROM vouchers WHERE staff_id IN (SELECT id FROM staff WHERE nip LIKE $1 || '%')",
+    )
+    .bind(&nip_prefix)
+    .execute(pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE nip LIKE $1 || '%'")
+        .bind(&nip_prefix)
+        .execute(pool)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_transactions_wib_midnight_boundary_and_fields(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::extract::{Query, State};
+    use voucher_kantin_backend::routes::admin;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+        setup_void_fixture(&pool, uid).await?;
+    let date = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+    // 00:30 WIB tanggal 17 = 17:30 UTC tanggal 16 (voucher_date sengaja beda hari).
+    let v_early = insert_tx_voucher(
+        &pool,
+        staff_id,
+        tenant_id,
+        cashier_id,
+        date - chrono::Duration::days(1),
+        &format!("wib_early_{}", uid),
+        5000,
+        wib_at(date, 0, 30),
+        "used",
+        None,
+    )
+    .await?;
+    // 23:30 WIB tanggal 17 = 16:30 UTC tanggal 17 (voucher_date sengaja besok).
+    let v_late = insert_tx_voucher(
+        &pool,
+        staff_id,
+        tenant_id,
+        cashier_id,
+        date + chrono::Duration::days(1),
+        &format!("wib_late_{}", uid),
+        7000,
+        wib_at(date, 23, 30),
+        "used",
+        None,
+    )
+    .await?;
+    // 00:15 WIB tanggal 18 -> harus di luar rentang tanggal 17.
+    let v_next = insert_tx_voucher(
+        &pool,
+        staff_id,
+        tenant_id,
+        cashier_id,
+        date,
+        &format!("wib_next_{}", uid),
+        5000,
+        wib_at(date + chrono::Duration::days(1), 0, 15),
+        "used",
+        None,
+    )
+    .await?;
+
+    let state = test_app_state(pool.clone(), cfg);
+    let json = admin::handle_transactions(
+        State(state),
+        Query(admin::TxQuery {
+            dari: Some(date.format("%Y-%m-%d").to_string()),
+            sampai: Some(date.format("%Y-%m-%d").to_string()),
+            tenant: Some(tenant_id),
+            unit: None,
+            halaman: None,
+            status: None,
+            payout: None,
+            q: None,
+        }),
+    )
+    .await
+    .expect("handle_transactions harus sukses")
+    .0;
+
+    assert_eq!(json["total"].as_i64(), Some(2));
+    let txs = json["transactions"].as_array().expect("transactions array");
+    assert_eq!(txs.len(), 2);
+    let ids: Vec<i64> = txs
+        .iter()
+        .filter_map(|t| t["ID"].as_i64())
+        .collect();
+    assert!(ids.contains(&v_early), "voucher 00:30 WIB harus masuk");
+    assert!(ids.contains(&v_late), "voucher 23:30 WIB harus masuk");
+    assert!(!ids.contains(&v_next), "voucher 00:15 WIB hari berikutnya tidak boleh masuk");
+
+    for t in txs {
+        assert_eq!(t["DateWib"].as_str(), Some(date.format("%Y-%m-%d").to_string().as_str()));
+        assert_eq!(t["Status"].as_str(), Some("used"));
+        assert_eq!(t["PayoutStatus"].as_str(), Some("unpaid"));
+        assert_eq!(t["Voided"].as_bool(), Some(false));
+        assert!(t.get("Staff").is_some());
+        assert!(t.get("Unit").is_some());
+        assert!(t.get("Tenant").is_some());
+        assert!(t.get("At").is_some());
+        assert!(t.get("Amount").is_some());
+        assert!(t.get("Items").is_some());
+        assert!(t.get("Device").is_some());
+        assert!(t.get("ReceiptNo").is_some());
+        assert!(t.get("VoidReason").is_some());
+        assert!(t.get("TenantId").is_some());
+        assert!(t.get("TimeWib").is_some());
+        assert!(t.get("short_code").is_none());
+        assert!(t.get("qr_payload").is_none());
+    }
+    let early_tx = txs
+        .iter()
+        .find(|t| t["ID"].as_i64() == Some(v_early))
+        .unwrap();
+    assert_eq!(early_tx["TimeWib"].as_str(), Some("00:30"));
+    let late_tx = txs
+        .iter()
+        .find(|t| t["ID"].as_i64() == Some(v_late))
+        .unwrap();
+    assert_eq!(late_tx["TimeWib"].as_str(), Some("23:30"));
+
+    assert_eq!(json["summary"]["total"].as_i64(), Some(2));
+    assert_eq!(json["summary"]["totalAmount"].as_i64(), Some(12000));
+    assert_eq!(json["summary"]["voidCount"].as_i64(), Some(0));
+
+    cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_transactions_filters_apply_and_summary_uses_filtered_rows(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::extract::{Query, State};
+    use voucher_kantin_backend::routes::admin;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+        setup_void_fixture(&pool, uid).await?;
+    let date = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+
+    // Voucher terpakai dengan settlement + payout transferred -> payout=paid.
+    let v_paid = insert_tx_voucher(
+        &pool,
+        staff_id,
+        tenant_id,
+        cashier_id,
+        date,
+        &format!("f_paid_{}", uid),
+        9000,
+        wib_at(date, 10, 0),
+        "used",
+        None,
+    )
+    .await?;
+    let receipt = format!("KW-FLT-{}", uid);
+    let payout_paid: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, confirmed_at) VALUES ($1, $2, 9000, 'transferred'::payout_status, $3, now()) RETURNING id",
+    )
+    .bind(&receipt)
+    .bind(tenant_id)
+    .bind(finance_id)
+    .fetch_one(&pool)
+    .await?;
+    let settlement_paid: i64 = sqlx::query_scalar(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, $2, 1, 9000, 'paid'::settlement_status, $3) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(date)
+    .bind(payout_paid)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("UPDATE vouchers SET settlement_id = $1 WHERE id = $2")
+        .bind(settlement_paid)
+        .bind(v_paid)
+        .execute(&pool)
+        .await?;
+
+    // Voucher void: tanggal voucher beda dari used_at agar tidak ikut settlement lewat fallback tanggal.
+    let v_void = insert_tx_voucher(
+        &pool,
+        staff_id,
+        tenant_id,
+        cashier_id,
+        date - chrono::Duration::days(1),
+        &format!("f_void_{}", uid),
+        6000,
+        wib_at(date, 11, 0),
+        "void",
+        Some("Salah input transaksi"),
+    )
+    .await?;
+
+    let state = test_app_state(pool.clone(), cfg);
+    let query_base = admin::TxQuery {
+        dari: Some(date.format("%Y-%m-%d").to_string()),
+        sampai: Some(date.format("%Y-%m-%d").to_string()),
+        tenant: Some(tenant_id),
+        unit: None,
+        halaman: None,
+        status: None,
+        payout: None,
+        q: None,
+    };
+
+    let all = admin::handle_transactions(State(state.clone()), Query(query_base))
+        .await
+        .expect("semua transaksi")
+        .0;
+    assert_eq!(all["total"].as_i64(), Some(2));
+    assert_eq!(all["summary"]["total"].as_i64(), Some(2));
+    assert_eq!(all["summary"]["totalAmount"].as_i64(), Some(9000));
+    assert_eq!(all["summary"]["voidCount"].as_i64(), Some(1));
+    assert_eq!(
+        all["summary"]["perTenant"].as_array().map(|a| a.len()),
+        Some(1)
+    );
+    assert_eq!(all["summary"]["perTenant"][0]["count"].as_i64(), Some(1));
+    assert_eq!(all["summary"]["perTenant"][0]["amount"].as_i64(), Some(9000));
+    assert_eq!(
+        all["summary"]["perTenant"][0]["voidCount"].as_i64(),
+        Some(1)
+    );
+
+    let void_only = admin::handle_transactions(
+        State(state.clone()),
+        Query(admin::TxQuery {
+            dari: Some(date.format("%Y-%m-%d").to_string()),
+            sampai: Some(date.format("%Y-%m-%d").to_string()),
+            tenant: Some(tenant_id),
+            unit: None,
+            halaman: None,
+            status: Some("void".to_string()),
+            payout: None,
+            q: None,
+        }),
+    )
+    .await
+    .expect("filter void")
+    .0;
+    assert_eq!(void_only["total"].as_i64(), Some(1));
+    let void_tx = &void_only["transactions"][0];
+    assert_eq!(void_tx["ID"].as_i64(), Some(v_void));
+    assert_eq!(void_tx["Status"].as_str(), Some("void"));
+    assert_eq!(void_tx["Voided"].as_bool(), Some(true));
+    assert_eq!(
+        void_tx["VoidReason"].as_str(),
+        Some("Salah input transaksi")
+    );
+    assert_eq!(void_only["summary"]["total"].as_i64(), Some(1));
+    assert_eq!(void_only["summary"]["totalAmount"].as_i64(), Some(0));
+    assert_eq!(void_only["summary"]["voidCount"].as_i64(), Some(1));
+
+    let paid_only = admin::handle_transactions(
+        State(state.clone()),
+        Query(admin::TxQuery {
+            dari: Some(date.format("%Y-%m-%d").to_string()),
+            sampai: Some(date.format("%Y-%m-%d").to_string()),
+            tenant: Some(tenant_id),
+            unit: None,
+            halaman: None,
+            status: None,
+            payout: Some("paid".to_string()),
+            q: None,
+        }),
+    )
+    .await
+    .expect("filter paid")
+    .0;
+    assert_eq!(paid_only["total"].as_i64(), Some(1));
+    assert_eq!(
+        paid_only["transactions"][0]["ID"].as_i64(),
+        Some(v_paid)
+    );
+    assert_eq!(
+        paid_only["transactions"][0]["PayoutStatus"].as_str(),
+        Some("paid")
+    );
+    assert_eq!(
+        paid_only["transactions"][0]["ReceiptNo"].as_str(),
+        Some(receipt.as_str())
+    );
+
+    let unpaid_only = admin::handle_transactions(
+        State(state.clone()),
+        Query(admin::TxQuery {
+            dari: Some(date.format("%Y-%m-%d").to_string()),
+            sampai: Some(date.format("%Y-%m-%d").to_string()),
+            tenant: Some(tenant_id),
+            unit: None,
+            halaman: None,
+            status: None,
+            payout: Some("unpaid".to_string()),
+            q: None,
+        }),
+    )
+    .await
+    .expect("filter unpaid")
+    .0;
+    assert_eq!(unpaid_only["total"].as_i64(), Some(1));
+    assert_eq!(
+        unpaid_only["transactions"][0]["ID"].as_i64(),
+        Some(v_void)
+    );
+
+    let search = admin::handle_transactions(
+        State(state.clone()),
+        Query(admin::TxQuery {
+            dari: Some(date.format("%Y-%m-%d").to_string()),
+            sampai: Some(date.format("%Y-%m-%d").to_string()),
+            tenant: Some(tenant_id),
+            unit: Some("IT".to_string()),
+            halaman: None,
+            status: None,
+            payout: None,
+            q: Some("Staff Void".to_string()),
+        }),
+    )
+    .await
+    .expect("filter cari")
+    .0;
+    assert_eq!(search["total"].as_i64(), Some(2));
+
+    let no_match = admin::handle_transactions(
+        State(state.clone()),
+        Query(admin::TxQuery {
+            dari: Some(date.format("%Y-%m-%d").to_string()),
+            sampai: Some(date.format("%Y-%m-%d").to_string()),
+            tenant: Some(tenant_id),
+            unit: None,
+            halaman: None,
+            status: None,
+            payout: None,
+            q: Some("Nama Tidak Ada".to_string()),
+        }),
+    )
+    .await
+    .expect("filter tanpa hasil")
+    .0;
+    assert_eq!(no_match["total"].as_i64(), Some(0));
+    assert_eq!(no_match["transactions"].as_array().map(|a| a.len()), Some(0));
+
+    cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_transactions_pagination_50_per_page() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::extract::{Query, State};
+    use voucher_kantin_backend::routes::admin;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+        setup_void_fixture(&pool, uid).await?;
+    let date = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+    let bulk_tag = format!("{:x}", uid);
+    seed_bulk_used_vouchers(&pool, tenant_id, cashier_id, date, 55, &bulk_tag).await?;
+
+    let state = test_app_state(pool.clone(), cfg);
+    let make_query = |halaman: i64| admin::TxQuery {
+        dari: Some(date.format("%Y-%m-%d").to_string()),
+        sampai: Some(date.format("%Y-%m-%d").to_string()),
+        tenant: Some(tenant_id),
+        unit: None,
+        halaman: Some(halaman),
+        status: None,
+        payout: None,
+        q: None,
+    };
+
+    let page1 = admin::handle_transactions(State(state.clone()), Query(make_query(1)))
+        .await
+        .expect("halaman 1")
+        .0;
+    assert_eq!(page1["total"].as_i64(), Some(55));
+    assert_eq!(page1["page"].as_i64(), Some(1));
+    assert_eq!(page1["pages"].as_i64(), Some(2));
+    assert_eq!(page1["perPage"].as_i64(), Some(50));
+    assert_eq!(
+        page1["transactions"].as_array().map(|a| a.len()),
+        Some(50)
+    );
+    assert_eq!(page1["summary"]["total"].as_i64(), Some(55));
+    assert_eq!(page1["summary"]["totalAmount"].as_i64(), Some(275000));
+
+    let page2 = admin::handle_transactions(State(state.clone()), Query(make_query(2)))
+        .await
+        .expect("halaman 2")
+        .0;
+    assert_eq!(page2["page"].as_i64(), Some(2));
+    assert_eq!(page2["transactions"].as_array().map(|a| a.len()), Some(5));
+    assert_eq!(page2["summary"]["total"].as_i64(), Some(55));
+
+    cleanup_bulk_staff(&pool, &bulk_tag).await;
+    cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_finance_export_includes_all_filtered_rows_and_columns(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+        setup_void_fixture(&pool, uid).await?;
+    let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+    let bulk_tag = format!("{:x}", uid);
+    seed_bulk_used_vouchers(&pool, tenant_id, cashier_id, date, 55, &bulk_tag).await?;
+
+    let state = test_app_state(pool.clone(), cfg.clone());
+    let app = finance_test_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cookie = test_session_cookie(&cfg, "finance_sess", finance_id, "Finance Void", "finance");
+    let url = format!(
+        "http://{}/api/finance/export?dari={}&sampai={}&tenant={}&status=used",
+        addr,
+        date.format("%Y-%m-%d"),
+        date.format("%Y-%m-%d"),
+        tenant_id
+    );
+    let res = reqwest::Client::new()
+        .get(&url)
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    let body = res.text().await?;
+    let header = body.lines().next().unwrap_or("");
+    for col in [
+        "No",
+        "Waktu (WIB)",
+        "Penerima",
+        "Unit/Fakultas",
+        "Stan",
+        "Perangkat Kasir",
+        "Status",
+        "Alasan Batal",
+        "Nominal (Rp)",
+        "Status Pencairan",
+        "Nomor Kuitansi",
+        "Pesanan",
+    ] {
+        assert!(header.contains(col), "kolom '{}' hilang dari header CSV", col);
+    }
+    assert!(!body.contains("short_code"));
+    assert!(!body.contains("qr_payload"));
+    assert!(!body.contains("token_hash"));
+    let data_rows = body
+        .lines()
+        .filter(|l| l.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+        .count();
+    assert_eq!(data_rows, 55, "ekspor harus memuat seluruh hasil filter (55 baris)");
+    assert!(body.contains("TOTAL NOMINAL TERPOTONG"));
+
+    srv.abort();
+    cleanup_bulk_staff(&pool, &bulk_tag).await;
+    cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_finance_tenant_detail_returns_arrears_pending_history(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+        setup_void_fixture(&pool, uid).await?;
+    let ref_date = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+
+    // Tunggakan (belum ada settlement) -> harus muncul di arrears.
+    insert_tx_voucher(
+        &pool,
+        staff_id,
+        tenant_id,
+        cashier_id,
+        ref_date - chrono::Duration::days(2),
+        &format!("detail_old_{}", uid),
+        4000,
+        wib_at(ref_date - chrono::Duration::days(2), 10, 0),
+        "used",
+        None,
+    )
+    .await?;
+    // Transaksi hari ini.
+    insert_tx_voucher(
+        &pool,
+        staff_id,
+        tenant_id,
+        cashier_id,
+        ref_date,
+        &format!("detail_today_{}", uid),
+        5000,
+        wib_at(ref_date, 10, 0),
+        "used",
+        None,
+    )
+    .await?;
+
+    let pending_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at) VALUES (NULL, $1, 7000, 'pending'::payout_status, $2, now()) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(finance_id)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, $2, 2, 7000, 'ready'::settlement_status, $3)",
+    )
+    .bind(tenant_id)
+    .bind(ref_date - chrono::Duration::days(1))
+    .bind(pending_id)
+    .execute(&pool)
+    .await?;
+
+    let history_receipt = format!("KW-HIST-{}", uid);
+    let history_payout: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at, confirmed_at) VALUES ($1, $2, 6000, 'transferred'::payout_status, $3, now() - interval '3 hours', now() - interval '2 hours') RETURNING id",
+    )
+    .bind(&history_receipt)
+    .bind(tenant_id)
+    .bind(finance_id)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, $2, 2, 6000, 'paid'::settlement_status, $3)",
+    )
+    .bind(tenant_id)
+    .bind(ref_date - chrono::Duration::days(3))
+    .bind(history_payout)
+    .execute(&pool)
+    .await?;
+
+    let state = test_app_state(pool.clone(), cfg.clone());
+    let app = finance_test_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cookie = test_session_cookie(&cfg, "finance_sess", finance_id, "Finance Void", "finance");
+    let res = reqwest::Client::new()
+        .get(format!(
+            "http://{}/api/finance/tenants/{}/detail?tanggal={}",
+            addr,
+            tenant_id,
+            ref_date.format("%Y-%m-%d")
+        ))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = res.json().await?;
+
+    assert_eq!(body["date"].as_str(), Some("2026-12-23"));
+    assert_eq!(body["tenant"]["id"].as_i64(), Some(tenant_id));
+    assert_eq!(body["tenant"]["bankName"].as_str(), Some("BCA"));
+    assert_eq!(body["tenant"]["bankAccount"].as_str(), Some("555"));
+    assert_eq!(body["today"]["count"].as_i64(), Some(1));
+    assert_eq!(body["today"]["amount"].as_i64(), Some(5000));
+    assert_eq!(body["arrearsTotalCount"].as_i64(), Some(1));
+    assert_eq!(body["arrearsTotalAmount"].as_i64(), Some(4000));
+    let arrears = body["arrears"].as_array().expect("arrears array");
+    assert_eq!(arrears.len(), 1);
+    assert_eq!(arrears[0]["date"].as_str(), Some("2026-12-21"));
+    assert_eq!(arrears[0]["count"].as_i64(), Some(1));
+    assert_eq!(arrears[0]["amount"].as_i64(), Some(4000));
+
+    assert_eq!(body["pending"]["id"].as_i64(), Some(pending_id));
+    assert!(body["pending"]["remaining_seconds"].as_i64().unwrap_or(-1) >= 0);
+    let pending_dates = body["pending"]["dates"].as_array().expect("pending dates");
+    assert_eq!(pending_dates.len(), 1);
+    assert_eq!(pending_dates[0]["date"].as_str(), Some("2026-12-22"));
+    assert_eq!(pending_dates[0]["voucher_count"].as_i64(), Some(2));
+    assert_eq!(pending_dates[0]["total_amount"].as_i64(), Some(7000));
+
+    let history = body["history"].as_array().expect("history array");
+    let hist_item = history
+        .iter()
+        .find(|h| h["id"].as_i64() == Some(history_payout))
+        .expect("payout riwayat harus ada");
+    assert_eq!(hist_item["status"].as_str(), Some("transferred"));
+    assert_eq!(hist_item["receipt_no"].as_str(), Some(history_receipt.as_str()));
+    assert_eq!(hist_item["amount"].as_i64(), Some(6000));
+    assert_eq!(hist_item["officer"].as_str(), Some("Finance Void"));
+    assert_eq!(hist_item["confirmed_at"].is_string(), true);
+    assert!(hist_item.get("dispute_reason").is_some());
+    assert!(hist_item.get("cancelled_reason").is_some());
+    let hist_dates = hist_item["dates"].as_array().expect("history dates");
+    assert_eq!(hist_dates.len(), 1);
+    assert_eq!(hist_dates[0]["date"].as_str(), Some("2026-12-20"));
+    assert_eq!(hist_dates[0]["status"].as_str(), Some("paid"));
+
+    assert_eq!(body["month"]["month"].as_str(), Some("2026-12"));
+    assert!(body["month"]["count"].as_i64().unwrap_or(0) >= 2);
+    assert!(body["month"]["total"].as_i64().unwrap_or(0) >= 9000);
+    assert_eq!(body["month"]["voidCount"].as_i64(), Some(0));
+    assert!(body.get("short_code").is_none());
+    assert!(body.get("qr_payload").is_none());
+
+    srv.abort();
+    cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_finance_tenant_detail_read_allowed_for_admin_and_denied_anonymous(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+        setup_void_fixture(&pool, uid).await?;
+
+    let state = test_app_state(pool.clone(), cfg.clone());
+    let app = finance_test_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let url = format!("http://{}/api/finance/tenants/{}/detail", addr, tenant_id);
+    let client = reqwest::Client::new();
+
+    let anon = client.get(&url).send().await?;
+    assert_eq!(anon.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let finance_cookie = test_session_cookie(
+        &cfg,
+        "finance_sess",
+        finance_id,
+        "Finance Void",
+        "finance",
+    );
+    let fin = client
+        .get(&url)
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .send()
+        .await?;
+    assert_eq!(fin.status(), reqwest::StatusCode::OK);
+
+    let admin_cookie = test_session_cookie(&cfg, "admin_sess", admin_id, "Admin Void", "admin");
+    let adm = client
+        .get(&url)
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .send()
+        .await?;
+    assert_eq!(adm.status(), reqwest::StatusCode::OK);
+
+    srv.abort();
+    cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_payout_pending_includes_settlement_dates(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let (admin_id, finance_id, staff_id, tenant_id, cashier_id) =
+        setup_void_fixture(&pool, uid).await?;
+    let payout_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at) VALUES (NULL, $1, 12000, 'pending'::payout_status, $2, now()) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(finance_id)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, '2026-12-16', 1, 5000, 'ready'::settlement_status, $2), ($1, '2026-12-17', 1, 7000, 'ready'::settlement_status, $2)",
+    )
+    .bind(tenant_id)
+    .bind(payout_id)
+    .execute(&pool)
+    .await?;
+
+    let state = test_app_state(pool.clone(), cfg.clone());
+    let app = axum::Router::new()
+        .route(
+            "/api/payout/pending",
+            axum::routing::get(voucher_kantin_backend::routes::finance::handle_payout_pending),
+        )
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let exp = Utc::now().timestamp() + 3600;
+    let token = crypto::encode_tenant_session(
+        &cfg.qr_key,
+        &crypto::TenantSession {
+            tenant_id,
+            version: 1,
+        },
+        exp,
+    );
+    let res = reqwest::Client::new()
+        .get(format!("http://{}/api/payout/pending", addr))
+        .header(reqwest::header::COOKIE, format!("tenant_sess={}", token))
+        .send()
+        .await?;
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = res.json().await?;
+    assert_eq!(body["pending"]["id"].as_i64(), Some(payout_id));
+    assert_eq!(body["pending"]["amount"].as_i64(), Some(12000));
+    assert!(body["pending"]["remaining_seconds"].as_i64().unwrap_or(-1) >= 0);
+    assert!(body["pending"].get("receipt_no").is_some());
+    assert!(body["pending"].get("created_at").is_some());
+    let dates = body["pending"]["dates"].as_array().expect("dates array");
+    assert_eq!(dates.len(), 2);
+    assert_eq!(dates[0]["date"].as_str(), Some("2026-12-16"));
+    assert_eq!(dates[0]["voucher_count"].as_i64(), Some(1));
+    assert_eq!(dates[0]["total_amount"].as_i64(), Some(5000));
+    assert_eq!(dates[1]["date"].as_str(), Some("2026-12-17"));
+    assert_eq!(dates[1]["voucher_count"].as_i64(), Some(1));
+    assert_eq!(dates[1]["total_amount"].as_i64(), Some(7000));
+
+    srv.abort();
+    cleanup_void_fixture(&pool, admin_id, finance_id, staff_id, tenant_id, cashier_id).await;
+    Ok(())
+}
