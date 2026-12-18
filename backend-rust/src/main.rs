@@ -232,6 +232,18 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             post(routes::admin::handle_admin_tenant_revoke),
         )
         .route(
+            "/tenants/:id/overview",
+            get(routes::admin::handle_admin_tenant_overview),
+        )
+        .route(
+            "/tenants/:id/transactions",
+            get(routes::admin::handle_admin_tenant_transactions),
+        )
+        .route(
+            "/tenants/:id/payouts",
+            get(routes::admin::handle_admin_tenant_payouts),
+        )
+        .route(
             "/tenants/:id/menu",
             get(routes::admin::handle_admin_tenant_menu_list)
                 .post(routes::admin::handle_admin_tenant_menu_create),

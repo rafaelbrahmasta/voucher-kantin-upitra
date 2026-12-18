@@ -14,11 +14,13 @@ import {
   AlertCircle,
   RefreshCw,
 } from 'lucide-react'
+import { useNavigate } from 'react-router-dom'
 import { api } from '../../services/api'
 import { Tenant } from '../../types'
 import { Card, Badge, PageHeader } from '../../components/ui'
 
 export default function AdminTenantsPage() {
+  const navigate = useNavigate()
   const [tenants, setTenants] = useState<Tenant[]>([])
   const [loading, setLoading] = useState(true)
 
@@ -207,7 +209,21 @@ export default function AdminTenantsPage() {
           </Card>
         ) : (
           tenants.map((t) => (
-            <Card key={t.id} hoverable padding="md" className="flex flex-col justify-between group">
+            <Card
+              key={t.id}
+              hoverable
+              padding="md"
+              className="flex flex-col justify-between group cursor-pointer"
+              role="button"
+              tabIndex={0}
+              onClick={() => navigate(`/admin/stan/${t.id}`)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  navigate(`/admin/stan/${t.id}`)
+                }
+              }}
+            >
               <div>
                 {/* Top Badge & Title */}
                 <div className="flex items-start justify-between gap-3 mb-3">
@@ -256,7 +272,11 @@ export default function AdminTenantsPage() {
               </div>
 
               {/* Action Buttons */}
-              <div className="space-y-2.5 pt-1">
+              <div
+                className="space-y-2.5 pt-1"
+                onClick={(e) => e.stopPropagation()}
+                onKeyDown={(e) => e.stopPropagation()}
+              >
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"

@@ -563,6 +563,85 @@ export default function AdminDashboard() {
         />
       </div>
 
+      {/* ── Aktivitas per Stan ── */}
+      <Card padding="lg">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 pb-4 border-b border-slate-100">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-blue-50 text-brand-blue flex items-center justify-center shrink-0">
+              <Store className="w-4 h-4" strokeWidth={1.5} />
+            </div>
+            <div>
+              <h3 className="font-bold text-base text-ink">Aktivitas per Stan</h3>
+              <p className="text-xs text-ink-secondary">
+                Scan dan nominal voucher hari ini serta bulan berjalan per stan kantin
+              </p>
+            </div>
+          </div>
+          <Link
+            to="/admin/tenant"
+            className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-50 hover:bg-blue-100 text-brand-blue text-xs font-semibold transition-colors"
+          >
+            <span>Kelola Stan</span>
+            <ArrowUpRight className="w-4 h-4" strokeWidth={1.5} />
+          </Link>
+        </div>
+        {data?.tenantActivity && data.tenantActivity.length > 0 ? (
+          <div className="overflow-x-auto -mx-2 px-2">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="text-[11px] uppercase tracking-wider text-ink-muted border-b border-slate-100">
+                  <th className="py-3 px-3 font-semibold">Stan Kantin</th>
+                  <th className="py-3 px-3 font-semibold text-right">Scan Hari Ini</th>
+                  <th className="py-3 px-3 font-semibold text-right">Nominal Hari Ini</th>
+                  <th className="py-3 px-3 font-semibold text-right">Scan Bulan Ini</th>
+                  <th className="py-3 px-3 font-semibold text-right">Nominal Bulan Ini</th>
+                  <th className="py-3 px-3 font-semibold text-right">Detail</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {data.tenantActivity.map((t) => (
+                  <tr key={t.id} className="hover:bg-blue-50/40 transition-colors">
+                    <td className="py-3.5 px-3">
+                      <Link
+                        to={`/admin/stan/${t.id}`}
+                        className="font-semibold text-sm text-ink hover:text-brand-blue transition-colors"
+                      >
+                        {t.name}
+                      </Link>
+                    </td>
+                    <td className="py-3.5 px-3 text-right font-mono text-xs text-ink">
+                      {t.today_count}
+                    </td>
+                    <td className="py-3.5 px-3 text-right font-mono text-xs text-ink">
+                      {formatRupiah(t.today_amount)}
+                    </td>
+                    <td className="py-3.5 px-3 text-right font-mono text-xs text-ink">
+                      {t.month_count}
+                    </td>
+                    <td className="py-3.5 px-3 text-right font-mono text-xs font-semibold text-brand-blue">
+                      {formatRupiah(t.month_amount)}
+                    </td>
+                    <td className="py-3.5 px-3 text-right">
+                      <Link
+                        to={`/admin/stan/${t.id}`}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-brand-blue hover:underline"
+                      >
+                        <span>Lihat</span>
+                        <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+                      </Link>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="py-10 text-center text-xs text-ink-secondary">
+            Belum ada stan aktif untuk ditampilkan.
+          </div>
+        )}
+      </Card>
+
       {/* ── Transaksi Terkini ── */}
       <Card padding="lg">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 pb-4 border-b border-slate-100">

@@ -14,6 +14,9 @@ import {
   PayoutPendingResponse,
   PayoutConfirmResult,
   PayoutDisputeResult,
+  TenantOverviewData,
+  TenantTransactionsData,
+  TenantPayoutsData,
 } from '../types'
 import { handleUnauthorizedResponse, resetSessionUnauthorized } from './authSession'
 
@@ -168,6 +171,27 @@ export const api = {
       request<{ ok: boolean; code: string }>(`/admin/tenants/${id}/code`, { method: 'POST' }),
     revokeDevices: (id: number) =>
       request<{ ok: boolean }>(`/admin/tenants/${id}/revoke`, { method: 'POST' }),
+    getTenantOverview: (id: number, month?: string) =>
+      request<TenantOverviewData>(
+        `/admin/tenants/${id}/overview${month ? `?month=${encodeURIComponent(month)}` : ''}`
+      ),
+    getTenantTransactions: (
+      id: number,
+      params?: { month?: string; page?: number; q?: string }
+    ) => {
+      const search = new URLSearchParams()
+      if (params?.month) search.set('month', params.month)
+      if (params?.page) search.set('page', params.page.toString())
+      if (params?.q) search.set('q', params.q)
+      const qs = search.toString()
+      return request<TenantTransactionsData>(
+        `/admin/tenants/${id}/transactions${qs ? `?${qs}` : ''}`
+      )
+    },
+    getTenantPayouts: (id: number, month?: string) =>
+      request<TenantPayoutsData>(
+        `/admin/tenants/${id}/payouts${month ? `?month=${encodeURIComponent(month)}` : ''}`
+      ),
 
     // Transaksi
     getTransactions: (params?: { dari?: string; sampai?: string; tenant?: number; unit?: string; halaman?: number }) => {

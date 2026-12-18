@@ -93,14 +93,146 @@ export interface AdminSummaryData {
   unused: number
   pct: number
   tenantsUsage: Array<{
+    ID?: number
     Name: string
     Count: number
     Amount: number
+  }>
+  tenantActivity?: Array<{
+    id: number
+    name: string
+    today_count: number
+    today_amount: number
+    month_count: number
+    month_amount: number
   }>
   recent: Transaction[]
   totalStaff: number
   activeStaff: number
   totalTenants: number
+}
+
+export interface TenantDeviceInfo {
+  id: number
+  label: string
+  approved_at: string
+  last_seen_at: string | null
+  revoked_at: string | null
+}
+
+export interface TenantPayoutDate {
+  date: string
+  voucher_count: number
+  total_amount: number
+  status: string
+}
+
+export interface TenantPayoutItem {
+  id: number
+  receipt_no: string | null
+  amount: number
+  adjustment_amount: number
+  adjustment_note: string | null
+  status: string
+  created_at: string
+  confirmed_at: string | null
+  created_by: string | null
+  confirmed_by: string | null
+  officer: string | null
+  dispute_reason: string | null
+  cancelled_reason: string | null
+  dates: TenantPayoutDate[]
+  date_from: string | null
+  date_to: string | null
+}
+
+export interface TenantDailyLogItem {
+  id: number
+  staff_name: string
+  unit: string
+  amount: number
+  used_at: string
+  time_wib: string
+  voided: boolean
+}
+
+export interface TenantDailyLogDay {
+  date: string
+  scan_count: number
+  amount: number
+  void_count: number
+  settlement_status: string
+  payout_receipt_no: string | null
+  items: TenantDailyLogItem[]
+}
+
+export interface TenantOverviewData {
+  month: string
+  tenant: {
+    id: number
+    name: string
+    stall: string
+    owner: string
+    bank_name: string | null
+    bank_account: string | null
+    active: boolean
+    has_device: boolean
+    menu_count: number
+    bank_change_pending: boolean
+    bank_changed_at: string | null
+  }
+  device: {
+    has_device: boolean
+    active_sessions: number
+    devices: TenantDeviceInfo[]
+  }
+  kpi: {
+    scan_count: number
+    total_amount: number
+    void_count: number
+    working_days: number
+    avg_amount_per_workday: number
+    avg_scan_per_workday: number
+    busiest_day: { date: string; scan_count: number; amount: number } | null
+  }
+  finance: {
+    arrears: Array<{ date: string; count: number; amount: number }>
+    arrears_total_amount: number
+    arrears_total_count: number
+    pending_payout: TenantPayoutItem | null
+    last_payout: TenantPayoutItem | null
+  }
+  daily_log: TenantDailyLogDay[]
+}
+
+export interface TenantScanTransaction {
+  id: number
+  used_at: string
+  time_wib: string
+  staff_name: string
+  unit: string
+  amount: number
+  status: 'used' | 'void' | string
+  voided: boolean
+  void_reason: string | null
+  device_label: string | null
+  receipt_no: string | null
+}
+
+export interface TenantTransactionsData {
+  month: string
+  transactions: TenantScanTransaction[]
+  total: number
+  page: number
+  pages: number
+  perPage: number
+  q: string
+}
+
+export interface TenantPayoutsData {
+  month: string
+  payouts: TenantPayoutItem[]
+  total: number
 }
 
 export interface AuthSession {

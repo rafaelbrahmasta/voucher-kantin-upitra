@@ -457,6 +457,571 @@ pub async fn handle_admin_tenant_revoke(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+// ── Detail Aktivitas Stan Kantin ──────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct TenantMonthQuery {
+    pub month: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct TenantTransactionQuery {
+    pub month: Option<String>,
+    pub page: Option<i64>,
+    pub q: Option<String>,
+}
+
+fn wib_offset() -> chrono::FixedOffset {
+    chrono::FixedOffset::east_opt(7 * 3600).expect("offset WIB selalu valid")
+}
+
+fn resolve_admin_month(
+    raw: Option<&str>,
+) -> Result<chrono::NaiveDate, (StatusCode, Json<serde_json::Value>)> {
+    use chrono::Datelike;
+    let today_wib = chrono::Utc::now().with_timezone(&wib_offset()).date_naive();
+    let current_month = chrono::NaiveDate::from_ymd_opt(today_wib.year(), today_wib.month(), 1)
+        .expect("tanggal awal bulan selalu valid");
+    match raw {
+        Some(month) => {
+            crate::routes::finance::parse_strict_month(month).map_err(|e| e.to_status_and_json())
+        }
+        None => Ok(current_month),
+    }
+}
+
+fn month_bounds_wib(
+    month_start: chrono::NaiveDate,
+) -> (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>, chrono::NaiveDate) {
+    use chrono::Datelike;
+    let next_month_start = if month_start.month() == 12 {
+        chrono::NaiveDate::from_ymd_opt(month_start.year() + 1, 1, 1)
+    } else {
+        chrono::NaiveDate::from_ymd_opt(month_start.year(), month_start.month() + 1, 1)
+    }
+    .expect("tanggal awal bulan berikutnya selalu valid");
+    let wib = wib_offset();
+    let start_utc = month_start
+        .and_hms_opt(0, 0, 0)
+        .expect("jam 00:00:00 selalu valid")
+        .and_local_timezone(wib)
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let end_utc = next_month_start
+        .and_hms_opt(0, 0, 0)
+        .expect("jam 00:00:00 selalu valid")
+        .and_local_timezone(wib)
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    (start_utc, end_utc, next_month_start)
+}
+
+async fn ensure_tenant_exists(pool: &sqlx::PgPool, id: i64) -> Result<crate::models::Tenant, ApiError> {
+    crate::db::get_tenant(pool, id)
+        .await
+        .map_err(|e| db_err_internal("Gagal memuat detail stan kantin", e))?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Stan kantin tidak ditemukan." })),
+            )
+        })
+}
+
+async fn load_tenant_payouts(
+    pool: &sqlx::PgPool,
+    tenant_id: i64,
+    month_range: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
+    status_filter: Option<&str>,
+    limit: i64,
+) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+    let (start, end) = match month_range {
+        Some((s, e)) => (Some(s), Some(e)),
+        None => (None, None),
+    };
+    let sql = r#"
+        SELECT p.id, p.receipt_no, p.amount, p.adjustment_amount, p.adjustment_note,
+               p.status::text AS status, p.created_at, p.confirmed_at,
+               p.tenant_confirmed_at, p.dispute_reason, p.cancelled_reason,
+               creator.display_name AS created_by_name,
+               confirmer.display_name AS confirmed_by_name
+        FROM payouts p
+        LEFT JOIN users creator ON creator.id = p.created_by
+        LEFT JOIN users confirmer ON confirmer.id = p.tenant_confirmed_by
+        WHERE p.tenant_id = $1
+          AND (
+            $2::date IS NULL
+            OR EXISTS (
+                SELECT 1 FROM settlements s
+                WHERE s.payout_id = p.id
+                  AND s.business_date >= $2::date
+                  AND s.business_date < $3::date
+            )
+            OR (
+                (p.created_at AT TIME ZONE 'Asia/Jakarta')::date >= $2::date
+                AND (p.created_at AT TIME ZONE 'Asia/Jakarta')::date < $3::date
+            )
+          )
+          AND ($5::text IS NULL OR p.status::text = $5)
+        ORDER BY COALESCE(p.tenant_confirmed_at, p.confirmed_at, p.created_at) DESC, p.id DESC
+        LIMIT $4
+    "#;
+    let rows = sqlx::query(sql)
+        .bind(tenant_id)
+        .bind(start)
+        .bind(end)
+        .bind(limit)
+        .bind(status_filter)
+        .fetch_all(pool)
+        .await?;
+
+    let mut payouts = Vec::with_capacity(rows.len());
+    let wib = wib_offset();
+    for r in rows {
+        let payout_id: i64 = r.get("id");
+        let date_rows = sqlx::query(
+            r#"
+            SELECT business_date, voucher_count, total_amount, status::text AS status
+            FROM settlements
+            WHERE payout_id = $1
+            ORDER BY business_date ASC
+            "#,
+        )
+        .bind(payout_id)
+        .fetch_all(pool)
+        .await?;
+        let dates: Vec<serde_json::Value> = date_rows
+            .iter()
+            .map(|d| {
+                let business_date: chrono::NaiveDate = d.get("business_date");
+                serde_json::json!({
+                    "date": business_date.format("%Y-%m-%d").to_string(),
+                    "voucher_count": d.get::<i32, _>("voucher_count"),
+                    "total_amount": d.get::<i32, _>("total_amount"),
+                    "status": d.get::<String, _>("status"),
+                })
+            })
+            .collect();
+        let date_from = dates.first().and_then(|v| v.get("date")).cloned();
+        let date_to = dates.last().and_then(|v| v.get("date")).cloned();
+
+        let created_at: chrono::DateTime<chrono::Utc> = r.get("created_at");
+        let confirmed_at: Option<chrono::DateTime<chrono::Utc>> = r.get("confirmed_at");
+        let tenant_confirmed_at: Option<chrono::DateTime<chrono::Utc>> = r.get("tenant_confirmed_at");
+        let confirmation_time = tenant_confirmed_at.or(confirmed_at);
+
+        payouts.push(serde_json::json!({
+            "id": payout_id,
+            "receipt_no": r.get::<Option<String>, _>("receipt_no"),
+            "amount": r.get::<i32, _>("amount"),
+            "adjustment_amount": r.get::<i32, _>("adjustment_amount"),
+            "adjustment_note": r.get::<Option<String>, _>("adjustment_note"),
+            "status": r.get::<String, _>("status"),
+            "created_at": created_at.with_timezone(&wib).to_rfc3339(),
+            "confirmed_at": confirmation_time.map(|t| t.with_timezone(&wib).to_rfc3339()),
+            "created_by": r.get::<Option<String>, _>("created_by_name"),
+            "confirmed_by": r.get::<Option<String>, _>("confirmed_by_name"),
+            "officer": r.get::<Option<String>, _>("created_by_name"),
+            "dispute_reason": r.get::<Option<String>, _>("dispute_reason"),
+            "cancelled_reason": r.get::<Option<String>, _>("cancelled_reason"),
+            "dates": dates,
+            "date_from": date_from,
+            "date_to": date_to,
+        }));
+    }
+    Ok(payouts)
+}
+
+/// GET /api/admin/tenants/:id/overview?month=YYYY-MM
+pub async fn handle_admin_tenant_overview(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Query(query): Query<TenantMonthQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use chrono::{Datelike, Weekday};
+    use std::collections::{HashMap, HashSet};
+
+    let tenant = ensure_tenant_exists(&state.pool, id).await?;
+    let month_start = resolve_admin_month(query.month.as_deref())?;
+    let (_, _, next_month_start) = month_bounds_wib(month_start);
+
+    let history = crate::db::get_tenant_monthly_history(&state.pool, id, month_start)
+        .await
+        .map_err(|e| db_err_internal("Gagal memuat riwayat bulanan stan", e))?;
+    let mut history_by_date: HashMap<String, crate::models::HistoryDayGroup> = history
+        .days
+        .into_iter()
+        .map(|d| (d.date.clone(), d))
+        .collect();
+
+    let holiday_rows: Vec<chrono::NaiveDate> = sqlx::query_scalar(
+        "SELECT date FROM holidays WHERE date >= $1 AND date < $2 ORDER BY date ASC",
+    )
+    .bind(month_start)
+    .bind(next_month_start)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    let holidays: HashSet<chrono::NaiveDate> = holiday_rows.into_iter().collect();
+
+    let settlement_rows = sqlx::query(
+        r#"
+        SELECT s.business_date,
+               s.status::text AS settlement_status,
+               p.receipt_no
+        FROM settlements s
+        LEFT JOIN payouts p ON p.id = s.payout_id
+        WHERE s.tenant_id = $1
+          AND s.business_date >= $2
+          AND s.business_date < $3
+        "#,
+    )
+    .bind(id)
+    .bind(month_start)
+    .bind(next_month_start)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| db_err_internal("Gagal memuat status settlement stan", e))?;
+    let mut settlement_by_date: HashMap<chrono::NaiveDate, (String, Option<String>)> =
+        HashMap::new();
+    for r in settlement_rows {
+        settlement_by_date.insert(
+            r.get("business_date"),
+            (r.get("settlement_status"), r.get("receipt_no")),
+        );
+    }
+
+    let mut daily_log = Vec::new();
+    let mut working_days: i64 = 0;
+    let mut busiest: Option<(String, i64, i64)> = None;
+    let mut day = month_start;
+    while day < next_month_start {
+        let is_weekend = matches!(day.weekday(), Weekday::Sat | Weekday::Sun);
+        if !is_weekend && !holidays.contains(&day) {
+            working_days += 1;
+            let date_str = day.format("%Y-%m-%d").to_string();
+            let group = history_by_date.remove(&date_str);
+            let (scan_count, amount, void_count, items) = match group {
+                Some(g) => (
+                    g.count,
+                    g.total,
+                    g.void_count,
+                    serde_json::to_value(g.items).unwrap_or_else(|_| serde_json::json!([])),
+                ),
+                None => (0, 0, 0, serde_json::json!([])),
+            };
+            if scan_count > 0
+                && busiest
+                    .as_ref()
+                    .map_or(true, |(_, best_count, best_amount)| {
+                        scan_count > *best_count || (scan_count == *best_count && amount > *best_amount)
+                    })
+            {
+                busiest = Some((date_str.clone(), scan_count, amount));
+            }
+            let (settlement_status, payout_receipt_no) = settlement_by_date
+                .get(&day)
+                .cloned()
+                .unwrap_or_else(|| ("none".to_string(), None));
+            daily_log.push(serde_json::json!({
+                "date": date_str,
+                "scan_count": scan_count,
+                "amount": amount,
+                "void_count": void_count,
+                "settlement_status": settlement_status,
+                "payout_receipt_no": payout_receipt_no,
+                "items": items,
+            }));
+        }
+        day += chrono::Duration::days(1);
+    }
+
+    let avg_amount_per_workday = if working_days > 0 {
+        ((history.total as f64 / working_days as f64) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    let avg_scan_per_workday = if working_days > 0 {
+        ((history.count as f64 / working_days as f64) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+
+    let device_rows = sqlx::query(
+        r#"
+        SELECT d.id, d.label, d.approved_at, d.last_seen_at, d.revoked_at
+        FROM tenant_devices d
+        JOIN users u ON u.id = d.user_id
+        WHERE u.tenant_id = $1
+        ORDER BY (d.revoked_at IS NULL) DESC, d.last_seen_at DESC NULLS LAST, d.id DESC
+        LIMIT 20
+        "#,
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    let devices: Vec<serde_json::Value> = device_rows
+        .iter()
+        .map(|d| {
+            let approved_at: chrono::DateTime<chrono::Utc> = d.get("approved_at");
+            let last_seen_at: Option<chrono::DateTime<chrono::Utc>> = d.get("last_seen_at");
+            let revoked_at: Option<chrono::DateTime<chrono::Utc>> = d.get("revoked_at");
+            serde_json::json!({
+                "id": d.get::<i64, _>("id"),
+                "label": d.get::<String, _>("label"),
+                "approved_at": approved_at.with_timezone(&wib_offset()).to_rfc3339(),
+                "last_seen_at": last_seen_at.map(|t| t.with_timezone(&wib_offset()).to_rfc3339()),
+                "revoked_at": revoked_at.map(|t| t.with_timezone(&wib_offset()).to_rfc3339()),
+            })
+        })
+        .collect();
+    let active_sessions: i64 = sqlx::query_scalar(
+        r#"
+        SELECT count(*)
+        FROM sessions s
+        JOIN users u ON u.id = s.user_id
+        WHERE u.tenant_id = $1
+          AND s.revoked_at IS NULL
+          AND s.expires_at > now()
+        "#,
+    )
+    .bind(id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(0);
+
+    let arrears_rows = crate::routes::finance::load_arrears_rows(
+        &state.pool,
+        next_month_start,
+        Some(id),
+    )
+    .await
+    .map_err(|e| db_err_internal("Gagal memuat tunggakan stan", e))?;
+    let arrears: Vec<serde_json::Value> = arrears_rows
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "date": a.business_date.format("%Y-%m-%d").to_string(),
+                "count": a.count,
+                "amount": a.amount,
+            })
+        })
+        .collect();
+    let arrears_total_amount: i64 = arrears_rows.iter().map(|a| a.amount).sum();
+    let arrears_total_count: i64 = arrears_rows.iter().map(|a| a.count).sum();
+
+    let pending_payout = load_tenant_payouts(&state.pool, id, None, Some("pending"), 1)
+        .await
+        .map_err(|e| db_err_internal("Gagal memuat payout pending stan", e))?
+        .into_iter()
+        .next();
+    let last_payout = load_tenant_payouts(&state.pool, id, None, None, 1)
+        .await
+        .map_err(|e| db_err_internal("Gagal memuat payout terakhir stan", e))?
+        .into_iter()
+        .next();
+
+    let busiest_day = busiest.map(|(date, scan_count, amount)| {
+        serde_json::json!({
+            "date": date,
+            "scan_count": scan_count,
+            "amount": amount,
+        })
+    });
+
+    Ok(Json(serde_json::json!({
+        "month": month_start.format("%Y-%m").to_string(),
+        "tenant": {
+            "id": tenant.id,
+            "name": tenant.name.clone(),
+            "stall": tenant.stall_location.clone().unwrap_or_default(),
+            "owner": tenant.owner_name.clone(),
+            "bank_name": tenant.bank_name.clone(),
+            "bank_account": tenant.bank_account.clone(),
+            "active": tenant.is_active,
+            "has_device": tenant.has_device,
+            "menu_count": tenant.menu_count.unwrap_or(0),
+            "bank_change_pending": tenant.bank_change_pending,
+            "bank_changed_at": tenant.bank_changed_at.map(|t| t.with_timezone(&wib_offset()).to_rfc3339()),
+        },
+        "device": {
+            "has_device": tenant.has_device,
+            "active_sessions": active_sessions,
+            "devices": devices,
+        },
+        "kpi": {
+            "scan_count": history.count,
+            "total_amount": history.total,
+            "void_count": history.void_count,
+            "working_days": working_days,
+            "avg_amount_per_workday": avg_amount_per_workday,
+            "avg_scan_per_workday": avg_scan_per_workday,
+            "busiest_day": busiest_day,
+        },
+        "finance": {
+            "arrears": arrears,
+            "arrears_total_amount": arrears_total_amount,
+            "arrears_total_count": arrears_total_count,
+            "pending_payout": pending_payout,
+            "last_payout": last_payout,
+        },
+        "daily_log": daily_log,
+    })))
+}
+
+/// GET /api/admin/tenants/:id/transactions?month=&page=&q=
+pub async fn handle_admin_tenant_transactions(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Query(query): Query<TenantTransactionQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _tenant = ensure_tenant_exists(&state.pool, id).await?;
+    let month_start = resolve_admin_month(query.month.as_deref())?;
+    let (start_utc, end_utc, _) = month_bounds_wib(month_start);
+    let per_page: i64 = 50;
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * per_page;
+    let search = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s));
+
+    let total_rows: i64 = sqlx::query_scalar(
+        r#"
+        SELECT count(*)
+        FROM vouchers v
+        JOIN staff s ON s.id = v.staff_id
+        WHERE v.used_by_tenant_id = $1
+          AND v.used_at IS NOT NULL
+          AND v.used_at >= $2
+          AND v.used_at < $3
+          AND v.status IN ('used', 'void')
+          AND ($4::text IS NULL OR s.name ILIKE $4)
+        "#,
+    )
+    .bind(id)
+    .bind(start_utc)
+    .bind(end_utc)
+    .bind(search.as_deref())
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|e| db_err_internal("Gagal menghitung riwayat scan stan", e))?;
+
+    let total_pages = ((total_rows as f64) / (per_page as f64)).ceil() as i64;
+    let total_pages = total_pages.max(1);
+
+    let rows = sqlx::query(
+        r#"
+        SELECT v.id, v.used_at, s.name AS staff_name, s.unit, v.amount,
+               v.status::text AS status, v.void_reason,
+               dev.label AS device_label,
+               COALESCE(
+                   (SELECT p.receipt_no
+                    FROM settlements s1
+                    JOIN payouts p ON p.id = s1.payout_id
+                    WHERE s1.id = v.settlement_id
+                    LIMIT 1),
+                   (SELECT p.receipt_no
+                    FROM settlements s2
+                    JOIN payouts p ON p.id = s2.payout_id
+                    WHERE s2.tenant_id = v.used_by_tenant_id
+                      AND s2.business_date = v.voucher_date
+                    ORDER BY p.id DESC
+                    LIMIT 1)
+               ) AS receipt_no
+        FROM vouchers v
+        JOIN staff s ON s.id = v.staff_id
+        LEFT JOIN LATERAL (
+            SELECT d.label
+            FROM tenant_devices d
+            WHERE d.user_id = v.scanned_by_user_id
+            ORDER BY (d.revoked_at IS NULL) DESC, d.approved_at DESC, d.id DESC
+            LIMIT 1
+        ) dev ON true
+        WHERE v.used_by_tenant_id = $1
+          AND v.used_at IS NOT NULL
+          AND v.used_at >= $2
+          AND v.used_at < $3
+          AND v.status IN ('used', 'void')
+          AND ($4::text IS NULL OR s.name ILIKE $4)
+        ORDER BY v.used_at DESC, v.id DESC
+        LIMIT $5 OFFSET $6
+        "#,
+    )
+    .bind(id)
+    .bind(start_utc)
+    .bind(end_utc)
+    .bind(search.as_deref())
+    .bind(per_page)
+    .bind(offset)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| db_err_internal("Gagal memuat riwayat scan stan", e))?;
+
+    let wib = wib_offset();
+    let transactions: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            let used_at: chrono::DateTime<chrono::Utc> = r.get("used_at");
+            let status: String = r.get("status");
+            let voided = status == "void";
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "used_at": used_at.with_timezone(&wib).to_rfc3339(),
+                "time_wib": used_at.with_timezone(&wib).format("%H:%M").to_string(),
+                "staff_name": r.get::<String, _>("staff_name"),
+                "unit": r.get::<String, _>("unit"),
+                "amount": r.get::<i32, _>("amount"),
+                "status": if voided { "void" } else { "used" },
+                "voided": voided,
+                "void_reason": r.get::<Option<String>, _>("void_reason"),
+                "device_label": r.get::<Option<String>, _>("device_label"),
+                "receipt_no": r.get::<Option<String>, _>("receipt_no"),
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "month": month_start.format("%Y-%m").to_string(),
+        "transactions": transactions,
+        "total": total_rows,
+        "page": page,
+        "pages": total_pages,
+        "perPage": per_page,
+        "q": query.q.unwrap_or_default(),
+    })))
+}
+
+/// GET /api/admin/tenants/:id/payouts?month=YYYY-MM
+pub async fn handle_admin_tenant_payouts(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Query(query): Query<TenantMonthQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _tenant = ensure_tenant_exists(&state.pool, id).await?;
+    let month_start = resolve_admin_month(query.month.as_deref())?;
+    let (_, _, next_month_start) = month_bounds_wib(month_start);
+    let payouts = load_tenant_payouts(
+        &state.pool,
+        id,
+        Some((month_start, next_month_start)),
+        None,
+        1000,
+    )
+    .await
+    .map_err(|e| db_err_internal("Gagal memuat riwayat pencairan stan", e))?;
+    let total = payouts.len();
+
+    Ok(Json(serde_json::json!({
+        "month": month_start.format("%Y-%m").to_string(),
+        "payouts": payouts,
+        "total": total,
+    })))
+}
+
 // ── Admin Summary & Transactions ──────────────────────────────────
 
 #[derive(Deserialize)]
@@ -529,9 +1094,45 @@ pub async fn handle_admin_summary(
         .iter()
         .map(|r| {
             serde_json::json!({
+                "ID": r.get::<i64, _>("id"),
                 "Name": r.get::<String, _>("name"),
                 "Count": r.get::<i64, _>("count"),
                 "Amount": r.get::<i64, _>("amount"),
+            })
+        })
+        .collect();
+
+    let tenant_activity_sql = r#"
+        SELECT t.id, t.name,
+               count(v.id) FILTER (WHERE v.voucher_date = $1::date) AS today_count,
+               COALESCE(sum(v.amount) FILTER (WHERE v.voucher_date = $1::date), 0)::bigint AS today_amount,
+               count(v.id) AS month_count,
+               COALESCE(sum(v.amount), 0)::bigint AS month_amount
+        FROM tenants t
+        LEFT JOIN vouchers v
+            ON v.used_by_tenant_id = t.id
+           AND v.status = 'used'
+           AND v.voucher_date >= date_trunc('month', $1::date)::date
+           AND v.voucher_date < (date_trunc('month', $1::date) + interval '1 month')::date
+        WHERE t.is_active
+        GROUP BY t.id, t.name
+        ORDER BY today_count DESC, month_count DESC, t.name ASC
+    "#;
+    let activity_rows = sqlx::query(tenant_activity_sql)
+        .bind(&date_str)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default();
+    let tenant_activity: Vec<serde_json::Value> = activity_rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "name": r.get::<String, _>("name"),
+                "today_count": r.get::<i64, _>("today_count"),
+                "today_amount": r.get::<i64, _>("today_amount"),
+                "month_count": r.get::<i64, _>("month_count"),
+                "month_amount": r.get::<i64, _>("month_amount"),
             })
         })
         .collect();
@@ -546,6 +1147,7 @@ pub async fn handle_admin_summary(
         "unused": issued - used,
         "pct": if issued > 0 { (used as f64 / issued as f64 * 100.0) as i64 } else { 0 },
         "tenantsUsage": tenants_usage,
+        "tenantActivity": tenant_activity,
         "recent": [],
         "totalStaff": total_staff,
         "activeStaff": active_staff,
