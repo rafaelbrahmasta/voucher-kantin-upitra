@@ -41,22 +41,36 @@ pub fn is_auto_issue_window_wib(now_wib: DateTime<FixedOffset>) -> bool {
     is_weekday && ((9 * 60 + 55)..(16 * 60)).contains(&minute_of_day)
 }
 
-/// Menghitung jam berlaku voucher (10:00 s.d 16:00 WIB dikonversi ke UTC)
-pub fn calculate_voucher_validity(date: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
+/// Menghitung jam berlaku voucher.
+/// Normal: 10:00 – 16:00 WIB. Saat `demo_mode = true`: 00:00 – 23:59:59 WIB (berlaku 24 jam).
+pub fn calculate_voucher_validity_for_mode(
+    date: NaiveDate,
+    demo_mode: bool,
+) -> (DateTime<Utc>, DateTime<Utc>) {
     let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let (from_hms, to_hms) = if demo_mode {
+        ((0, 0, 0), (23, 59, 59))
+    } else {
+        ((10, 0, 0), (16, 0, 0))
+    };
     let valid_from = date
-        .and_hms_opt(10, 0, 0)
+        .and_hms_opt(from_hms.0, from_hms.1, from_hms.2)
         .unwrap()
         .and_local_timezone(wib)
         .unwrap()
         .with_timezone(&Utc);
     let valid_until = date
-        .and_hms_opt(16, 0, 0)
+        .and_hms_opt(to_hms.0, to_hms.1, to_hms.2)
         .unwrap()
         .and_local_timezone(wib)
         .unwrap()
         .with_timezone(&Utc);
     (valid_from, valid_until)
+}
+
+/// Menghitung jam berlaku voucher (10:00 s.d 16:00 WIB dikonversi ke UTC)
+pub fn calculate_voucher_validity(date: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
+    calculate_voucher_validity_for_mode(date, false)
 }
 
 struct GeneratedVoucher {
@@ -112,7 +126,7 @@ async fn issue_or_regenerate_voucher_to_outbox(
     target: IssueVoucherTarget<'_>,
 ) -> Result<IssueOutcome, String> {
     let date_str = target.date.format("%Y-%m-%d").to_string();
-    let (valid_from, valid_until) = calculate_voucher_validity(target.date);
+    let (valid_from, valid_until) = calculate_voucher_validity_for_mode(target.date, cfg.demo_mode);
     let g = generate_voucher_crypto(cfg, &date_str);
     let safe_amount = if target.amount > 0 {
         target.amount
@@ -1195,8 +1209,8 @@ pub async fn resend_single_voucher_at(
         ));
     }
 
-    // Tolak jika sekarang sudah melewati valid_until (16:00 WIB)
-    let (_, valid_until) = calculate_voucher_validity(date);
+    // Tolak jika sekarang sudah melewati valid_until (16:00 WIB), kecuali saat demo_mode aktif
+    let (_, valid_until) = calculate_voucher_validity_for_mode(date, cfg.demo_mode);
     let now_utc = now_wib.with_timezone(&Utc);
     if now_utc >= valid_until {
         return Err(
@@ -1328,6 +1342,200 @@ pub async fn issue_single_voucher(
         },
     )
     .await
+}
+
+/// Metadata non-rahasia voucher yang dikembalikan bersama QR baru saat Admin IT menekan "Lihat QR".
+#[derive(Clone, Debug)]
+pub struct RevealedVoucherMeta {
+    pub staff_id: i64,
+    pub staff_name: String,
+    pub staff_email: String,
+    pub unit: String,
+    pub voucher_date: NaiveDate,
+    pub amount: i32,
+    pub valid_from: DateTime<Utc>,
+    pub valid_until: DateTime<Utc>,
+}
+
+/// Regenerasi token & short_code BARU untuk voucher berstatus `'issued'` (tanpa menyimpan plaintext/cipher di DB),
+/// membatalkan outbox lama yang belum terkirim, memasukkan email baru ke antrean outbox,
+/// dan mengembalikan payload QR & kode manual baru tepat sekali ke pemanggil.
+pub async fn reveal_and_regenerate_voucher_by_id(
+    pool: &PgPool,
+    cfg: &Config,
+    voucher_id: i64,
+) -> Result<(IssueOutcome, RevealedVoucherMeta), (u16, String)> {
+    if voucher_id <= 0 {
+        return Err((400, "ID voucher tidak valid.".to_string()));
+    }
+
+    let row = sqlx::query(
+        r#"
+        SELECT v.id, v.staff_id, s.employee_id, s.name AS staff_name, s.email AS staff_email,
+               s.unit AS staff_unit, s.is_active AS staff_active,
+               v.voucher_date, v.amount, v.status::text AS status, v.valid_from, v.valid_until
+        FROM vouchers v
+        JOIN staff s ON s.id = v.staff_id
+        WHERE v.id = $1
+        "#,
+    )
+    .bind(voucher_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        tracing::error!("Gagal memuat voucher id={} untuk reveal QR: {}", voucher_id, e);
+        (500, "Terjadi kesalahan internal saat memeriksa voucher.".to_string())
+    })?
+    .ok_or_else(|| (404, "Voucher tidak ditemukan.".to_string()))?;
+
+    let status: String = row.get("status");
+    if status != "issued" {
+        return Err((
+            409,
+            format!(
+                "QR hanya dapat dilihat ulang untuk voucher berstatus 'issued' (status saat ini: '{}').",
+                status
+            ),
+        ));
+    }
+
+    let staff_active: bool = row.get("staff_active");
+    if !staff_active {
+        return Err((
+            409,
+            "Staf penerima berstatus nonaktif sehingga voucher tidak dapat dibuat ulang."
+                .to_string(),
+        ));
+    }
+
+    let voucher_date: NaiveDate = row.get("voucher_date");
+    let (valid_from, valid_until) = calculate_voucher_validity_for_mode(voucher_date, cfg.demo_mode);
+    if Utc::now() >= valid_until {
+        return Err((
+            409,
+            "Voucher sudah melewati batas waktu berlaku, QR tidak dapat dibuat ulang.".to_string(),
+        ));
+    }
+
+    let staff_id: i64 = row.get("staff_id");
+    let employee_id: Option<i64> = row.get("employee_id");
+    let staff_name: String = row.get("staff_name");
+    let staff_email: String = row.get("staff_email");
+    let unit: String = row.get("staff_unit");
+    let amount: i32 = row.get("amount");
+
+    let outcome = issue_or_regenerate_voucher_to_outbox(
+        pool,
+        cfg,
+        IssueVoucherTarget {
+            existing_voucher_id: Some(voucher_id),
+            explicit_resend: true,
+            employee_id,
+            staff_id,
+            staff_name: &staff_name,
+            staff_email: &staff_email,
+            date: voucher_date,
+            amount,
+        },
+    )
+    .await
+    .map_err(|e| (409, e))?;
+
+    Ok((
+        outcome,
+        RevealedVoucherMeta {
+            staff_id,
+            staff_name,
+            staff_email,
+            unit,
+            voucher_date,
+            amount,
+            valid_from,
+            valid_until,
+        },
+    ))
+}
+
+/// Menghasilkan/merotasi voucher aktif bertanda tangan HMAC-SHA256 khusus untuk simulasi `DEMO_MODE=true`.
+/// Di DB hanya disimpan `token_hash` & `short_code_hash` (aman A6); nilai plaintext dikembalikan ke caller demo.
+pub async fn issue_demo_voucher_for_scan(
+    pool: &PgPool,
+    cfg: &Config,
+) -> Result<(IssueOutcome, String, String, i32), String> {
+    if !cfg.demo_mode || cfg.env != "dev" {
+        return Err("Endpoint demo hanya tersedia saat DEMO_MODE=true dan APP_ENV=dev.".to_string());
+    }
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = Utc::now().with_timezone(&wib).date_naive();
+
+    // Cari/buat staf demo khusus simulasi scan agar voucher bisa terus diterbitkan untuk demo
+    let staff_row: (i64, String, String, String) = sqlx::query_as(
+        r#"
+        INSERT INTO staff (nip, name, email, unit, is_active, auto_issue)
+        VALUES ('DEMO-SCAN-01', 'Dr. Simulasi Demo UPITRA', 'demo.simulasi@upitra.ac.id', 'Laboratorium Demo', true, true)
+        ON CONFLICT (email) DO UPDATE
+            SET is_active = true, updated_at = now()
+        RETURNING id, name, email, unit
+        "#,
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("Gagal menyiapkan staf demo: {}", e))?;
+
+    let (staff_id, staff_name, staff_email, staff_unit) = staff_row;
+    let existing: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, status::text FROM vouchers WHERE staff_id = $1 AND voucher_date = $2",
+    )
+    .bind(staff_id)
+    .bind(today)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("Gagal memeriksa voucher demo: {}", e))?;
+
+    // Jika voucher demo tester hari ini sudah dipakai/void/expired, pakai slot staf demo berurutan
+    let (target_staff_id, target_name, target_email, target_unit, existing_id) = match existing {
+        None => (staff_id, staff_name, staff_email, staff_unit, None),
+        Some((vid, status)) if status == "issued" => {
+            (staff_id, staff_name, staff_email, staff_unit, Some(vid))
+        }
+        Some(_) => {
+            let suffix = Utc::now().timestamp_millis() % 1_000_000;
+            let dyn_nip = format!("DEMO-{}", suffix);
+            let dyn_email = format!("demo.scan.{}@upitra.ac.id", suffix);
+            let row: (i64, String, String, String) = sqlx::query_as(
+                r#"
+                INSERT INTO staff (nip, name, email, unit, is_active, auto_issue)
+                VALUES ($1, $2, $3, 'Peserta Simulasi Demo', true, false)
+                RETURNING id, name, email, unit
+                "#,
+            )
+            .bind(&dyn_nip)
+            .bind(format!("Dosen Simulasi #{}", suffix % 1000))
+            .bind(&dyn_email)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| format!("Gagal membuat staf simulasi baru: {}", e))?;
+            (row.0, row.1, row.2, row.3, None)
+        }
+    };
+
+    let outcome = issue_or_regenerate_voucher_to_outbox(
+        pool,
+        cfg,
+        IssueVoucherTarget {
+            existing_voucher_id: existing_id,
+            explicit_resend: existing_id.is_some(),
+            employee_id: None,
+            staff_id: target_staff_id,
+            staff_name: &target_name,
+            staff_email: &target_email,
+            date: today,
+            amount: 5000,
+        },
+    )
+    .await?;
+
+    Ok((outcome, target_name, target_unit, 5000))
 }
 
 #[cfg(test)]

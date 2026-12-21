@@ -237,6 +237,79 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     ensure_payout_workflow_migrations(pool).await?;
     ensure_user_lockout_migrations(pool).await?;
     ensure_security_hardening_migrations(pool).await?;
+    ensure_demo_and_profile_migrations(pool).await?;
+
+    Ok(())
+}
+
+/// 0010: Master pairing global, master_devices, dan profil lengkap stan kantin.
+pub async fn ensure_demo_and_profile_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS master_pairing_config (
+            id             integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+            code_hash      bytea NOT NULL,
+            code_encrypted text NOT NULL,
+            code_version   integer NOT NULL DEFAULT 1,
+            created_by     bigint REFERENCES users(id) ON DELETE SET NULL,
+            created_at     timestamptz NOT NULL DEFAULT now(),
+            updated_at     timestamptz NOT NULL DEFAULT now()
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS master_devices (
+            id                bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            device_token_hash bytea NOT NULL UNIQUE,
+            label             varchar(100) NOT NULL DEFAULT 'Perangkat Kasir',
+            current_tenant_id bigint REFERENCES tenants(id) ON DELETE SET NULL,
+            session_version   integer NOT NULL DEFAULT 1,
+            approved_by       bigint REFERENCES users(id) ON DELETE SET NULL,
+            approved_at       timestamptz NOT NULL DEFAULT now(),
+            last_seen_at      timestamptz NOT NULL DEFAULT now(),
+            revoked_at        timestamptz,
+            user_agent        text NOT NULL DEFAULT '',
+            ip                inet
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    let _ = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS master_devices_active_idx ON master_devices (last_seen_at DESC) WHERE revoked_at IS NULL;",
+    )
+    .execute(pool)
+    .await;
+
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS menu_category varchar(80) NOT NULL DEFAULT '';")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS open_hours varchar(60) NOT NULL DEFAULT '10:00 – 16:00 WIB';")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS contact_phone varchar(40) NOT NULL DEFAULT '';")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS logo_data bytea;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS logo_mime varchar(32);")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS cover_data bytea;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS cover_mime varchar(32);")
+        .execute(pool)
+        .await?;
 
     Ok(())
 }
@@ -604,10 +677,27 @@ pub async fn list_tenants(pool: &PgPool) -> Result<Vec<Tenant>, sqlx::Error> {
         SELECT t.id, t.name, COALESCE(t.stall_location, '') AS stall_location,
                t.owner_name, t.bank_name, t.bank_account,
                t.is_active,
-               (t.access_hash IS NOT NULL) AS has_device,
+               (
+                   (t.access_hash IS NOT NULL)
+                   OR EXISTS (
+                       SELECT 1 FROM tenant_devices d
+                       JOIN users u ON u.id = d.user_id
+                       WHERE u.tenant_id = t.id AND d.revoked_at IS NULL
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM master_devices md
+                       WHERE md.current_tenant_id = t.id AND md.revoked_at IS NULL
+                   )
+               ) AS has_device,
                COALESCE((SELECT count(*) FROM menu_items m WHERE m.tenant_id = t.id), 0) AS menu_count,
                t.bank_change_pending,
-               t.bank_changed_at
+               t.bank_changed_at,
+               t.description,
+               t.menu_category,
+               t.open_hours,
+               t.contact_phone,
+               (t.logo_data IS NOT NULL) AS has_logo,
+               (t.cover_data IS NOT NULL) AS has_cover
         FROM tenants t
         ORDER BY t.is_active DESC, t.name ASC
     "#;
@@ -619,10 +709,27 @@ pub async fn get_tenant(pool: &PgPool, id: i64) -> Result<Option<Tenant>, sqlx::
         SELECT t.id, t.name, COALESCE(t.stall_location, '') AS stall_location,
                t.owner_name, t.bank_name, t.bank_account,
                t.is_active,
-               (t.access_hash IS NOT NULL) AS has_device,
+               (
+                   (t.access_hash IS NOT NULL)
+                   OR EXISTS (
+                       SELECT 1 FROM tenant_devices d
+                       JOIN users u ON u.id = d.user_id
+                       WHERE u.tenant_id = t.id AND d.revoked_at IS NULL
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM master_devices md
+                       WHERE md.current_tenant_id = t.id AND md.revoked_at IS NULL
+                   )
+               ) AS has_device,
                COALESCE((SELECT count(*) FROM menu_items m WHERE m.tenant_id = t.id), 0) AS menu_count,
                t.bank_change_pending,
-               t.bank_changed_at
+               t.bank_changed_at,
+               t.description,
+               t.menu_category,
+               t.open_hours,
+               t.contact_phone,
+               (t.logo_data IS NOT NULL) AS has_logo,
+               (t.cover_data IS NOT NULL) AS has_cover
         FROM tenants t
         WHERE t.id = $1
     "#;
@@ -648,11 +755,23 @@ pub async fn create_tenant(pool: &PgPool, in_data: &TenantInput) -> Result<i64, 
         .as_deref()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
+    let desc_val = in_data.description.as_deref().map(str::trim).unwrap_or("");
+    let cat_val = in_data.menu_category.as_deref().map(str::trim).unwrap_or("");
+    let open_val = in_data
+        .open_hours
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("10:00 – 16:00 WIB");
+    let phone_val = in_data.contact_phone.as_deref().map(str::trim).unwrap_or("");
 
     let sql = r#"
         WITH t AS (
-            INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO tenants (
+                name, stall_location, owner_name, bank_name, bank_account, is_active,
+                description, menu_category, open_hours, contact_phone
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             RETURNING id, name
         )
         INSERT INTO users (role, tenant_id, username, password_hash, display_name)
@@ -667,6 +786,10 @@ pub async fn create_tenant(pool: &PgPool, in_data: &TenantInput) -> Result<i64, 
         .bind(bank_name_val)
         .bind(bank_account_val)
         .bind(in_data.active)
+        .bind(desc_val)
+        .bind(cat_val)
+        .bind(open_val)
+        .bind(phone_val)
         .fetch_one(pool)
         .await?;
 
@@ -720,10 +843,23 @@ pub async fn update_tenant_with_diff(
     let bank_changed =
         norm(&old_bank_name) != norm(&bank_name_val) || norm(&old_bank_account) != norm(&bank_account_val);
 
+    let desc_val = in_data.description.as_deref().map(str::trim);
+    let cat_val = in_data.menu_category.as_deref().map(str::trim);
+    let open_val = in_data
+        .open_hours
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let phone_val = in_data.contact_phone.as_deref().map(str::trim);
+
     let sql = r#"
         UPDATE tenants
         SET name = $2, stall_location = $3, owner_name = $4,
             bank_name = $5, bank_account = $6, is_active = $7,
+            description = COALESCE($10, description),
+            menu_category = COALESCE($11, menu_category),
+            open_hours = COALESCE($12, open_hours),
+            contact_phone = COALESCE($13, contact_phone),
             updated_at = now(),
             session_version = session_version + CASE WHEN is_active AND NOT $7 THEN 1 ELSE 0 END,
             bank_change_pending = CASE WHEN $8 THEN true ELSE bank_change_pending END,
@@ -741,6 +877,10 @@ pub async fn update_tenant_with_diff(
         .bind(in_data.active)
         .bind(bank_changed)
         .bind(changed_by)
+        .bind(desc_val)
+        .bind(cat_val)
+        .bind(open_val)
+        .bind(phone_val)
         .execute(&mut *tx)
         .await?;
 
@@ -753,6 +893,253 @@ pub async fn update_tenant_with_diff(
         new_bank_account: bank_account_val,
         bank_changed,
     }))
+}
+
+/// Aktifkan / tangguhkan stan kantin (putus sesi aktif jika ditangguhkan).
+pub async fn toggle_tenant(pool: &PgPool, id: i64) -> Result<Option<(bool, String)>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(bool, String)> = sqlx::query_as(
+        r#"
+        UPDATE tenants
+        SET is_active = NOT is_active,
+            session_version = session_version + CASE WHEN is_active THEN 1 ELSE 0 END,
+            updated_at = now()
+        WHERE id = $1
+        RETURNING is_active, name
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some((false, _)) = row {
+        let _ = sqlx::query(
+            "UPDATE master_devices SET current_tenant_id = NULL WHERE current_tenant_id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await;
+    }
+
+    tx.commit().await?;
+    Ok(row)
+}
+
+/// Pembaruan profil stan oleh kasir (termasuk penandaan verifikasi Biro Keuangan bila rekening berubah).
+pub async fn update_tenant_profile_and_bank_by_cashier(
+    pool: &PgPool,
+    id: i64,
+    in_data: &TenantCashierProfileInput,
+    client_ip: Option<&str>,
+) -> Result<Option<(Tenant, TenantBankDiff)>, sqlx::Error> {
+    let bank_name_val = in_data
+        .bank_name
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let bank_account_val = in_data
+        .bank_account
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let open_val = if in_data.open_hours.trim().is_empty() {
+        "10:00 – 16:00 WIB".to_string()
+    } else {
+        in_data.open_hours.trim().to_string()
+    };
+
+    let mut tx = pool.begin().await?;
+    let prev: Option<(Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT bank_name, bank_account, name FROM tenants WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((old_bank_name, old_bank_account, old_name)) = prev else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+
+    let norm = |s: &Option<String>| s.as_deref().unwrap_or("").trim().to_string();
+    let bank_changed =
+        norm(&old_bank_name) != norm(&bank_name_val) || norm(&old_bank_account) != norm(&bank_account_val);
+
+    let tenant_user_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE tenant_id = $1 AND role = 'tenant' ORDER BY id ASC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE tenants
+        SET name = $2,
+            description = $3,
+            menu_category = $4,
+            open_hours = $5,
+            contact_phone = $6,
+            bank_name = $7,
+            bank_account = $8,
+            updated_at = now(),
+            bank_change_pending = CASE WHEN $9 THEN true ELSE bank_change_pending END,
+            bank_changed_at = CASE WHEN $9 THEN now() ELSE bank_changed_at END,
+            bank_changed_by = CASE WHEN $9 THEN $10 ELSE bank_changed_by END
+        WHERE id = $1
+        "#,
+    )
+    .bind(id)
+    .bind(in_data.name.trim())
+    .bind(in_data.description.trim())
+    .bind(in_data.menu_category.trim())
+    .bind(&open_val)
+    .bind(in_data.contact_phone.trim())
+    .bind(bank_name_val.as_deref())
+    .bind(bank_account_val.as_deref())
+    .bind(bank_changed)
+    .bind(tenant_user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let action = if bank_changed {
+        "TENANT_BANK_UPDATE"
+    } else {
+        "TENANT_PROFILE_UPDATE"
+    };
+    let reason = if bank_changed {
+        "Perubahan profil dan rekening pencairan oleh kasir stan (memerlukan verifikasi Biro Keuangan)"
+    } else {
+        "Pembaruan profil identitas stan oleh kasir"
+    };
+    write_audit_log_tx(
+        &mut tx,
+        tenant_user_id,
+        action,
+        None,
+        serde_json::json!({
+            "tenant_id": id,
+            "old_name": old_name,
+            "new_name": in_data.name.trim(),
+            "bank_changed": bank_changed,
+            "old_bank_name": old_bank_name,
+            "old_bank_account": old_bank_account,
+            "new_bank_name": bank_name_val,
+            "new_bank_account": bank_account_val,
+            "open_hours": open_val,
+            "menu_category": in_data.menu_category.trim(),
+            "contact_phone": in_data.contact_phone.trim(),
+        }),
+        Some(reason),
+        client_ip,
+    )
+    .await?;
+
+    tx.commit().await?;
+
+    let updated = get_tenant(pool, id)
+        .await?
+        .expect("tenant baru diupdate harus ditemukan");
+
+    Ok(Some((
+        updated,
+        TenantBankDiff {
+            old_bank_name,
+            old_bank_account,
+            new_bank_name: bank_name_val,
+            new_bank_account: bank_account_val,
+            bank_changed,
+        },
+    )))
+}
+
+pub async fn update_tenant_media(
+    pool: &PgPool,
+    tenant_id: i64,
+    kind: &str,
+    data: &[u8],
+    mime: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let res = match kind {
+        "logo" => {
+            sqlx::query(
+                "UPDATE tenants SET logo_data = $2, logo_mime = $3, updated_at = now() WHERE id = $1",
+            )
+            .bind(tenant_id)
+            .bind(data)
+            .bind(mime)
+            .execute(&mut *tx)
+            .await?
+        }
+        "cover" => {
+            sqlx::query(
+                "UPDATE tenants SET cover_data = $2, cover_mime = $3, updated_at = now() WHERE id = $1",
+            )
+            .bind(tenant_id)
+            .bind(data)
+            .bind(mime)
+            .execute(&mut *tx)
+            .await?
+        }
+        _ => {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+    };
+    if res.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+
+    let tenant_user_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE tenant_id = $1 AND role = 'tenant' ORDER BY id ASC LIMIT 1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let _ = write_audit_log_tx(
+        &mut tx,
+        tenant_user_id,
+        "TENANT_PROFILE_MEDIA_UPDATE",
+        None,
+        serde_json::json!({
+            "tenant_id": tenant_id,
+            "media_kind": kind,
+            "mime": mime,
+            "bytes": data.len(),
+        }),
+        Some("Pembaruan foto profil/sampul stan kantin"),
+        None,
+    )
+    .await;
+
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub async fn get_tenant_media(
+    pool: &PgPool,
+    tenant_id: i64,
+    kind: &str,
+) -> Result<Option<(Vec<u8>, String)>, sqlx::Error> {
+    let row: Option<(Option<Vec<u8>>, Option<String>)> = match kind {
+        "logo" => {
+            sqlx::query_as("SELECT logo_data, logo_mime FROM tenants WHERE id = $1")
+                .bind(tenant_id)
+                .fetch_optional(pool)
+                .await?
+        }
+        "cover" => {
+            sqlx::query_as("SELECT cover_data, cover_mime FROM tenants WHERE id = $1")
+                .bind(tenant_id)
+                .fetch_optional(pool)
+                .await?
+        }
+        _ => None,
+    };
+    Ok(row.and_then(|(data, mime)| Some((data?, mime?))))
 }
 
 pub async fn update_tenant(
@@ -838,15 +1225,53 @@ pub async fn issue_pairing_code(pool: &PgPool, tenant_id: i64) -> Result<String,
 }
 
 pub async fn revoke_devices(pool: &PgPool, tenant_id: i64) -> Result<(), sqlx::Error> {
-    let sql = r#"
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
         UPDATE tenants
         SET access_hash = NULL,
             pairing_expires_at = NULL,
             session_version = session_version + 1,
             updated_at = now()
         WHERE id = $1
-    "#;
-    sqlx::query(sql).bind(tenant_id).execute(pool).await?;
+        "#,
+    )
+    .bind(tenant_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let _ = sqlx::query(
+        r#"
+        UPDATE tenant_devices
+        SET revoked_at = now()
+        WHERE revoked_at IS NULL
+          AND user_id IN (SELECT id FROM users WHERE tenant_id = $1)
+        "#,
+    )
+    .bind(tenant_id)
+    .execute(&mut *tx)
+    .await;
+
+    let _ = sqlx::query(
+        r#"
+        UPDATE sessions
+        SET revoked_at = now()
+        WHERE revoked_at IS NULL
+          AND user_id IN (SELECT id FROM users WHERE tenant_id = $1)
+        "#,
+    )
+    .bind(tenant_id)
+    .execute(&mut *tx)
+    .await;
+
+    let _ = sqlx::query(
+        "UPDATE master_devices SET current_tenant_id = NULL WHERE current_tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .execute(&mut *tx)
+    .await;
+
+    tx.commit().await?;
     Ok(())
 }
 
@@ -870,6 +1295,67 @@ pub enum RedeemPairingResult {
     Paired { tenant_id: i64, session_version: i32 },
     Expired,
     Invalid,
+}
+
+async fn record_tenant_device_connection_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant_id: i64,
+    label: &str,
+    ip: Option<&str>,
+    user_agent: &str,
+) -> Result<(), sqlx::Error> {
+    let tenant_user_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE tenant_id = $1 AND role = 'tenant' AND is_active = true ORDER BY id ASC LIMIT 1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let Some(t_uid) = tenant_user_id else {
+        return Ok(());
+    };
+
+    let approved_by: i64 = sqlx::query_scalar(
+        "SELECT id FROM users WHERE role = 'admin' AND is_active = true ORDER BY id ASC LIMIT 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .unwrap_or(t_uid);
+
+    let key_raw = format!("{}:{}", tenant_id, crypto::generate_token());
+    let key_hash = crypto::hash_token(&key_raw);
+    let sess_raw = crypto::hash_token(&format!("sess:{}", crypto::generate_token()));
+    let valid_ip = ip.and_then(|s| crate::net::parse_canonical_ip(s.trim()));
+
+    let device_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO tenant_devices (user_id, device_key_hash, label, approved_by, approved_at, last_seen_at)
+        VALUES ($1, $2, $3, $4, now(), now())
+        RETURNING id
+        "#,
+    )
+    .bind(t_uid)
+    .bind(&key_hash)
+    .bind(label.chars().take(90).collect::<String>())
+    .bind(approved_by)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO sessions (id, user_id, device_id, created_at, last_seen_at, expires_at, ip, user_agent)
+        VALUES ($1, $2, $3, now(), now(), now() + interval '30 days', $4::inet, $5)
+        "#,
+    )
+    .bind(&sess_raw)
+    .bind(t_uid)
+    .bind(device_id)
+    .bind(valid_ip.as_deref())
+    .bind(user_agent.chars().take(250).collect::<String>())
+    .execute(&mut **tx)
+    .await;
+
+    Ok(())
 }
 
 pub async fn redeem_pairing_code(
@@ -911,7 +1397,6 @@ pub async fn redeem_pairing_code(
 
     if let Some(exp) = expires_at {
         if Utc::now() > exp {
-            // Hapus kode kedaluwarsa agar benar-benar sekali pakai & tidak menumpuk
             let _ = sqlx::query(
                 "UPDATE tenants SET access_hash = NULL, pairing_expires_at = NULL, updated_at = now() WHERE id = $1",
             )
@@ -923,7 +1408,6 @@ pub async fn redeem_pairing_code(
         }
     }
 
-    // Sekali pakai (one-time use): hapus access_hash + pairing_expires_at dan naikkan session_version.
     let updated = sqlx::query(
         r#"
         UPDATE tenants
@@ -939,6 +1423,9 @@ pub async fn redeem_pairing_code(
     .bind(&hash)
     .fetch_one(&mut *tx)
     .await?;
+
+    let _ = record_tenant_device_connection_tx(&mut tx, tenant_id, "Perangkat Kode Stan", None, "")
+        .await;
     tx.commit().await?;
 
     Ok(RedeemPairingResult::Paired {
@@ -970,6 +1457,337 @@ pub async fn is_session_valid(
         .await?;
 
     Ok(row.get(0))
+}
+
+pub async fn is_tenant_and_device_valid(
+    pool: &PgPool,
+    tenant_id: i64,
+    tenant_version: i32,
+    device_id: Option<i64>,
+    device_version: Option<i32>,
+) -> Result<bool, sqlx::Error> {
+    if !is_session_valid(pool, tenant_id, tenant_version).await? {
+        return Ok(false);
+    }
+    if let (Some(did), Some(dv)) = (device_id, device_version) {
+        return is_master_device_valid(pool, did, dv).await;
+    }
+    Ok(true)
+}
+
+// ── Master Pairing Code & Master Devices ──────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct MasterPairingStatus {
+    pub code: String,
+    pub formatted_code: String,
+    pub qr_payload: String,
+    pub code_version: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pub async fn get_master_pairing(
+    pool: &PgPool,
+    qr_key: &[u8],
+) -> Result<Option<MasterPairingStatus>, sqlx::Error> {
+    let row: Option<(String, i32, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT code_encrypted, code_version, created_at, updated_at FROM master_pairing_config WHERE id = 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    let Some((enc, ver, created_at, updated_at)) = row else {
+        return Ok(None);
+    };
+    let Some(code) = crypto::decrypt_master_code(qr_key, &enc) else {
+        return Ok(None);
+    };
+    Ok(Some(MasterPairingStatus {
+        formatted_code: crypto::format_pairing_code(&code),
+        qr_payload: crypto::format_master_qr_payload(&code),
+        code,
+        code_version: ver,
+        created_at,
+        updated_at,
+    }))
+}
+
+pub async fn generate_master_pairing(
+    pool: &PgPool,
+    qr_key: &[u8],
+    created_by: Option<i64>,
+) -> Result<MasterPairingStatus, sqlx::Error> {
+    let code = generate_pairing_code();
+    let hash = crypto::hash_master_pairing_code(&code);
+    let enc = crypto::encrypt_master_code(qr_key, &code);
+
+    let row: (i32, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+        r#"
+        INSERT INTO master_pairing_config (id, code_hash, code_encrypted, code_version, created_by, created_at, updated_at)
+        VALUES (1, $1, $2, 1, $3, now(), now())
+        ON CONFLICT (id) DO UPDATE
+            SET code_hash = EXCLUDED.code_hash,
+                code_encrypted = EXCLUDED.code_encrypted,
+                code_version = master_pairing_config.code_version + 1,
+                created_by = EXCLUDED.created_by,
+                updated_at = now()
+        RETURNING code_version, created_at, updated_at
+        "#,
+    )
+    .bind(&hash)
+    .bind(&enc)
+    .bind(created_by)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(MasterPairingStatus {
+        formatted_code: crypto::format_pairing_code(&code),
+        qr_payload: crypto::format_master_qr_payload(&code),
+        code,
+        code_version: row.0,
+        created_at: row.1,
+        updated_at: row.2,
+    })
+}
+
+pub async fn redeem_master_pairing_code(
+    pool: &PgPool,
+    raw_code: &str,
+    label: Option<&str>,
+    ip: Option<&str>,
+    user_agent: &str,
+) -> Result<Option<(i64, i32)>, sqlx::Error> {
+    let Some(normalized) = crypto::normalize_master_pairing_input(raw_code) else {
+        return Ok(None);
+    };
+    let hash = crypto::hash_master_pairing_code(&normalized);
+
+    let mut tx = pool.begin().await?;
+    let matched: Option<i32> = sqlx::query_scalar(
+        "SELECT code_version FROM master_pairing_config WHERE id = 1 AND code_hash = $1 FOR SHARE",
+    )
+    .bind(&hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if matched.is_none() {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+
+    let dev_token = crypto::generate_token();
+    let dev_hash = crypto::hash_token(&dev_token);
+    let dev_label = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Perangkat Kasir Master")
+        .chars()
+        .take(90)
+        .collect::<String>();
+    let valid_ip = ip.and_then(|s| crate::net::parse_canonical_ip(s.trim()));
+
+    let row: (i64, i32) = sqlx::query_as(
+        r#"
+        INSERT INTO master_devices (
+            device_token_hash, label, session_version, approved_at, last_seen_at, user_agent, ip
+        )
+        VALUES ($1, $2, 1, now(), now(), $3, $4::inet)
+        RETURNING id, session_version
+        "#,
+    )
+    .bind(&dev_hash)
+    .bind(&dev_label)
+    .bind(user_agent.chars().take(250).collect::<String>())
+    .bind(valid_ip.as_deref())
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(Some(row))
+}
+
+pub async fn is_master_device_valid(
+    pool: &PgPool,
+    device_id: i64,
+    version: i32,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1 FROM master_devices
+            WHERE id = $1 AND revoked_at IS NULL AND session_version = $2
+        )
+        "#,
+    )
+    .bind(device_id)
+    .bind(version)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn select_tenant_for_master_device(
+    pool: &PgPool,
+    device_id: i64,
+    device_version: i32,
+    tenant_id: i64,
+    ip: Option<&str>,
+    user_agent: &str,
+) -> Result<Option<(i64, i32, String, String)>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+
+    let valid_dev: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1 FROM master_devices
+            WHERE id = $1 AND revoked_at IS NULL AND session_version = $2
+        )
+        "#,
+    )
+    .bind(device_id)
+    .bind(device_version)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if !valid_dev {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+
+    let tenant_row: Option<(i64, i32, String, String)> = sqlx::query_as(
+        r#"
+        SELECT id, session_version, name, COALESCE(stall_location, '')
+        FROM tenants
+        WHERE id = $1 AND is_active = true
+        "#,
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((t_id, t_ver, t_name, t_stall)) = tenant_row else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+
+    let dev_label: String = sqlx::query_scalar(
+        r#"
+        UPDATE master_devices
+        SET current_tenant_id = $2, last_seen_at = now()
+        WHERE id = $1
+        RETURNING label
+        "#,
+    )
+    .bind(device_id)
+    .bind(t_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let _ = record_tenant_device_connection_tx(&mut tx, t_id, &dev_label, ip, user_agent).await;
+    tx.commit().await?;
+
+    Ok(Some((t_id, t_ver, t_name, t_stall)))
+}
+
+pub async fn touch_master_device_last_seen(pool: &PgPool, device_id: i64) {
+    let _ = sqlx::query(
+        "UPDATE master_devices SET last_seen_at = now() WHERE id = $1 AND revoked_at IS NULL",
+    )
+    .bind(device_id)
+    .execute(pool)
+    .await;
+}
+
+pub async fn touch_tenant_device_last_seen(pool: &PgPool, tenant_id: i64) {
+    let _ = sqlx::query(
+        r#"
+        UPDATE tenant_devices
+        SET last_seen_at = now()
+        WHERE id = (
+            SELECT d.id
+            FROM tenant_devices d
+            JOIN users u ON u.id = d.user_id
+            WHERE u.tenant_id = $1 AND d.revoked_at IS NULL
+            ORDER BY d.approved_at DESC, d.id DESC
+            LIMIT 1
+        )
+        "#,
+    )
+    .bind(tenant_id)
+    .execute(pool)
+    .await;
+}
+
+pub async fn list_master_devices(pool: &PgPool) -> Result<Vec<MasterDeviceInfo>, sqlx::Error> {
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let rows = sqlx::query(
+        r#"
+        SELECT md.id,
+               md.label,
+               md.current_tenant_id,
+               t.name AS current_tenant_name,
+               (md.revoked_at IS NULL AND md.last_seen_at >= now() - interval '5 minutes') AS is_online,
+               md.approved_at,
+               md.last_seen_at,
+               md.revoked_at,
+               host(md.ip) AS ip_str,
+               md.user_agent
+        FROM master_devices md
+        LEFT JOIN tenants t ON t.id = md.current_tenant_id
+        ORDER BY (md.revoked_at IS NULL) DESC, md.last_seen_at DESC, md.id DESC
+        LIMIT 50
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let approved_at: DateTime<Utc> = r.get("approved_at");
+            let last_seen_at: Option<DateTime<Utc>> = r.get("last_seen_at");
+            let revoked_at: Option<DateTime<Utc>> = r.get("revoked_at");
+            MasterDeviceInfo {
+                id: r.get("id"),
+                label: r.get("label"),
+                current_tenant_id: r.get("current_tenant_id"),
+                current_tenant_name: r.get("current_tenant_name"),
+                online: r.get("is_online"),
+                approved_at: approved_at.with_timezone(&wib).to_rfc3339(),
+                last_seen_at: last_seen_at.map(|t| t.with_timezone(&wib).to_rfc3339()),
+                revoked_at: revoked_at.map(|t| t.with_timezone(&wib).to_rfc3339()),
+                ip: r.get("ip_str"),
+                user_agent: r.get("user_agent"),
+            }
+        })
+        .collect())
+}
+
+pub async fn revoke_master_device(pool: &PgPool, device_id: i64) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        r#"
+        UPDATE master_devices
+        SET revoked_at = COALESCE(revoked_at, now()),
+            session_version = session_version + 1,
+            current_tenant_id = NULL
+        WHERE id = $1
+        "#,
+    )
+    .bind(device_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn unbind_master_device_tenant(
+    pool: &PgPool,
+    device_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE master_devices SET current_tenant_id = NULL WHERE id = $1")
+        .bind(device_id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn get_tenant_user_id(pool: &PgPool, tenant_id: i64) -> Result<Option<i64>, sqlx::Error> {
@@ -1112,9 +1930,20 @@ pub async fn scan_by_token_hash(
     user_id: i64,
     items: Option<&[OrderLineIn]>,
 ) -> Result<ScanResult, sqlx::Error> {
+    scan_by_token_hash_with_mode(pool, token_hash, tenant_id, user_id, items, false).await
+}
+
+pub async fn scan_by_token_hash_with_mode(
+    pool: &PgPool,
+    token_hash: &[u8],
+    tenant_id: i64,
+    user_id: i64,
+    items: Option<&[OrderLineIn]>,
+    demo_mode: bool,
+) -> Result<ScanResult, sqlx::Error> {
     let mut tx = pool.begin().await?;
 
-    // 1. UPDATE atomik jika status masih 'issued' dan dalam rentang jam berlaku
+    // 1. UPDATE atomik jika status masih 'issued' dan dalam rentang jam berlaku (atau 24 jam WIB saat demo_mode)
     let upd_sql = r#"
         WITH u AS (
             UPDATE vouchers
@@ -1122,7 +1951,10 @@ pub async fn scan_by_token_hash(
                 used_by_tenant_id = $2, scanned_by_user_id = $3
             WHERE token_hash = $1
               AND status = 'issued'
-              AND now() BETWEEN valid_from AND valid_until
+              AND (
+                  ($4 = true AND voucher_date = (now() AT TIME ZONE 'Asia/Jakarta')::date)
+                  OR (now() BETWEEN valid_from AND valid_until)
+              )
             RETURNING id, staff_id, amount, used_at
         )
         SELECT u.id, s.name AS staff, s.unit, u.amount, u.used_at
@@ -1134,6 +1966,7 @@ pub async fn scan_by_token_hash(
         .bind(token_hash)
         .bind(tenant_id)
         .bind(user_id)
+        .bind(demo_mode)
         .fetch_optional(&mut *tx)
         .await?
     {
@@ -1154,6 +1987,19 @@ pub async fn scan_by_short_code(
     user_id: i64,
     items: Option<&[OrderLineIn]>,
 ) -> Result<ScanResult, sqlx::Error> {
+    scan_by_short_code_with_mode(pool, code_hash, voucher_date, tenant_id, user_id, items, false)
+        .await
+}
+
+pub async fn scan_by_short_code_with_mode(
+    pool: &PgPool,
+    code_hash: &[u8],
+    voucher_date: NaiveDate,
+    tenant_id: i64,
+    user_id: i64,
+    items: Option<&[OrderLineIn]>,
+    demo_mode: bool,
+) -> Result<ScanResult, sqlx::Error> {
     let mut tx = pool.begin().await?;
 
     let upd_sql = r#"
@@ -1164,7 +2010,10 @@ pub async fn scan_by_short_code(
             WHERE voucher_date = $4
               AND short_code_hash = $1
               AND status = 'issued'
-              AND now() BETWEEN valid_from AND valid_until
+              AND (
+                  ($5 = true AND voucher_date = (now() AT TIME ZONE 'Asia/Jakarta')::date)
+                  OR (now() BETWEEN valid_from AND valid_until)
+              )
             RETURNING id, staff_id, amount, used_at
         )
         SELECT u.id, s.name AS staff, s.unit, u.amount, u.used_at
@@ -1177,6 +2026,7 @@ pub async fn scan_by_short_code(
         .bind(tenant_id)
         .bind(user_id)
         .bind(voucher_date)
+        .bind(demo_mode)
         .fetch_optional(&mut *tx)
         .await?
     {
@@ -1628,12 +2478,28 @@ pub async fn verify_user_login(
 // ── Auto Expire Job (Tandai Voucher Kedaluwarsa) ──────────────────
 
 pub async fn auto_expire_vouchers(pool: &PgPool) -> Result<u64, sqlx::Error> {
-    let sql = r#"
+    auto_expire_vouchers_with_mode(pool, false).await
+}
+
+pub async fn auto_expire_vouchers_with_mode(
+    pool: &PgPool,
+    demo_mode: bool,
+) -> Result<u64, sqlx::Error> {
+    let sql = if demo_mode {
+        r#"
+        UPDATE vouchers
+        SET status = 'expired'
+        WHERE status = 'issued'
+          AND voucher_date < (now() AT TIME ZONE 'Asia/Jakarta')::date
+        "#
+    } else {
+        r#"
         UPDATE vouchers
         SET status = 'expired'
         WHERE status = 'issued'
           AND (now() > valid_until OR voucher_date < CURRENT_DATE)
-    "#;
+        "#
+    };
     let res = sqlx::query(sql).execute(pool).await?;
     Ok(res.rows_affected())
 }
@@ -2959,6 +3825,386 @@ pub async fn count_admin_mail_tests_last_hour(
     .bind(user_id)
     .fetch_one(pool)
     .await
+}
+
+// ── Manajemen Akun Portal (Admin IT & Biro Keuangan) ──────────────
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PortalAccount {
+    pub id: i64,
+    pub role: String,
+    pub username: String,
+    pub display_name: String,
+    pub is_active: bool,
+    pub failed_logins: i16,
+    pub locked_until: Option<String>,
+    pub created_at: String,
+}
+
+fn map_portal_account_row(r: &sqlx::postgres::PgRow) -> PortalAccount {
+    let locked_until: Option<chrono::DateTime<chrono::Utc>> = r.get("locked_until");
+    let created_at: chrono::DateTime<chrono::Utc> = r.get("created_at");
+    PortalAccount {
+        id: r.get("id"),
+        role: r.get("role"),
+        username: r.get("username"),
+        display_name: r.get("display_name"),
+        is_active: r.get("is_active"),
+        failed_logins: r.get("failed_logins"),
+        locked_until: locked_until.map(|t| t.to_rfc3339()),
+        created_at: created_at.to_rfc3339(),
+    }
+}
+
+pub async fn list_portal_accounts(
+    pool: &PgPool,
+    roles: &[&str],
+) -> Result<Vec<PortalAccount>, sqlx::Error> {
+    let role_list: Vec<String> = roles.iter().map(|s| s.to_string()).collect();
+    let rows = sqlx::query(
+        r#"
+        SELECT id, role::text AS role, username::text AS username, display_name,
+               is_active, failed_logins, locked_until, created_at
+        FROM users
+        WHERE role::text = ANY($1)
+          AND tenant_id IS NULL
+        ORDER BY (role = 'admin') DESC, is_active DESC, id ASC
+        "#,
+    )
+    .bind(&role_list)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows.iter().map(map_portal_account_row).collect())
+}
+
+pub async fn create_portal_account(
+    pool: &PgPool,
+    role: &str,
+    username: &str,
+    display_name: &str,
+    password_hash: &str,
+    is_active: bool,
+    actor_user_id: i64,
+    ip: Option<&str>,
+) -> Result<PortalAccount, (u16, String)> {
+    let mut tx = pool.begin().await.map_err(|e| {
+        tracing::error!("Gagal memulai transaksi create_portal_account: {}", e);
+        (500, "Gagal memulai transaksi database.".to_string())
+    })?;
+
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE LOWER(username::text) = LOWER($1))",
+    )
+    .bind(username)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!("Gagal cek username duplikat: {}", e);
+        (500, "Gagal memeriksa ketersediaan username.".to_string())
+    })?;
+
+    if exists {
+        return Err((409, "Username tersebut sudah digunakan akun lain.".to_string()));
+    }
+
+    let row = sqlx::query(
+        r#"
+        INSERT INTO users (role, username, password_hash, display_name, is_active, failed_logins, locked_until)
+        VALUES ($1::user_role, $2, $3, $4, $5, 0, NULL)
+        RETURNING id, role::text AS role, username::text AS username, display_name,
+                  is_active, failed_logins, locked_until, created_at
+        "#,
+    )
+    .bind(role)
+    .bind(username)
+    .bind(password_hash)
+    .bind(display_name)
+    .bind(is_active)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!("Gagal membuat akun portal: {}", e);
+        (500, "Gagal menyimpan akun baru.".to_string())
+    })?;
+
+    let account = map_portal_account_row(&row);
+    let _ = write_audit_log_tx(
+        &mut tx,
+        Some(actor_user_id),
+        "ACCOUNT_CREATE",
+        None,
+        serde_json::json!({
+            "target_user_id": account.id,
+            "username": account.username,
+            "role": account.role,
+            "display_name": account.display_name,
+            "is_active": account.is_active,
+        }),
+        Some("Pembuatan akun portal baru"),
+        ip,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!("Gagal menulis audit ACCOUNT_CREATE: {}", e);
+        (500, "Gagal mencatat jejak audit.".to_string())
+    })?;
+
+    tx.commit().await.map_err(|e| {
+        tracing::error!("Gagal commit create_portal_account: {}", e);
+        (500, "Gagal menyimpan perubahan akun.".to_string())
+    })?;
+
+    Ok(account)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_portal_account(
+    pool: &PgPool,
+    target_id: i64,
+    allowed_target_roles: &[&str],
+    display_name: &str,
+    new_role: Option<&str>,
+    new_password_hash: Option<&str>,
+    is_active: Option<bool>,
+    actor_user_id: i64,
+    ip: Option<&str>,
+) -> Result<PortalAccount, (u16, String)> {
+    let mut tx = pool.begin().await.map_err(|e| {
+        tracing::error!("Gagal memulai transaksi update_portal_account: {}", e);
+        (500, "Gagal memulai transaksi database.".to_string())
+    })?;
+
+    let existing = sqlx::query(
+        r#"
+        SELECT id, role::text AS role, username::text AS username, display_name,
+               is_active, failed_logins, locked_until, created_at
+        FROM users
+        WHERE id = $1 AND tenant_id IS NULL
+        FOR UPDATE
+        "#,
+    )
+    .bind(target_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!("Gagal memuat akun target id={}: {}", target_id, e);
+        (500, "Gagal memuat data akun.".to_string())
+    })?
+    .ok_or_else(|| (404, "Akun tidak ditemukan.".to_string()))?;
+
+    let old_role: String = existing.get("role");
+    let old_active: bool = existing.get("is_active");
+    let old_display: String = existing.get("display_name");
+    let username: String = existing.get("username");
+
+    if !allowed_target_roles.contains(&old_role.as_str()) {
+        return Err((
+            403,
+            "Anda tidak memiliki izin untuk mengelola akun dengan peran ini.".to_string(),
+        ));
+    }
+
+    let final_role = new_role.unwrap_or(&old_role);
+    if !allowed_target_roles.contains(&final_role) {
+        return Err((
+            403,
+            "Anda tidak memiliki izin untuk menetapkan peran tersebut.".to_string(),
+        ));
+    }
+
+    let final_active = is_active.unwrap_or(old_active);
+    if target_id == actor_user_id {
+        if !final_active {
+            return Err((
+                400,
+                "Anda tidak dapat menonaktifkan akun Anda sendiri yang sedang digunakan."
+                    .to_string(),
+            ));
+        }
+        if final_role != old_role {
+            return Err((
+                400,
+                "Anda tidak dapat mengubah peran akun Anda sendiri.".to_string(),
+            ));
+        }
+    }
+
+    let should_bump_session =
+        new_password_hash.is_some() || (!final_active && old_active) || (final_role != old_role);
+    let should_unlock = new_password_hash.is_some() || (final_active && !old_active);
+
+    let updated = if let Some(pw_hash) = new_password_hash {
+        sqlx::query(
+            r#"
+            UPDATE users
+            SET role = $2::user_role,
+                display_name = $3,
+                is_active = $4,
+                password_hash = $5,
+                failed_logins = 0,
+                locked_until = NULL,
+                session_version = session_version + 1
+            WHERE id = $1
+            RETURNING id, role::text AS role, username::text AS username, display_name,
+                      is_active, failed_logins, locked_until, created_at
+            "#,
+        )
+        .bind(target_id)
+        .bind(final_role)
+        .bind(display_name)
+        .bind(final_active)
+        .bind(pw_hash)
+        .fetch_one(&mut *tx)
+        .await
+    } else {
+        sqlx::query(
+            r#"
+            UPDATE users
+            SET role = $2::user_role,
+                display_name = $3,
+                is_active = $4,
+                failed_logins = CASE WHEN $5 THEN 0 ELSE failed_logins END,
+                locked_until = CASE WHEN $5 THEN NULL ELSE locked_until END,
+                session_version = CASE WHEN $6 THEN session_version + 1 ELSE session_version END
+            WHERE id = $1
+            RETURNING id, role::text AS role, username::text AS username, display_name,
+                      is_active, failed_logins, locked_until, created_at
+            "#,
+        )
+        .bind(target_id)
+        .bind(final_role)
+        .bind(display_name)
+        .bind(final_active)
+        .bind(should_unlock)
+        .bind(should_bump_session)
+        .fetch_one(&mut *tx)
+        .await
+    }
+    .map_err(|e| {
+        tracing::error!("Gagal memperbarui akun target id={}: {}", target_id, e);
+        (500, "Gagal memperbarui data akun.".to_string())
+    })?;
+
+    let account = map_portal_account_row(&updated);
+    let _ = write_audit_log_tx(
+        &mut tx,
+        Some(actor_user_id),
+        "ACCOUNT_UPDATE",
+        None,
+        serde_json::json!({
+            "target_user_id": account.id,
+            "username": username,
+            "before": { "role": old_role, "display_name": old_display, "is_active": old_active },
+            "after": { "role": account.role, "display_name": account.display_name, "is_active": account.is_active },
+            "password_reset": new_password_hash.is_some(),
+        }),
+        Some("Pembaruan akun portal"),
+        ip,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!("Gagal menulis audit ACCOUNT_UPDATE: {}", e);
+        (500, "Gagal mencatat jejak audit.".to_string())
+    })?;
+
+    tx.commit().await.map_err(|e| {
+        tracing::error!("Gagal commit update_portal_account: {}", e);
+        (500, "Gagal menyimpan perubahan akun.".to_string())
+    })?;
+
+    Ok(account)
+}
+
+pub async fn deactivate_portal_account(
+    pool: &PgPool,
+    target_id: i64,
+    allowed_target_roles: &[&str],
+    actor_user_id: i64,
+    ip: Option<&str>,
+) -> Result<PortalAccount, (u16, String)> {
+    if target_id == actor_user_id {
+        return Err((
+            400,
+            "Anda tidak dapat menonaktifkan akun Anda sendiri yang sedang digunakan.".to_string(),
+        ));
+    }
+
+    let mut tx = pool.begin().await.map_err(|e| {
+        tracing::error!("Gagal memulai transaksi deactivate_portal_account: {}", e);
+        (500, "Gagal memulai transaksi database.".to_string())
+    })?;
+
+    let existing = sqlx::query(
+        r#"
+        SELECT id, role::text AS role, username::text AS username, display_name, is_active
+        FROM users
+        WHERE id = $1 AND tenant_id IS NULL
+        FOR UPDATE
+        "#,
+    )
+    .bind(target_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!("Gagal memuat akun target id={}: {}", target_id, e);
+        (500, "Gagal memuat data akun.".to_string())
+    })?
+    .ok_or_else(|| (404, "Akun tidak ditemukan.".to_string()))?;
+
+    let role: String = existing.get("role");
+    let username: String = existing.get("username");
+    if !allowed_target_roles.contains(&role.as_str()) {
+        return Err((
+            403,
+            "Anda tidak memiliki izin untuk menonaktifkan akun dengan peran ini.".to_string(),
+        ));
+    }
+
+    let row = sqlx::query(
+        r#"
+        UPDATE users
+        SET is_active = false,
+            session_version = session_version + 1
+        WHERE id = $1
+        RETURNING id, role::text AS role, username::text AS username, display_name,
+                  is_active, failed_logins, locked_until, created_at
+        "#,
+    )
+    .bind(target_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!("Gagal menonaktifkan akun id={}: {}", target_id, e);
+        (500, "Gagal menonaktifkan akun.".to_string())
+    })?;
+
+    let account = map_portal_account_row(&row);
+    let _ = write_audit_log_tx(
+        &mut tx,
+        Some(actor_user_id),
+        "ACCOUNT_DEACTIVATE",
+        None,
+        serde_json::json!({
+            "target_user_id": account.id,
+            "username": username,
+            "role": role,
+        }),
+        Some("Penonaktifan akun (soft-disable) dan pencabutan sesi aktif"),
+        ip,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!("Gagal menulis audit ACCOUNT_DEACTIVATE: {}", e);
+        (500, "Gagal mencatat jejak audit.".to_string())
+    })?;
+
+    tx.commit().await.map_err(|e| {
+        tracing::error!("Gagal commit deactivate_portal_account: {}", e);
+        (500, "Gagal menyimpan penonaktifan akun.".to_string())
+    })?;
+
+    Ok(account)
 }
 
 #[cfg(test)]

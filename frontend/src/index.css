@@ -1,36 +1,19 @@
+@import './styles/theme.css';
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  --bg-page: #F5F7FA;
-  --bg-surface: #FFFFFF;
-  --bg-subtle: #F8FAFC;
-  --border-subtle: #E5E7EB;
-  --text-primary: #0F172A;
-  --text-secondary: #64748B;
-  --text-muted: #94A3B8;
-  --color-primary: #2563EB;
-  --color-primary-hover: #1D4ED8;
-  --color-primary-soft: #EFF6FF;
-  --color-accent: #F59E0B;
-  --color-accent-hover: #D97706;
-  --color-accent-soft: #FFFBEB;
-  --color-success: #10B981;
-  --color-success-soft: #ECFDF5;
-  --color-danger: #EF4444;
-  --color-danger-soft: #FEF2F2;
-  --color-indigo: #4F46E5;
-
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-  color: var(--text-primary);
-  background-color: var(--bg-page);
-}
-
 @layer base {
+  html {
+    font-family: var(--font-system);
+    color: var(--ink);
+    background-color: var(--frame-bg);
+  }
+
   body {
-    background-color: var(--bg-page);
-    color: var(--text-primary);
+    background-color: var(--frame-bg);
+    color: var(--ink);
     -webkit-font-smoothing: antialiased;
   }
 
@@ -39,8 +22,9 @@
   button:focus-visible,
   input:focus-visible,
   select:focus-visible,
-  textarea:focus-visible {
-    outline: 2px solid var(--color-primary);
+  textarea:focus-visible,
+  [role='button']:focus-visible {
+    outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
 }

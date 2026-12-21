@@ -84,6 +84,18 @@ pub struct Tenant {
     pub bank_change_pending: bool,
     #[serde(default)]
     pub bank_changed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub menu_category: String,
+    #[serde(default)]
+    pub open_hours: String,
+    #[serde(default)]
+    pub contact_phone: String,
+    #[serde(default)]
+    pub has_logo: bool,
+    #[serde(default)]
+    pub has_cover: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -98,6 +110,45 @@ pub struct TenantInput {
     pub bank_account: Option<String>,
     #[serde(default = "default_true")]
     pub active: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub menu_category: Option<String>,
+    #[serde(default)]
+    pub open_hours: Option<String>,
+    #[serde(default)]
+    pub contact_phone: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TenantCashierProfileInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub menu_category: String,
+    #[serde(default)]
+    pub open_hours: String,
+    #[serde(default)]
+    pub contact_phone: String,
+    #[serde(default)]
+    pub bank_name: Option<String>,
+    #[serde(default)]
+    pub bank_account: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MasterDeviceInfo {
+    pub id: i64,
+    pub label: String,
+    pub current_tenant_id: Option<i64>,
+    pub current_tenant_name: Option<String>,
+    pub online: bool,
+    pub approved_at: String,
+    pub last_seen_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub ip: Option<String>,
+    pub user_agent: String,
 }
 
 // ── Pengguna Sistem (Users) ───────────────────────────────────────

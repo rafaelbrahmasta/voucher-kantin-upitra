@@ -832,7 +832,7 @@ export default function AdminStaffPage() {
                   required
                   value={formData.name}
                   onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                  placeholder="Contoh: Dr. Rina Kusuma, M.Kom."
+                  placeholder="mis. Dr. Rina Kusuma, M.Kom."
                   className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
                 />
               </div>

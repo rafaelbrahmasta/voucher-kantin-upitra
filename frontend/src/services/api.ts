@@ -19,6 +19,17 @@ import {
   TenantPayoutsData,
   FinanceTransactionSummary,
   FinanceTenantDetailData,
+  PublicAppConfig,
+  MasterPairingInfo,
+  MasterDeviceInfo,
+  TenantProfileData,
+  ScanTenantOption,
+  FinanceTenantBreakdownResponse,
+  FinanceLedgerResponse,
+  AdminDashboardStats,
+  FinanceDashboardStats,
+  RevealedVoucherQr,
+  PortalAccount,
 } from '../types'
 import { handleUnauthorizedResponse, resetSessionUnauthorized } from './authSession'
 
@@ -61,6 +72,11 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  // Config publik (status Mode Demo)
+  config: {
+    get: () => request<PublicAppConfig>('/config'),
+  },
+
   // Auth
   auth: {
     me: () => request<AuthSession>('/auth/me'),
@@ -79,6 +95,43 @@ export const api = {
   admin: {
     getSummary: (tanggal?: string) =>
       request<AdminSummaryData>(`/admin/summary${tanggal ? `?tanggal=${tanggal}` : ''}`),
+    getDashboardStats: (tanggal?: string) =>
+      request<AdminDashboardStats>(
+        `/admin/dashboard/stats${tanggal ? `?tanggal=${encodeURIComponent(tanggal)}` : ''}`
+      ),
+    getAccounts: () => request<{ accounts: PortalAccount[] }>('/admin/accounts'),
+    createAccount: (payload: {
+      username: string
+      display_name: string
+      password: string
+      role: 'admin' | 'finance'
+      is_active: boolean
+    }) =>
+      request<{ ok: boolean; account: PortalAccount }>('/admin/accounts', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    updateAccount: (
+      id: number,
+      payload: {
+        display_name: string
+        role?: 'admin' | 'finance'
+        password?: string
+        is_active?: boolean
+      }
+    ) =>
+      request<{ ok: boolean; account: PortalAccount }>(`/admin/accounts/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }),
+    deactivateAccount: (id: number) =>
+      request<{ ok: boolean; account: PortalAccount }>(`/admin/accounts/${id}`, {
+        method: 'DELETE',
+      }),
+    revealVoucherQr: (voucherId: number) =>
+      request<RevealedVoucherQr>(`/admin/vouchers/${voucherId}/reveal-qr`, {
+        method: 'POST',
+      }),
 
     // Staf
     getStaff: (q?: string) =>
@@ -157,22 +210,60 @@ export const api = {
 
     // Tenants
     getTenants: () => request<{ tenants: Tenant[] }>('/admin/tenants'),
-    createTenant: (data: { name: string; stall: string; owner: string; bank_name: string; bank_account: string; active: boolean }) =>
+    createTenant: (data: {
+      name: string
+      stall: string
+      owner: string
+      bank_name: string
+      bank_account: string
+      active: boolean
+      description?: string
+      menu_category?: string
+      open_hours?: string
+      contact_phone?: string
+    }) =>
       request<{ ok: boolean; id: number }>('/admin/tenants', {
         method: 'POST',
         body: JSON.stringify(data),
       }),
-    updateTenant: (id: number, data: { name: string; stall: string; owner: string; bank_name: string; bank_account: string; active: boolean }) =>
-      request<{ ok: boolean }>(`/admin/tenants/${id}`, {
+    updateTenant: (
+      id: number,
+      data: {
+        name: string
+        stall: string
+        owner: string
+        bank_name: string
+        bank_account: string
+        active: boolean
+        description?: string
+        menu_category?: string
+        open_hours?: string
+        contact_phone?: string
+      }
+    ) =>
+      request<{ ok: boolean; bankChangePending?: boolean }>(`/admin/tenants/${id}`, {
         method: 'PUT',
         body: JSON.stringify(data),
       }),
+    toggleTenant: (id: number) =>
+      request<{ ok: boolean; id: number; active: boolean; name: string }>(
+        `/admin/tenants/${id}/toggle`,
+        { method: 'POST' }
+      ),
     deleteTenant: (id: number) =>
       request<{ ok: boolean }>(`/admin/tenants/${id}`, { method: 'DELETE' }),
     issueCode: (id: number) =>
       request<{ ok: boolean; code: string }>(`/admin/tenants/${id}/code`, { method: 'POST' }),
     revokeDevices: (id: number) =>
       request<{ ok: boolean }>(`/admin/tenants/${id}/revoke`, { method: 'POST' }),
+    getMasterPairing: () => request<MasterPairingInfo>('/admin/master-pairing'),
+    generateMasterPairing: () =>
+      request<MasterPairingInfo>('/admin/master-pairing', { method: 'POST' }),
+    getMasterDevices: () => request<{ devices: MasterDeviceInfo[] }>('/admin/master-devices'),
+    revokeMasterDevice: (deviceId: number) =>
+      request<{ ok: boolean; deviceId: number }>(`/admin/master-devices/${deviceId}/revoke`, {
+        method: 'POST',
+      }),
     getTenantOverview: (id: number, month?: string) =>
       request<TenantOverviewData>(
         `/admin/tenants/${id}/overview${month ? `?month=${encodeURIComponent(month)}` : ''}`
@@ -249,6 +340,37 @@ export const api = {
         tenants: Array<{ Name: string; Count: number; Amount: number }>
         recent: Transaction[]
       }>(`/finance/summary${tanggal ? `?tanggal=${tanggal}` : ''}`),
+    getDashboardStats: (tanggal?: string) =>
+      request<FinanceDashboardStats>(
+        `/finance/dashboard/stats${tanggal ? `?tanggal=${encodeURIComponent(tanggal)}` : ''}`
+      ),
+    getAccounts: () => request<{ accounts: PortalAccount[] }>('/finance/accounts'),
+    createAccount: (payload: {
+      username: string
+      display_name: string
+      password: string
+      is_active: boolean
+    }) =>
+      request<{ ok: boolean; account: PortalAccount }>('/finance/accounts', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    updateAccount: (
+      id: number,
+      payload: {
+        display_name: string
+        password?: string
+        is_active?: boolean
+      }
+    ) =>
+      request<{ ok: boolean; account: PortalAccount }>(`/finance/accounts/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }),
+    deactivateAccount: (id: number) =>
+      request<{ ok: boolean; account: PortalAccount }>(`/finance/accounts/${id}`, {
+        method: 'DELETE',
+      }),
 
     getPayouts: (tanggal?: string) =>
       request<{
@@ -315,6 +437,50 @@ export const api = {
       request<FinanceTenantDetailData>(
         `/finance/tenants/${tenantId}/detail${tanggal ? `?tanggal=${encodeURIComponent(tanggal)}` : ''}`
       ),
+
+    verifyBank: (tenantId: number) =>
+      request<{ ok: boolean; tenantId: number; verified: boolean }>(
+        `/finance/tenants/${tenantId}/verify-bank`,
+        { method: 'POST' }
+      ),
+
+    getTenantBreakdown: (params: {
+      mode?: 'day' | 'week' | 'month' | 'range'
+      tanggal?: string
+      dari?: string
+      sampai?: string
+      tenant?: number
+    }) => {
+      const search = new URLSearchParams()
+      if (params.mode) search.set('mode', params.mode)
+      if (params.tanggal) search.set('tanggal', params.tanggal)
+      if (params.dari) search.set('dari', params.dari)
+      if (params.sampai) search.set('sampai', params.sampai)
+      if (params.tenant) search.set('tenant', String(params.tenant))
+      const qs = search.toString()
+      return request<FinanceTenantBreakdownResponse>(
+        `/finance/tenant-breakdown${qs ? `?${qs}` : ''}`
+      )
+    },
+
+    getLedger: (params: {
+      mode?: 'day' | 'week' | 'month' | 'range'
+      tanggal?: string
+      dari?: string
+      sampai?: string
+      tenant?: number
+      limit?: number
+    }) => {
+      const search = new URLSearchParams()
+      if (params.mode) search.set('mode', params.mode)
+      if (params.tanggal) search.set('tanggal', params.tanggal)
+      if (params.dari) search.set('dari', params.dari)
+      if (params.sampai) search.set('sampai', params.sampai)
+      if (params.tenant) search.set('tenant', String(params.tenant))
+      if (params.limit) search.set('limit', String(params.limit))
+      const qs = search.toString()
+      return request<FinanceLedgerResponse>(`/finance/ledger${qs ? `?${qs}` : ''}`)
+    },
 
     getTransactions: (params?: {
       dari?: string
@@ -383,12 +549,86 @@ export const api = {
       request<TenantHistoryData>(`/history${month ? `?month=${encodeURIComponent(month)}` : ''}`),
     menu: () => request<{ items: MenuItemScan[] }>('/menu'),
     getMenu: () => request<{ items: MenuItemScan[] }>('/menu'),
-    pair: (payload: { code: string }) =>
-      request<{ ok: boolean; tenant_id?: number; stall?: string; error?: string }>('/scan/pair', {
+    pair: (payload: { code: string; label?: string }) =>
+      request<{
+        ok: boolean
+        mode?: 'master' | 'tenant'
+        device_id?: number
+        tenant_id?: number
+        stall?: string
+        error?: string
+      }>('/scan/pair', {
         method: 'POST',
         body: JSON.stringify(payload),
       }),
-    logout: () => request<{ ok: boolean }>('/scan/logout', { method: 'POST' }),
+    getSelectableTenants: () =>
+      request<{ tenants: ScanTenantOption[]; masterPaired: boolean; deviceId?: number }>(
+        '/scan/tenants'
+      ),
+    selectTenant: (tenantId: number) =>
+      request<{ ok: boolean; tenant_id: number; stall: string; stallLocation?: string }>(
+        '/scan/select-tenant',
+        {
+          method: 'POST',
+          body: JSON.stringify({ tenant_id: tenantId }),
+        }
+      ),
+    getDemoVoucher: () =>
+      request<{
+        ok: boolean
+        voucherId: number
+        qr_payload: string
+        short_code: string
+        staff_name: string
+        unit: string
+        amount: number
+      }>('/scan/demo-voucher', { method: 'POST' }),
+    getProfile: () => request<{ profile: TenantProfileData }>('/scan/profile'),
+    updateProfile: (payload: {
+      name: string
+      description: string
+      menu_category: string
+      open_hours: string
+      contact_phone: string
+      bank_name?: string
+      bank_account?: string
+    }) =>
+      request<{ ok: boolean; bankChangePending: boolean; profile: TenantProfileData }>(
+        '/scan/profile',
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        }
+      ),
+    uploadProfileImage: async (
+      kind: 'logo' | 'cover',
+      file: File
+    ): Promise<{ ok: boolean; kind: string; url: string; sizeBytes: number }> => {
+      const fd = new FormData()
+      fd.append('kind', kind)
+      fd.append('file', file)
+      const res = await fetch(`${API_BASE}/scan/profile/image`, {
+        method: 'POST',
+        credentials: 'include',
+        body: fd,
+      })
+      if (!res.ok) {
+        if (res.status === 401) {
+          handleUnauthorizedResponse('/scan/profile/image')
+        }
+        const err = await res.json().catch(() => null)
+        throw new ApiError(
+          err?.error || err?.message || `Gagal mengunggah gambar (HTTP ${res.status})`,
+          res.status
+        )
+      }
+      return res.json()
+    },
+    logout: (scope?: 'stall' | 'all') =>
+      request<{ ok: boolean }>('/scan/logout', {
+        method: 'POST',
+        body: scope ? JSON.stringify({ scope }) : undefined,
+      }),
 
     // Pencairan (payout) milik tenant yang sedang login
     getPendingPayout: () => request<PayoutPendingResponse>('/payout/pending'),

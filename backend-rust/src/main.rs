@@ -191,6 +191,42 @@ pub fn build_app(state: Arc<AppState>) -> Router {
     let admin_routes = Router::new()
         .route("/summary", get(routes::admin::handle_admin_summary))
         .route(
+            "/dashboard/stats",
+            get(routes::admin::handle_admin_dashboard_stats),
+        )
+        .route(
+            "/accounts",
+            get(routes::admin::handle_admin_accounts_list)
+                .post(routes::admin::handle_admin_account_create),
+        )
+        .route(
+            "/accounts/:id",
+            axum::routing::put(routes::admin::handle_admin_account_update)
+                .delete(routes::admin::handle_admin_account_delete),
+        )
+        .route(
+            "/stans",
+            get(routes::admin::handle_admin_tenants_list)
+                .post(routes::admin::handle_admin_tenant_create),
+        )
+        .route(
+            "/stans/:id",
+            axum::routing::put(routes::admin::handle_admin_tenant_update)
+                .delete(routes::admin::handle_admin_tenant_delete),
+        )
+        .route(
+            "/stans/:id/toggle",
+            post(routes::admin::handle_admin_tenant_toggle),
+        )
+        .route(
+            "/stans/:id/code",
+            post(routes::admin::handle_admin_tenant_issue_code),
+        )
+        .route(
+            "/stans/:id/revoke",
+            post(routes::admin::handle_admin_tenant_revoke),
+        )
+        .route(
             "/staff",
             get(routes::admin::handle_admin_staff_list)
                 .post(routes::admin::handle_admin_staff_create),
@@ -224,12 +260,29 @@ pub fn build_app(state: Arc<AppState>) -> Router {
                 .delete(routes::admin::handle_admin_tenant_delete),
         )
         .route(
+            "/tenants/:id/toggle",
+            post(routes::admin::handle_admin_tenant_toggle),
+        )
+        .route(
             "/tenants/:id/code",
             post(routes::admin::handle_admin_tenant_issue_code),
         )
         .route(
             "/tenants/:id/revoke",
             post(routes::admin::handle_admin_tenant_revoke),
+        )
+        .route(
+            "/master-pairing",
+            get(routes::admin::handle_admin_master_pairing_get)
+                .post(routes::admin::handle_admin_master_pairing_generate),
+        )
+        .route(
+            "/master-devices",
+            get(routes::admin::handle_admin_master_devices_list),
+        )
+        .route(
+            "/master-devices/:id/revoke",
+            post(routes::admin::handle_admin_master_device_revoke),
         )
         .route(
             "/tenants/:id/overview",
@@ -264,6 +317,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             post(routes::admin::handle_admin_voucher_void),
         )
         .route(
+            "/vouchers/:id/reveal-qr",
+            post(routes::admin::handle_admin_voucher_reveal_qr),
+        )
+        .route(
             "/vouchers/issue",
             post(routes::admin::handle_admin_issue_single_voucher),
         )
@@ -288,6 +345,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
     // ── Rute Terproteksi: Biro Keuangan ───────────────────────────────
     let finance_routes = Router::new()
         .route("/summary", get(routes::finance::handle_finance_summary))
+        .route(
+            "/dashboard/stats",
+            get(routes::finance::handle_finance_dashboard_stats),
+        )
         .route("/payouts", get(routes::finance::handle_finance_payouts))
         .route(
             "/payouts/claim",
@@ -319,9 +380,32 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/tenants/:id/verify-bank",
             post(routes::finance::handle_finance_verify_bank),
         )
+        .route(
+            "/tenant-breakdown",
+            get(routes::finance::handle_finance_tenant_breakdown),
+        )
+        .route("/ledger", get(routes::finance::handle_finance_ledger))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             routes::auth::finance_auth_middleware,
+        ));
+
+    // Manajemen akun Finance: HANYA role 'finance' (Admin IT ditolak 403).
+    // Menggunakan path penuh + merge agar `/api/finance/accounts` (tanpa trailing slash) selalu cocok.
+    let finance_accounts_routes = Router::new()
+        .route(
+            "/api/finance/accounts",
+            get(routes::finance::handle_finance_accounts_list)
+                .post(routes::finance::handle_finance_account_create),
+        )
+        .route(
+            "/api/finance/accounts/:id",
+            axum::routing::put(routes::finance::handle_finance_account_update)
+                .delete(routes::finance::handle_finance_account_delete),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            routes::auth::strict_finance_auth_middleware,
         ));
 
     let sso_enabled = state.config.is_ms_sso_enabled();
@@ -364,9 +448,27 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         // Scan / Kasir API
         .route("/api/scan/me", get(routes::scan::handle_scan_me))
         .route("/api/scan/pair", post(routes::scan::handle_scan_pair))
+        .route(
+            "/api/scan/select-tenant",
+            post(routes::scan::handle_scan_select_tenant),
+        )
         .route("/api/scan/tenants", get(routes::scan::handle_scan_tenants))
         .route("/api/scan", post(routes::scan::handle_scan_qr))
         .route("/api/scan/code", post(routes::scan::handle_scan_code))
+        .route(
+            "/api/scan/demo-voucher",
+            post(routes::scan::handle_scan_demo_voucher),
+        )
+        .route(
+            "/api/scan/profile",
+            get(routes::scan::handle_scan_profile_get)
+                .put(routes::scan::handle_scan_profile_update),
+        )
+        .route(
+            "/api/scan/profile/image",
+            post(routes::scan::handle_scan_profile_image_upload)
+                .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
         .route("/api/today", get(routes::scan::handle_today))
         .route("/api/history", get(routes::scan::handle_history))
         .route("/api/menu", get(routes::scan::handle_menu))
@@ -390,12 +492,22 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .nest("/api/admin", admin_routes)
         .merge(employee_routes)
         .merge(mail_admin_routes)
+        .merge(finance_accounts_routes)
         .nest("/api/finance", finance_routes)
         .route_layer(middleware::from_fn(csrf::csrf_middleware));
 
     let mut app_base = Router::new()
-        // Health check (tanpa CSRF & tanpa autentikasi)
-        .route("/healthz", get(routes::healthz::handle_healthz));
+        // Health check & konfigurasi publik (tanpa CSRF & tanpa autentikasi)
+        .route("/healthz", get(routes::healthz::handle_healthz))
+        .route("/api/config", get(routes::healthz::handle_public_config))
+        .route(
+            "/api/tenants/:id/avatar",
+            get(routes::scan::handle_tenant_avatar),
+        )
+        .route(
+            "/api/tenants/:id/cover",
+            get(routes::scan::handle_tenant_cover),
+        );
 
     if sso_enabled {
         app_base = app_base
@@ -494,6 +606,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("Koneksi database PostgreSQL & verifikasi skema migrasi berhasil.");
 
+    if cfg.demo_mode && cfg.env == "dev" {
+        match voucher_kantin_backend::demo_seed::ensure_demo_seed(&pool, &cfg).await {
+            Ok(()) => tracing::info!(
+                "🧪 DEMO_MODE aktif: cut-off 16:00 WIB & batas jam scan di-bypass; data simulasi siap."
+            ),
+            Err(e) => tracing::warn!("⚠️ Gagal menyiapkan seed demo: {}", e),
+        }
+    }
+
     let mail_provider = mail::build_mail_provider(&cfg)
         .map_err(|e| format!("Inisialisasi provider email gagal: {}", e))?;
     tracing::info!(
@@ -514,11 +635,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Background job: periksa dan ubah status voucher yang lewat jam berlaku (16:00 WIB) menjadi expired setiap 60 detik
     let expire_pool = pool.clone();
+    let expire_demo_mode = cfg.demo_mode;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             interval.tick().await;
-            if let Ok(count) = db::auto_expire_vouchers(&expire_pool).await {
+            if let Ok(count) =
+                db::auto_expire_vouchers_with_mode(&expire_pool, expire_demo_mode).await
+            {
                 if count > 0 {
                     tracing::info!("Auto-expired {} voucher(s) melewati jam berlaku", count);
                 }
@@ -967,6 +1091,7 @@ mod tests {
             trust_proxy: false,
             allow_password_login: true,
             voucher_auto_issue_enabled: false,
+            demo_mode: false,
             simpeg_base_url: "http://127.0.0.1:5000".to_string(),
             simpeg_api_key: String::new(),
             simpeg_enabled: false,

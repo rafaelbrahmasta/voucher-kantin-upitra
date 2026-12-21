@@ -821,7 +821,7 @@ pub fn parse_strict_date(date_str: &str) -> Result<chrono::NaiveDate, ClaimError
     let parts: Vec<&str> = date_str.split('-').collect();
     if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
         return Err(ClaimError::InvalidDate(
-            "Format tanggal tidak valid. Gunakan format persis YYYY-MM-DD (contoh: 2026-01-05)."
+            "Format tanggal tidak valid. Gunakan format persis YYYY-MM-DD (mis. 2026-01-05)."
                 .to_string(),
         ));
     }
@@ -849,7 +849,7 @@ pub fn parse_strict_month(month_str: &str) -> Result<chrono::NaiveDate, ClaimErr
         || !parts[1].bytes().all(|b| b.is_ascii_digit())
     {
         return Err(ClaimError::InvalidDate(
-            "Format bulan tidak valid. Gunakan format persis YYYY-MM (contoh: 2026-10)."
+            "Format bulan tidak valid. Gunakan format persis YYYY-MM (mis. 2026-10)."
                 .to_string(),
         ));
     }
@@ -901,6 +901,18 @@ pub async fn claim_payout_with_ip(
     now_wib: chrono::DateTime<chrono::FixedOffset>,
     client_ip: Option<&str>,
 ) -> Result<ClaimResult, ClaimError> {
+    claim_payout_with_mode(pool, tenant_id, claim_date, user_id, now_wib, client_ip, false).await
+}
+
+pub async fn claim_payout_with_mode(
+    pool: &sqlx::PgPool,
+    tenant_id: i64,
+    claim_date: chrono::NaiveDate,
+    user_id: i64,
+    now_wib: chrono::DateTime<chrono::FixedOffset>,
+    client_ip: Option<&str>,
+    bypass_cutoff: bool,
+) -> Result<ClaimResult, ClaimError> {
     claim_payout_internal(
         pool,
         tenant_id,
@@ -909,6 +921,7 @@ pub async fn claim_payout_with_ip(
         user_id,
         now_wib,
         client_ip,
+        bypass_cutoff,
     )
     .await
 }
@@ -932,6 +945,19 @@ pub async fn claim_payout_dates_with_ip(
     user_id: i64,
     now_wib: chrono::DateTime<chrono::FixedOffset>,
     client_ip: Option<&str>,
+) -> Result<ClaimResult, ClaimError> {
+    claim_payout_dates_with_mode(pool, tenant_id, dates, user_id, now_wib, client_ip, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn claim_payout_dates_with_mode(
+    pool: &sqlx::PgPool,
+    tenant_id: i64,
+    dates: &[chrono::NaiveDate],
+    user_id: i64,
+    now_wib: chrono::DateTime<chrono::FixedOffset>,
+    client_ip: Option<&str>,
+    bypass_cutoff: bool,
 ) -> Result<ClaimResult, ClaimError> {
     if dates.is_empty() {
         return Err(ClaimError::InvalidDate(
@@ -964,10 +990,10 @@ pub async fn claim_payout_dates_with_ip(
         if *d > today_wib {
             return Err(ClaimError::FutureDate);
         }
-        if *d == today_wib && now_wib.time() < closing_time {
+        if !bypass_cutoff && *d == today_wib && now_wib.time() < closing_time {
             return Err(ClaimError::BeforeCutoff);
         }
-        if matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+        if !bypass_cutoff && matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
             return Err(ClaimError::InvalidDate(format!(
                 "Tanggal {} bukan hari kerja (akhir pekan).",
                 d
@@ -975,18 +1001,20 @@ pub async fn claim_payout_dates_with_ip(
         }
     }
 
-    let holiday_date: Option<chrono::NaiveDate> = sqlx::query_scalar(
-        "SELECT date FROM holidays WHERE date = ANY($1) ORDER BY date ASC LIMIT 1",
-    )
-    .bind(&sorted)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| ClaimError::DbError(format!("Gagal memeriksa hari libur: {}", e)))?;
-    if let Some(h) = holiday_date {
-        return Err(ClaimError::InvalidDate(format!(
-            "Tanggal {} adalah hari libur sehingga tidak dapat dicairkan.",
-            h
-        )));
+    if !bypass_cutoff {
+        let holiday_date: Option<chrono::NaiveDate> = sqlx::query_scalar(
+            "SELECT date FROM holidays WHERE date = ANY($1) ORDER BY date ASC LIMIT 1",
+        )
+        .bind(&sorted)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| ClaimError::DbError(format!("Gagal memeriksa hari libur: {}", e)))?;
+        if let Some(h) = holiday_date {
+            return Err(ClaimError::InvalidDate(format!(
+                "Tanggal {} adalah hari libur sehingga tidak dapat dicairkan.",
+                h
+            )));
+        }
     }
 
     claim_payout_internal(
@@ -997,10 +1025,12 @@ pub async fn claim_payout_dates_with_ip(
         user_id,
         now_wib,
         client_ip,
+        bypass_cutoff,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn claim_payout_internal(
     pool: &sqlx::PgPool,
     tenant_id: i64,
@@ -1009,6 +1039,7 @@ async fn claim_payout_internal(
     user_id: i64,
     now_wib: chrono::DateTime<chrono::FixedOffset>,
     client_ip: Option<&str>,
+    bypass_cutoff: bool,
 ) -> Result<ClaimResult, ClaimError> {
     use sqlx::Row;
 
@@ -1018,7 +1049,7 @@ async fn claim_payout_internal(
         if *d > today_wib {
             return Err(ClaimError::FutureDate);
         }
-        if *d == today_wib && now_wib.time() < closing_time {
+        if !bypass_cutoff && *d == today_wib && now_wib.time() < closing_time {
             return Err(ClaimError::BeforeCutoff);
         }
     }
@@ -1467,13 +1498,14 @@ pub async fn handle_finance_payout_claim(
     // C1: Panggil fungsi inti klaim pencairan (audit ditulis di dalam transaksi yang sama)
     let res = match payload.dates {
         None => {
-            claim_payout_with_ip(
+            claim_payout_with_mode(
                 &state.pool,
                 payload.tenant_id,
                 claim_date,
                 current_user_id,
                 now_wib,
                 Some(&client_ip),
+                state.config.demo_mode,
             )
             .await
         }
@@ -1483,13 +1515,14 @@ pub async fn handle_finance_payout_claim(
                 let parsed = parse_strict_date(raw).map_err(|e| e.to_status_and_json())?;
                 parsed_dates.push(parsed);
             }
-            claim_payout_dates_with_ip(
+            claim_payout_dates_with_mode(
                 &state.pool,
                 payload.tenant_id,
                 &parsed_dates,
                 current_user_id,
                 now_wib,
                 Some(&client_ip),
+                state.config.demo_mode,
             )
             .await
         }
@@ -2751,6 +2784,821 @@ pub async fn handle_finance_payout_cancel(
         "cancelledReason": reason,
         "releasedSettlements": released_settlement_ids.len(),
     })))
+}
+
+// ── Rincian Transaksi per Stan & Buku Besar Keuangan ──────────────
+
+#[derive(serde::Deserialize)]
+pub struct FinancePeriodQuery {
+    pub mode: Option<String>,
+    pub dari: Option<String>,
+    pub sampai: Option<String>,
+    pub tanggal: Option<String>,
+    pub tenant: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+fn resolve_finance_period(
+    query: &FinancePeriodQuery,
+    today_wib: chrono::NaiveDate,
+) -> Result<(String, chrono::NaiveDate, chrono::NaiveDate), (StatusCode, Json<serde_json::Value>)> {
+    let mode = query
+        .mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "day".to_string());
+
+    let anchor = match query
+        .tanggal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => parse_strict_date(raw).map_err(|e| e.to_status_and_json())?,
+        None => today_wib,
+    };
+
+    match mode.as_str() {
+        "day" => Ok(("day".to_string(), anchor, anchor)),
+        "week" => {
+            let days_from_mon = anchor.weekday().num_days_from_monday() as i64;
+            let start = anchor - chrono::Duration::days(days_from_mon);
+            let end = start + chrono::Duration::days(6);
+            Ok(("week".to_string(), start, end))
+        }
+        "month" => {
+            let start = chrono::NaiveDate::from_ymd_opt(anchor.year(), anchor.month(), 1)
+                .expect("awal bulan valid");
+            let next = next_month_start(start);
+            let end = next.pred_opt().expect("akhir bulan valid");
+            Ok(("month".to_string(), start, end))
+        }
+        "range" => {
+            let start = match query
+                .dari
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => parse_strict_date(raw).map_err(|e| e.to_status_and_json())?,
+                None => anchor,
+            };
+            let end = match query
+                .sampai
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => parse_strict_date(raw).map_err(|e| e.to_status_and_json())?,
+                None => start,
+            };
+            if start > end {
+                return Err(bad_request(
+                    "Tanggal 'dari' tidak boleh lebih besar dari tanggal 'sampai'.",
+                ));
+            }
+            Ok(("range".to_string(), start, end))
+        }
+        _ => Err(bad_request(
+            "Parameter 'mode' tidak valid. Pilihan: day, week, month, atau range.",
+        )),
+    }
+}
+
+/// GET /api/finance/tenant-breakdown?mode=day|week|month|range&tanggal=...&dari=...&sampai=...
+pub async fn handle_finance_tenant_breakdown(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    Query(query): Query<FinancePeriodQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use sqlx::Row;
+
+    if finance_session_identity(&state, &jar).is_none() {
+        return Err(unauthorized(
+            "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa.",
+        ));
+    }
+
+    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+    let today_wib = chrono::Utc::now().with_timezone(&wib).date_naive();
+    let (mode, start_date, end_date) = resolve_finance_period(&query, today_wib)?;
+
+    let sql = r#"
+        WITH v_agg AS (
+            SELECT v.used_by_tenant_id AS tenant_id,
+                   COUNT(*) FILTER (WHERE v.status = 'used')::bigint AS voucher_count,
+                   COALESCE(SUM(v.amount) FILTER (WHERE v.status = 'used'), 0)::bigint AS gross_amount,
+                   COALESCE(SUM(v.amount) FILTER (
+                       WHERE v.status = 'used' AND p.status IN ('confirmed', 'transferred')
+                   ), 0)::bigint AS paid_amount,
+                   COALESCE(SUM(v.amount) FILTER (
+                       WHERE v.status = 'used' AND p.status = 'pending'
+                   ), 0)::bigint AS pending_amount,
+                   COALESCE(SUM(v.amount) FILTER (
+                       WHERE v.status = 'used'
+                         AND (s.id IS NULL OR (s.status = 'ready' AND s.payout_id IS NULL))
+                   ), 0)::bigint AS ready_amount
+            FROM vouchers v
+            LEFT JOIN settlements s
+                ON s.id = v.settlement_id
+                OR (v.settlement_id IS NULL AND s.tenant_id = v.used_by_tenant_id AND s.business_date = v.voucher_date)
+            LEFT JOIN payouts p ON p.id = s.payout_id
+            WHERE v.used_by_tenant_id IS NOT NULL
+              AND v.voucher_date BETWEEN $1 AND $2
+              AND v.status = 'used'
+            GROUP BY v.used_by_tenant_id
+        ),
+        adj_agg AS (
+            SELECT p.tenant_id,
+                   COALESCE(SUM(p.adjustment_amount), 0)::bigint AS adjustment_amount
+            FROM payouts p
+            WHERE p.status IN ('confirmed', 'transferred')
+              AND EXISTS (
+                  SELECT 1 FROM settlements s
+                  WHERE s.payout_id = p.id
+                    AND s.business_date BETWEEN $1 AND $2
+              )
+            GROUP BY p.tenant_id
+        )
+        SELECT t.id,
+               t.name,
+               COALESCE(t.stall_location, '') AS stall,
+               t.is_active,
+               t.bank_change_pending,
+               COALESCE(va.voucher_count, 0)::bigint AS voucher_count,
+               COALESCE(va.gross_amount, 0)::bigint AS gross_amount,
+               COALESCE(aa.adjustment_amount, 0)::bigint AS adjustment_amount,
+               COALESCE(va.paid_amount, 0)::bigint AS paid_amount,
+               COALESCE(va.pending_amount, 0)::bigint AS pending_amount,
+               COALESCE(va.ready_amount, 0)::bigint AS ready_amount
+        FROM tenants t
+        LEFT JOIN v_agg va ON va.tenant_id = t.id
+        LEFT JOIN adj_agg aa ON aa.tenant_id = t.id
+        WHERE ($3::bigint IS NULL OR t.id = $3)
+        ORDER BY COALESCE(va.gross_amount, 0) DESC, t.name ASC
+    "#;
+
+    let rows = sqlx::query(sql)
+        .bind(start_date)
+        .bind(end_date)
+        .bind(query.tenant)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?;
+
+    let mut tot_vouchers = 0i64;
+    let mut tot_gross = 0i64;
+    let mut tot_adj = 0i64;
+    let mut tot_ready = 0i64;
+    let mut tot_paid = 0i64;
+    let mut tot_pending = 0i64;
+
+    let tenants: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            let voucher_count: i64 = r.get("voucher_count");
+            let gross_amount: i64 = r.get("gross_amount");
+            let adjustment_amount: i64 = r.get("adjustment_amount");
+            let paid_amount: i64 = r.get("paid_amount");
+            let pending_amount: i64 = r.get("pending_amount");
+            let ready_amount: i64 = r.get("ready_amount");
+            let unclaimed_amount = (gross_amount - paid_amount - pending_amount).max(0);
+            let net_amount = gross_amount + adjustment_amount;
+
+            tot_vouchers += voucher_count;
+            tot_gross += gross_amount;
+            tot_adj += adjustment_amount;
+            tot_ready += ready_amount;
+            tot_paid += paid_amount;
+            tot_pending += pending_amount;
+
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "name": r.get::<String, _>("name"),
+                "stall": r.get::<String, _>("stall"),
+                "active": r.get::<bool, _>("is_active"),
+                "bankChangePending": r.get::<bool, _>("bank_change_pending"),
+                "voucherCount": voucher_count,
+                "grossAmount": gross_amount,
+                "adjustmentAmount": adjustment_amount,
+                "netAmount": net_amount,
+                "readyAmount": ready_amount,
+                "paidAmount": paid_amount,
+                "pendingAmount": pending_amount,
+                "unclaimedAmount": unclaimed_amount,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "mode": mode,
+        "dari": start_date.format("%Y-%m-%d").to_string(),
+        "sampai": end_date.format("%Y-%m-%d").to_string(),
+        "totals": {
+            "voucherCount": tot_vouchers,
+            "grossAmount": tot_gross,
+            "adjustmentAmount": tot_adj,
+            "netAmount": tot_gross + tot_adj,
+            "readyAmount": tot_ready,
+            "paidAmount": tot_paid,
+            "pendingAmount": tot_pending,
+            "unclaimedAmount": (tot_gross - tot_paid - tot_pending).max(0),
+        },
+        "tenants": tenants,
+    })))
+}
+
+fn ledger_action_label(action: &str) -> &'static str {
+    match action {
+        "PAYOUT_CLAIM" => "Pengajuan pencairan",
+        "PAYOUT_CONFIRM" => "Konfirmasi diterima",
+        "PAYOUT_DISPUTE" => "Sanggahan pencairan",
+        "PAYOUT_CANCEL_MANUAL" => "Batal manual",
+        "PAYOUT_CANCEL_STALE" => "Batal otomatis (15 mnt)",
+        "PAYOUT_ADJUST" => "Koreksi / potongan",
+        "TENANT_BANK_VERIFIED" => "Verifikasi rekening",
+        "TENANT_BANK_UPDATE" => "Ubah rekening",
+        "FINANCE_CSV_EXPORT" => "Ekspor CSV",
+        "CASH_REPORT_DOWNLOAD" => "Unduh laporan kas PDF",
+        "MONTHLY_REPORT_DOWNLOAD" => "Unduh rekap XLSX",
+        _ => "Aktivitas keuangan",
+    }
+}
+
+/// GET /api/finance/ledger?mode=day|week|month|range&tanggal=...&dari=...&sampai=...&tenant=...
+pub async fn handle_finance_ledger(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    Query(query): Query<FinancePeriodQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use sqlx::Row;
+
+    if finance_session_identity(&state, &jar).is_none() {
+        return Err(unauthorized(
+            "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa.",
+        ));
+    }
+
+    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+    let today_wib = chrono::Utc::now().with_timezone(&wib).date_naive();
+    let (mode, start_date, end_date) = resolve_finance_period(&query, today_wib)?;
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+
+    let sql = r#"
+        SELECT a.id,
+               a.created_at,
+               a.action,
+               a.detail,
+               a.reason,
+               u.display_name AS officer_name,
+               t.name AS tenant_name
+        FROM audit_log a
+        LEFT JOIN users u ON u.id = a.user_id
+        LEFT JOIN tenants t
+            ON a.detail ? 'tenant_id'
+           AND (a.detail->>'tenant_id') ~ '^[0-9]+$'
+           AND t.id = (a.detail->>'tenant_id')::bigint
+        WHERE a.action IN (
+            'PAYOUT_CLAIM', 'PAYOUT_CONFIRM', 'PAYOUT_DISPUTE',
+            'PAYOUT_CANCEL_MANUAL', 'PAYOUT_CANCEL_STALE', 'PAYOUT_ADJUST',
+            'TENANT_BANK_VERIFIED', 'TENANT_BANK_UPDATE',
+            'FINANCE_CSV_EXPORT', 'CASH_REPORT_DOWNLOAD', 'MONTHLY_REPORT_DOWNLOAD'
+        )
+          AND (a.created_at AT TIME ZONE 'Asia/Jakarta')::date BETWEEN $1 AND $2
+          AND (
+              $3::bigint IS NULL
+              OR (a.detail ? 'tenant_id' AND (a.detail->>'tenant_id') ~ '^[0-9]+$' AND (a.detail->>'tenant_id')::bigint = $3)
+          )
+        ORDER BY a.created_at DESC, a.id DESC
+        LIMIT $4
+    "#;
+
+    let rows = sqlx::query(sql)
+        .bind(start_date)
+        .bind(end_date)
+        .bind(query.tenant)
+        .bind(limit)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?;
+
+    let entries: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            let created_at: chrono::DateTime<chrono::Utc> = r.get("created_at");
+            let action: String = r.get("action");
+            let detail: serde_json::Value = r.get("detail");
+            let reason: Option<String> = r.get("reason");
+            let officer: Option<String> = r.get("officer_name");
+            let tenant_name: Option<String> = r.get("tenant_name");
+            let receipt_no = detail
+                .get("receipt_no")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let amount = detail
+                .get("total_amount")
+                .or_else(|| detail.get("amount"))
+                .or_else(|| detail.get("adjustment_amount_delta"))
+                .and_then(|v| v.as_i64());
+
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "timestamp": created_at.with_timezone(&wib).to_rfc3339(),
+                "action": action,
+                "label": ledger_action_label(&action),
+                "receiptNo": receipt_no,
+                "tenantName": tenant_name,
+                "amount": amount,
+                "officer": officer.unwrap_or_else(|| "Sistem".to_string()),
+                "note": reason.unwrap_or_default(),
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "mode": mode,
+        "dari": start_date.format("%Y-%m-%d").to_string(),
+        "sampai": end_date.format("%Y-%m-%d").to_string(),
+        "total": entries.len(),
+        "entries": entries,
+    })))
+}
+
+// ── Dashboard Stats Real Biro Keuangan (Bagian 1) ─────────────────
+
+fn fin_pct_change(current: i64, previous: i64) -> Option<f64> {
+    if previous <= 0 {
+        return None;
+    }
+    let pct = ((current - previous) as f64 / previous as f64) * 100.0;
+    Some((pct * 10.0).round() / 10.0)
+}
+
+fn fin_weekday_short(wd: chrono::Weekday) -> &'static str {
+    use chrono::Weekday::*;
+    match wd {
+        Mon => "Sen",
+        Tue => "Sel",
+        Wed => "Rab",
+        Thu => "Kam",
+        Fri => "Jum",
+        Sat => "Sab",
+        Sun => "Min",
+    }
+}
+
+/// GET /api/finance/dashboard/stats?tanggal=YYYY-MM-DD
+/// Menyediakan grafik 7 hari kerja terakhir, riwayat pencairan terbaru, dan delta persen REAL dari database.
+pub async fn handle_finance_dashboard_stats(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DateQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use sqlx::Row;
+
+    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+    let today_wib = chrono::Utc::now().with_timezone(&wib).date_naive();
+    let target_date = match query
+        .tanggal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => parse_strict_date(raw).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Format tanggal harus YYYY-MM-DD." })),
+            )
+        })?,
+        None => today_wib,
+    };
+
+    let earliest_scan = target_date - chrono::Duration::days(45);
+    let holidays: Vec<chrono::NaiveDate> =
+        sqlx::query_scalar("SELECT date FROM holidays WHERE date >= $1 AND date <= $2")
+            .bind(earliest_scan)
+            .bind(target_date)
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default();
+
+    // Kumpulkan 7 hari kerja terakhir sampai target_date
+    let mut workdays_7 = Vec::with_capacity(7);
+    let mut cursor = target_date;
+    let mut guard = 0;
+    while workdays_7.len() < 7 && guard < 40 {
+        guard += 1;
+        let is_weekend = matches!(
+            cursor.weekday(),
+            chrono::Weekday::Sat | chrono::Weekday::Sun
+        );
+        if !is_weekend && !holidays.contains(&cursor) {
+            workdays_7.push(cursor);
+        }
+        cursor -= chrono::Duration::days(1);
+    }
+    workdays_7.reverse();
+
+    let min_day = workdays_7.first().copied().unwrap_or(target_date);
+
+    // Ambil total paid per tanggal bisnis (payout confirmed/transferred)
+    let paid_rows = sqlx::query(
+        r#"
+        SELECT s.business_date, COALESCE(SUM(s.total_amount), 0)::bigint AS paid_amount
+        FROM settlements s
+        JOIN payouts p ON p.id = s.payout_id
+        WHERE p.status IN ('confirmed', 'transferred')
+          AND s.business_date >= $1
+          AND s.business_date <= $2
+        GROUP BY s.business_date
+        "#,
+    )
+    .bind(min_day)
+    .bind(target_date)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let mut paid_map: std::collections::HashMap<chrono::NaiveDate, i64> =
+        std::collections::HashMap::new();
+    for r in &paid_rows {
+        paid_map.insert(r.get("business_date"), r.get("paid_amount"));
+    }
+
+    // Ambil total belum diambil per tanggal bisnis (settlement ready tanpa payout, atau voucher used belum disettle)
+    let unclaimed_rows = sqlx::query(
+        r#"
+        SELECT d, COALESCE(SUM(amt), 0)::bigint AS unclaimed_amount
+        FROM (
+            SELECT s.business_date AS d, s.total_amount::bigint AS amt
+            FROM settlements s
+            WHERE s.status = 'ready'
+              AND s.payout_id IS NULL
+              AND s.business_date >= $1
+              AND s.business_date <= $2
+            UNION ALL
+            SELECT v.voucher_date AS d, v.amount::bigint AS amt
+            FROM vouchers v
+            WHERE v.status = 'used'
+              AND v.settlement_id IS NULL
+              AND v.voucher_date >= $1
+              AND v.voucher_date <= $2
+        ) x
+        GROUP BY d
+        "#,
+    )
+    .bind(min_day)
+    .bind(target_date)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let mut unclaimed_map: std::collections::HashMap<chrono::NaiveDate, i64> =
+        std::collections::HashMap::new();
+    for r in &unclaimed_rows {
+        unclaimed_map.insert(r.get("d"), r.get("unclaimed_amount"));
+    }
+
+    let payouts_7d: Vec<serde_json::Value> = workdays_7
+        .iter()
+        .map(|d| {
+            let label = format!("{} {}", fin_weekday_short(d.weekday()), d.day());
+            serde_json::json!({
+                "date": d.format("%Y-%m-%d").to_string(),
+                "label": label,
+                "seriesA": paid_map.get(d).copied().unwrap_or(0),
+                "seriesB": unclaimed_map.get(d).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+
+    // Perbandingan 7 hari terakhir vs 7 hari sebelumnya
+    let d_curr_start = target_date - chrono::Duration::days(6);
+    let d_prev_end = d_curr_start - chrono::Duration::days(1);
+    let d_prev_start = d_prev_end - chrono::Duration::days(6);
+
+    let delta_row = sqlx::query(
+        r#"
+        SELECT
+            COALESCE(SUM(CASE WHEN (COALESCE(p.confirmed_at, p.tenant_confirmed_at, p.created_at) AT TIME ZONE 'Asia/Jakarta')::date BETWEEN $1 AND $2 AND p.status IN ('confirmed', 'transferred') THEN (p.amount + p.adjustment_amount)::bigint ELSE 0 END), 0)::bigint AS paid_curr,
+            COALESCE(SUM(CASE WHEN (COALESCE(p.confirmed_at, p.tenant_confirmed_at, p.created_at) AT TIME ZONE 'Asia/Jakarta')::date BETWEEN $3 AND $4 AND p.status IN ('confirmed', 'transferred') THEN (p.amount + p.adjustment_amount)::bigint ELSE 0 END), 0)::bigint AS paid_prev,
+            COALESCE(SUM(CASE WHEN (p.created_at AT TIME ZONE 'Asia/Jakarta')::date BETWEEN $1 AND $2 AND p.status = 'pending' THEN p.amount::bigint ELSE 0 END), 0)::bigint AS pend_curr,
+            COALESCE(SUM(CASE WHEN (p.created_at AT TIME ZONE 'Asia/Jakarta')::date BETWEEN $3 AND $4 AND p.status = 'pending' THEN p.amount::bigint ELSE 0 END), 0)::bigint AS pend_prev
+        FROM payouts p
+        "#,
+    )
+    .bind(d_curr_start)
+    .bind(target_date)
+    .bind(d_prev_start)
+    .bind(d_prev_end)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    let v_delta_row = sqlx::query(
+        r#"
+        SELECT
+            COUNT(*) FILTER (WHERE voucher_date BETWEEN $1 AND $2 AND status = 'used')::bigint AS used_curr,
+            COUNT(*) FILTER (WHERE voucher_date BETWEEN $3 AND $4 AND status = 'used')::bigint AS used_prev
+        FROM vouchers
+        "#,
+    )
+    .bind(d_curr_start)
+    .bind(target_date)
+    .bind(d_prev_start)
+    .bind(d_prev_end)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    let u_delta_row = sqlx::query(
+        r#"
+        SELECT
+            COALESCE(SUM(CASE WHEN business_date BETWEEN $1 AND $2 THEN total_amount::bigint ELSE 0 END), 0)::bigint AS unc_curr,
+            COALESCE(SUM(CASE WHEN business_date BETWEEN $3 AND $4 THEN total_amount::bigint ELSE 0 END), 0)::bigint AS unc_prev
+        FROM settlements
+        WHERE status = 'ready' AND payout_id IS NULL
+        "#,
+    )
+    .bind(d_curr_start)
+    .bind(target_date)
+    .bind(d_prev_start)
+    .bind(d_prev_end)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    // Pencairan terbaru (6 baris nyata terakhir dari tabel payouts)
+    let recent_rows = sqlx::query(
+        r#"
+        SELECT
+            p.id,
+            p.receipt_no,
+            t.name AS tenant_name,
+            p.status::text AS status,
+            (p.amount + p.adjustment_amount)::bigint AS total,
+            COALESCE(u.display_name, 'Biro Keuangan') AS officer,
+            (SELECT MIN(s.business_date)::text FROM settlements s WHERE s.payout_id = p.id) AS min_date,
+            (SELECT MAX(s.business_date)::text FROM settlements s WHERE s.payout_id = p.id) AS max_date
+        FROM payouts p
+        JOIN tenants t ON t.id = p.tenant_id
+        LEFT JOIN users u ON u.id = p.created_by
+        ORDER BY p.created_at DESC, p.id DESC
+        LIMIT 6
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    let recent_payouts: Vec<serde_json::Value> = recent_rows
+        .iter()
+        .map(|r| {
+            let min_d: Option<String> = r.get("min_date");
+            let max_d: Option<String> = r.get("max_date");
+            let covered = match (min_d, max_d) {
+                (Some(a), Some(b)) if a == b => a,
+                (Some(a), Some(b)) => format!("{} – {}", a, b),
+                _ => "—".to_string(),
+            };
+            let receipt: Option<String> = r.get("receipt_no");
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "receiptNo": receipt.unwrap_or_else(|| "—".to_string()),
+                "tenantName": r.get::<String, _>("tenant_name"),
+                "coveredDates": covered,
+                "officer": r.get::<String, _>("officer"),
+                "status": r.get::<String, _>("status"),
+                "total": r.get::<i64, _>("total"),
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "date": target_date.format("%Y-%m-%d").to_string(),
+        "payouts7d": payouts_7d,
+        "deltas": {
+            "outToday": fin_pct_change(delta_row.get("paid_curr"), delta_row.get("paid_prev")),
+            "pendingConfirm": fin_pct_change(delta_row.get("pend_curr"), delta_row.get("pend_prev")),
+            "unclaimed": fin_pct_change(u_delta_row.get("unc_curr"), u_delta_row.get("unc_prev")),
+            "usedToday": fin_pct_change(v_delta_row.get("used_curr"), v_delta_row.get("used_prev")),
+        },
+        "recentPayouts": recent_payouts,
+    })))
+}
+
+// ── Manajemen Akun Finance (Bagian 6 — HANYA role 'finance') ──────
+
+#[derive(serde::Deserialize)]
+pub struct FinanceAccountCreateRequest {
+    pub username: String,
+    pub display_name: String,
+    pub password: String,
+    #[serde(default = "default_true_fin_acc")]
+    pub is_active: bool,
+}
+
+fn default_true_fin_acc() -> bool {
+    true
+}
+
+#[derive(serde::Deserialize)]
+pub struct FinanceAccountUpdateRequest {
+    pub display_name: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub is_active: Option<bool>,
+}
+
+fn validate_fin_username(raw: &str) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    let trimmed = raw.trim().to_lowercase();
+    if trimmed.len() < 3 || trimmed.len() > 64 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Username harus 3–64 karakter." })),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == '@')
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Username hanya boleh berisi huruf, angka, titik, garis bawah, strip, atau '@'."
+            })),
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub async fn handle_finance_accounts_list(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let accounts = crate::db::list_portal_accounts(&state.pool, &["finance"])
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(serde_json::json!({ "accounts": accounts })))
+}
+
+pub async fn handle_finance_account_create(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(payload): Json<FinanceAccountCreateRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let Some(actor_id) =
+        crate::routes::auth::get_strict_finance_user_id(&jar, &state.config.qr_key)
+    else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Hanya akun Biro Keuangan yang dapat mengelola akun ini." })),
+        ));
+    };
+
+    let username = validate_fin_username(&payload.username)?;
+    let display_name = payload.display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 150 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Nama tampilan wajib diisi (maks 150 karakter)." })),
+        ));
+    }
+    if payload.password.chars().count() < 8 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Password minimal 8 karakter." })),
+        ));
+    }
+
+    let password_hash = crate::crypto::hash_password(&payload.password).map_err(|e| {
+        tracing::error!("Gagal hash password akun finance baru: {}", e);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Gagal memproses kata sandi." })),
+        )
+    })?;
+
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let account = crate::db::create_portal_account(
+        &state.pool,
+        "finance",
+        &username,
+        display_name,
+        &password_hash,
+        payload.is_active,
+        actor_id,
+        Some(&ip),
+    )
+    .await
+    .map_err(|(code, msg)| {
+        let st = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (st, Json(serde_json::json!({ "error": msg })))
+    })?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "ok": true, "account": account })),
+    ))
+}
+
+pub async fn handle_finance_account_update(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(id): Path<i64>,
+    Json(payload): Json<FinanceAccountUpdateRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(actor_id) =
+        crate::routes::auth::get_strict_finance_user_id(&jar, &state.config.qr_key)
+    else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Hanya akun Biro Keuangan yang dapat mengelola akun ini." })),
+        ));
+    };
+
+    let display_name = payload.display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 150 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Nama tampilan wajib diisi (maks 150 karakter)." })),
+        ));
+    }
+
+    let pw_hash = match payload.password.as_deref().filter(|s| !s.is_empty()) {
+        Some(pw) if pw.chars().count() < 8 => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Password baru minimal 8 karakter." })),
+            ));
+        }
+        Some(pw) => Some(crate::crypto::hash_password(pw).map_err(|e| {
+            tracing::error!("Gagal hash password reset akun finance id={}: {}", id, e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Gagal memproses kata sandi." })),
+            )
+        })?),
+        None => None,
+    };
+
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let account = crate::db::update_portal_account(
+        &state.pool,
+        id,
+        &["finance"],
+        display_name,
+        Some("finance"),
+        pw_hash.as_deref(),
+        payload.is_active,
+        actor_id,
+        Some(&ip),
+    )
+    .await
+    .map_err(|(code, msg)| {
+        let st = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (st, Json(serde_json::json!({ "error": msg })))
+    })?;
+
+    Ok(Json(serde_json::json!({ "ok": true, "account": account })))
+}
+
+pub async fn handle_finance_account_delete(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(actor_id) =
+        crate::routes::auth::get_strict_finance_user_id(&jar, &state.config.qr_key)
+    else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Hanya akun Biro Keuangan yang dapat mengelola akun ini." })),
+        ));
+    };
+
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let account = crate::db::deactivate_portal_account(
+        &state.pool,
+        id,
+        &["finance"],
+        actor_id,
+        Some(&ip),
+    )
+    .await
+    .map_err(|(code, msg)| {
+        let st = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (st, Json(serde_json::json!({ "error": msg })))
+    })?;
+
+    Ok(Json(serde_json::json!({ "ok": true, "account": account })))
 }
 
 #[cfg(test)]

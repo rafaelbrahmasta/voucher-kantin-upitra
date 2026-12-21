@@ -5,12 +5,17 @@ import {
   ChevronLeft,
   ChevronRight,
   FileDown,
+  CheckCircle2,
+  XCircle,
+  Clock,
+  Store,
 } from 'lucide-react'
 import { useLocation } from 'react-router-dom'
 import { api } from '../../services/api'
 import { handleUnauthorizedResponse } from '../../services/authSession'
 import { FinanceTransactionSummary, Transaction } from '../../types'
-import { Card, Badge, PageHeader } from '../../components/ui'
+import { Card, PageHeader } from '../../components/ui'
+import { StatusPill } from '../../components/ui/StatusPill'
 
 const WIB_TZ = 'Asia/Jakarta'
 
@@ -453,7 +458,12 @@ export default function AdminTransactionsPage() {
                   const timeWib = tx.TimeWib || formatWibTime(tx.At)
                   const payoutState = tx.PayoutStatus || 'unpaid'
                   return (
-                    <tr key={tx.ID ?? idx} className="hover:bg-subtle/80 transition-colors">
+                    <tr
+                      key={tx.ID ?? idx}
+                      className={`hover:bg-accent-soft/50 transition-colors ${
+                        idx % 2 === 1 ? 'bg-frame-bg/45' : 'bg-surface'
+                      }`}
+                    >
                       <td className="py-3.5 px-4 font-mono text-ink-secondary whitespace-nowrap">
                         <div className="text-ink font-medium">
                           {tx.DateWib
@@ -472,7 +482,7 @@ export default function AdminTransactionsPage() {
                       <td className="py-3.5 px-4 text-ink-secondary">{tx.Unit || '-'}</td>
 
                       <td className="py-3.5 px-4">
-                        <Badge tone="blue">{tx.Tenant}</Badge>
+                        <StatusPill label={tx.Tenant} variant="blue" icon={Store} />
                       </td>
 
                       <td className="py-3.5 px-4 text-ink-secondary">
@@ -481,16 +491,16 @@ export default function AdminTransactionsPage() {
 
                       <td className="py-3.5 px-4">
                         {tx.Voided ? (
-                          <div className="flex flex-col gap-1">
-                            <Badge tone="rose">Dibatalkan</Badge>
+                          <div className="flex flex-col gap-1 items-start">
+                            <StatusPill label="Dibatalkan" variant="bad" icon={XCircle} />
                             {tx.VoidReason && (
-                              <span className="text-[10px] text-rose-700 max-w-[200px] whitespace-normal">
+                              <span className="text-[10px] text-bad-text max-w-[200px] whitespace-normal">
                                 {tx.VoidReason}
                               </span>
                             )}
                           </div>
                         ) : (
-                          <Badge tone="emerald">Terpakai</Badge>
+                          <StatusPill label="Terpakai" variant="good" icon={CheckCircle2} />
                         )}
                       </td>
 
@@ -504,11 +514,11 @@ export default function AdminTransactionsPage() {
 
                       <td className="py-3.5 px-4 text-right whitespace-nowrap">
                         {tx.Voided ? (
-                          <Badge tone="rose" className="line-through font-mono">
+                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-bad-soft text-bad-text text-[11px] font-semibold font-mono line-through tabular-nums">
                             {formatRupiah(tx.Amount)}
-                          </Badge>
+                          </span>
                         ) : (
-                          <span className="font-mono text-emerald-700 font-bold text-sm tabular-nums">
+                          <span className="font-mono text-good-text font-bold text-sm tabular-nums">
                             {formatRupiah(tx.Amount)}
                           </span>
                         )}
@@ -517,7 +527,7 @@ export default function AdminTransactionsPage() {
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         {payoutState === 'paid' ? (
                           <div className="flex flex-col gap-1 items-start">
-                            <Badge tone="emerald">Dicairkan</Badge>
+                            <StatusPill label="Dicairkan" variant="good" icon={CheckCircle2} />
                             {tx.ReceiptNo && (
                               <span className="text-[10px] font-mono text-ink-muted">
                                 {tx.ReceiptNo}
@@ -525,9 +535,9 @@ export default function AdminTransactionsPage() {
                             )}
                           </div>
                         ) : payoutState === 'pending' ? (
-                          <Badge tone="amber">Menunggu konfirmasi</Badge>
+                          <StatusPill label="Menunggu konfirmasi" variant="cyan" icon={Clock} />
                         ) : (
-                          <Badge tone="slate">Belum diambil</Badge>
+                          <StatusPill label="Belum diambil" variant="warning" icon={Clock} />
                         )}
                       </td>
 

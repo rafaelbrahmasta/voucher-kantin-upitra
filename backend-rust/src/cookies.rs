@@ -12,6 +12,7 @@ use time::Duration;
 use crate::config::Config;
 
 pub const TENANT_COOKIE: &str = "tenant_sess";
+pub const DEVICE_COOKIE: &str = "device_sess";
 
 pub fn parse_same_site(val: &str) -> SameSite {
     if val.eq_ignore_ascii_case("lax") {
@@ -52,6 +53,26 @@ pub fn build_tenant_session_cookie<'c>(config: &Config, token: String) -> Cookie
 /// browser benar-benar menghapusnya.
 pub fn clear_tenant_session_cookie<'c>(config: &Config) -> Cookie<'c> {
     Cookie::build((TENANT_COOKIE, ""))
+        .path("/")
+        .http_only(true)
+        .max_age(Duration::seconds(-1))
+        .same_site(tenant_cookie_same_site(config))
+        .secure(tenant_cookie_secure(config))
+        .build()
+}
+
+pub fn build_device_session_cookie<'c>(config: &Config, token: String) -> Cookie<'c> {
+    Cookie::build((DEVICE_COOKIE, token))
+        .path("/")
+        .http_only(true)
+        .max_age(Duration::days(30))
+        .same_site(tenant_cookie_same_site(config))
+        .secure(tenant_cookie_secure(config))
+        .build()
+}
+
+pub fn clear_device_session_cookie<'c>(config: &Config) -> Cookie<'c> {
+    Cookie::build((DEVICE_COOKIE, ""))
         .path("/")
         .http_only(true)
         .max_age(Duration::seconds(-1))

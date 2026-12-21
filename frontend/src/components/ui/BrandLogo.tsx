@@ -74,13 +74,13 @@ export function BrandLogo({
         aria-label="Canteen UPITRA"
         className={`shrink-0 select-none ${dim.className} ${className}`}
       >
-        <rect x="2" y="2" width="36" height="36" rx="10" fill="#2563EB" />
+        <rect x="2" y="2" width="36" height="36" rx="10" fill="#4688BD" />
         <path
           d="M11 20a9 9 0 0 0 18 0H11Z"
           fill="#FFFFFF"
         />
-        <rect x="13" y="29.5" width="14" height="2.5" rx="1.25" fill="#F59E0B" />
-        <circle cx="20" cy="13" r="3.2" fill="#F59E0B" />
+        <rect x="13" y="29.5" width="14" height="2.5" rx="1.25" fill="#FFA500" />
+        <circle cx="20" cy="13" r="3.2" fill="#FFA500" />
       </svg>
     )
   }

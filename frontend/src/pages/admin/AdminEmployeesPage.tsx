@@ -20,7 +20,6 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  ShieldAlert,
   Users,
   X,
 } from 'lucide-react'
@@ -366,7 +365,7 @@ export default function AdminEmployeesPage() {
       )}
 
       {/* KPI Stat Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <StatCard
           highlighted
           label="Total Pegawai"
@@ -377,9 +376,9 @@ export default function AdminEmployeesPage() {
           footerText={`${summary?.per_kategori.dosen_tetap ?? 0} tetap · ${summary?.per_kategori.dosen_tidak_tetap ?? 0} DTT · ${summary?.per_kategori.tendik ?? 0} tendik`}
         />
         <StatCard
-          label="Pegawai Aktif"
-          value={summary?.aktif ?? '—'}
-          unit="orang"
+          label="Pegawai Aktif di UPITRA"
+          value={summary ? `${summary.aktif}` : '—'}
+          unit="orang aktif"
           badge={
             summary
               ? {
@@ -391,20 +390,6 @@ export default function AdminEmployeesPage() {
           icon={CheckCircle2}
           iconTone="emerald"
           footerText={`${summary?.dosen_aktif ?? 0} dosen aktif · ${summary?.tendik_aktif ?? 0} tendik aktif`}
-        />
-        <StatCard
-          label="Perlu Tinjauan"
-          value={summary?.perlu_tinjauan ?? '—'}
-          unit="record"
-          badge={
-            summary && summary.perlu_tinjauan > 0
-              ? { text: 'Cek Manual', tone: 'amber' }
-              : { text: 'Bersih', tone: 'emerald' }
-          }
-          icon={ShieldAlert}
-          iconTone="amber"
-          footerText="Klik untuk filter perlu tinjauan"
-          footerTo="/admin/pegawai?perlu_tinjauan=true"
         />
         <StatCard
           label="Pinjam NIDN"

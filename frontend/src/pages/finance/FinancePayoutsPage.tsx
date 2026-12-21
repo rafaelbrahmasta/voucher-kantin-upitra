@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { useOutletContext } from 'react-router-dom'
+import { useOutletContext, useSearchParams } from 'react-router-dom'
 import {
   HandCoins,
   Calendar,
@@ -15,11 +15,22 @@ import {
   Landmark,
   AlertTriangle,
   History,
+  Copy,
+  FileDown,
+  ShieldCheck,
 } from 'lucide-react'
 import { api } from '../../services/api'
 import { isSessionUnauthorized } from '../../services/authSession'
-import { FinanceTenantDetailData, FinanceTenantPayoutHistoryItem } from '../../types'
-import { Card, Badge, StatCard, PageHeader } from '../../components/ui'
+import {
+  FinanceLedgerResponse,
+  FinanceTenantBreakdownResponse,
+  FinanceTenantDetailData,
+  FinanceTenantPayoutHistoryItem,
+} from '../../types'
+import { Card, Badge, PageHeader } from '../../components/ui'
+import { KpiCard } from '../../components/ui/KpiCard'
+import { StatusPill } from '../../components/ui/StatusPill'
+import type { FinanceOutletContext } from './FinanceLayout'
 
 // Helper tanggal & jam zona waktu WIB (Asia/Jakarta, UTC+7) (B4)
 const getWibDateStr = () => {
@@ -100,14 +111,28 @@ const historyStatusTone = (
 }
 
 export default function FinancePayoutsPage() {
-  const { role } = useOutletContext<{ role?: 'admin' | 'finance' | 'tenant' | '' }>() || {}
+  const outletCtx = useOutletContext<FinanceOutletContext>() || {}
+  const role = outletCtx.role
+  const demoMode = Boolean(outletCtx.demoMode)
   const isAdmin = role === 'admin'
+  const [searchParams] = useSearchParams()
+  const [activeTab, setActiveTab] = useState<'payouts' | 'breakdown' | 'ledger'>('payouts')
   const [data, setData] = useState<any>(null)
   const [loading, setLoading] = useState(true)
   const [date, setDate] = useState(() => getWibDateStr())
   const [claimingId, setClaimingId] = useState<number | null>(null)
   const [downloadingId, setDownloadingId] = useState<number | null>(null)
+  const [verifyingBankId, setVerifyingBankId] = useState<number | null>(null)
   const [successToast, setSuccessToast] = useState('')
+
+  // State Rincian per Stan & Log Keuangan / Buku Besar
+  const [periodMode, setPeriodMode] = useState<'day' | 'week' | 'month' | 'range'>('month')
+  const [rangeStart, setRangeStart] = useState(() => getWibDateStr())
+  const [rangeEnd, setRangeEnd] = useState(() => getWibDateStr())
+  const [breakdownData, setBreakdownData] = useState<FinanceTenantBreakdownResponse | null>(null)
+  const [breakdownLoading, setBreakdownLoading] = useState(false)
+  const [ledgerData, setLedgerData] = useState<FinanceLedgerResponse | null>(null)
+  const [ledgerLoading, setLedgerLoading] = useState(false)
 
   // Panel rincian per stan
   const [selectedTenantId, setSelectedTenantId] = useState<number | null>(null)
@@ -226,9 +251,153 @@ export default function FinancePayoutsPage() {
     setSelectedDates([])
   }
 
+  useEffect(() => {
+    const qTenant = Number(searchParams.get('tenant'))
+    if (qTenant > 0 && !Number.isNaN(qTenant)) {
+      selectTenant(qTenant)
+    }
+  }, [searchParams])
+
+  const loadBreakdownAndLedger = async () => {
+    const params =
+      periodMode === 'range'
+        ? { mode: periodMode, dari: rangeStart, sampai: rangeEnd }
+        : { mode: periodMode, tanggal: date }
+    if (activeTab === 'breakdown') {
+      try {
+        setBreakdownLoading(true)
+        const res = await api.finance.getTenantBreakdown(params)
+        setBreakdownData(res)
+      } catch (err) {
+        console.error('Failed to load breakdown', err)
+      } finally {
+        setBreakdownLoading(false)
+      }
+    } else if (activeTab === 'ledger') {
+      try {
+        setLedgerLoading(true)
+        const res = await api.finance.getLedger(params)
+        setLedgerData(res)
+      } catch (err) {
+        console.error('Failed to load ledger', err)
+      } finally {
+        setLedgerLoading(false)
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (activeTab !== 'payouts') {
+      void loadBreakdownAndLedger()
+    }
+  }, [activeTab, periodMode, date, rangeStart, rangeEnd])
+
+  const handleVerifyBank = async (tenantId: number, tenantName: string) => {
+    if (!window.confirm(`Verifikasi dan setujui perubahan rekening bank stan "${tenantName}"?`)) return
+    try {
+      setVerifyingBankId(tenantId)
+      await api.finance.verifyBank(tenantId)
+      setSuccessToast(`Rekening "${tenantName}" telah diverifikasi`)
+      setTimeout(() => setSuccessToast(''), 3500)
+      await loadPayouts(date, true)
+      if (selectedTenantId === tenantId) {
+        await loadDetail(tenantId, date, { silent: true })
+      }
+    } catch (err: any) {
+      alert(err?.message || 'Gagal memverifikasi rekening.')
+    } finally {
+      setVerifyingBankId(null)
+    }
+  }
+
+  const handleCopySummary = () => {
+    if (!breakdownData) return
+    const lines = [
+      `Ringkasan Keuangan Canteen UPITRA (${breakdownData.dari} s/d ${breakdownData.sampai})`,
+      `Total Voucher Masuk: ${breakdownData.totals.voucherCount}`,
+      `Nominal Kotor: ${formatRupiah(breakdownData.totals.grossAmount)}`,
+      `Potongan / Koreksi: ${formatRupiah(breakdownData.totals.adjustmentAmount)}`,
+      `Siap Cair: ${formatRupiah(breakdownData.totals.readyAmount)}`,
+      `Sudah Dicairkan: ${formatRupiah(breakdownData.totals.paidAmount)}`,
+      `Menunggu Konfirmasi: ${formatRupiah(breakdownData.totals.pendingAmount)}`,
+      `Belum Diambil: ${formatRupiah(breakdownData.totals.unclaimedAmount)}`,
+      '--- Per Stan ---',
+      ...breakdownData.tenants.map(
+        (t) =>
+          `${t.name}: ${t.voucherCount} vcr | Kotor ${formatRupiah(t.grossAmount)} | Potongan ${formatRupiah(t.adjustmentAmount)} | Cair ${formatRupiah(t.paidAmount)} | Pending ${formatRupiah(t.pendingAmount)} | Belum ${formatRupiah(t.unclaimedAmount)}`
+      ),
+    ]
+    navigator.clipboard.writeText(lines.join('\n'))
+    setSuccessToast('Ringkasan keuangan berhasil disalin')
+    setTimeout(() => setSuccessToast(''), 3000)
+  }
+
+  const handleExportBreakdownCsv = () => {
+    if (!breakdownData) return
+    const esc = (s: string | number) => `"${String(s).replace(/"/g, '""')}"`
+    const header = [
+      'Stan',
+      'Lokasi',
+      'Voucher Masuk',
+      'Nominal Kotor (Rp)',
+      'Potongan/Koreksi (Rp)',
+      'Siap Cair (Rp)',
+      'Sudah Dicairkan (Rp)',
+      'Menunggu Konfirmasi (Rp)',
+      'Belum Diambil (Rp)',
+    ].join(',')
+    const rows = breakdownData.tenants.map((t) =>
+      [
+        esc(t.name),
+        esc(t.stall),
+        t.voucherCount,
+        t.grossAmount,
+        t.adjustmentAmount,
+        t.readyAmount,
+        t.paidAmount,
+        t.pendingAmount,
+        t.unclaimedAmount,
+      ].join(',')
+    )
+    const csv = '\uFEFF' + [header, ...rows].join('\r\n')
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `rincian-stan-${breakdownData.dari}-sd-${breakdownData.sampai}.csv`
+    link.click()
+    URL.revokeObjectURL(url)
+  }
+
+  const handleExportLedgerCsv = () => {
+    if (!ledgerData) return
+    const esc = (s: string | number | null | undefined) =>
+      `"${String(s ?? '').replace(/"/g, '""')}"`
+    const header = ['Waktu (WIB)', 'Aksi', 'No. Kuitansi', 'Stan', 'Nominal (Rp)', 'Petugas', 'Catatan'].join(',')
+    const rows = ledgerData.entries.map((e) =>
+      [
+        esc(formatDateTimeWib(e.timestamp)),
+        esc(e.label),
+        esc(e.receiptNo || '-'),
+        esc(e.tenantName || '-'),
+        e.amount ?? '',
+        esc(e.officer),
+        esc(e.note),
+      ].join(',')
+    )
+    const csv = '\uFEFF' + [header, ...rows].join('\r\n')
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `buku-besar-keuangan-${ledgerData.dari}-sd-${ledgerData.sampai}.csv`
+    link.click()
+    URL.revokeObjectURL(url)
+  }
+
   const detailTodayStr = detail?.date || date
   const detailIsToday = detailTodayStr === getWibDateStr()
-  const detailBeforeCutoff = detailIsToday && getWibHour() < 16
+  const detailBeforeCutoff = !demoMode && detailIsToday && getWibHour() < 16
 
   const toggleDate = (d: string) => {
     const isTodayCandidate = detail ? d === detail.date : false
@@ -340,7 +509,7 @@ export default function FinancePayoutsPage() {
   }
 
   const todayStr = getWibDateStr()
-  const isTodayBeforeClosing = date === todayStr && getWibHour() < 16
+  const isTodayBeforeClosing = !demoMode && date === todayStr && getWibHour() < 16
   const pendingRemaining = detail?.pending
     ? Math.max(
         0,
@@ -380,6 +549,300 @@ export default function FinancePayoutsPage() {
         </div>
       )}
 
+      {/* Sub-Navigasi Tab Finance */}
+      <div className="flex flex-wrap items-center gap-2">
+        {[
+          { id: 'payouts', label: 'Rekap pencairan' },
+          { id: 'breakdown', label: 'Rincian per stan' },
+          { id: 'ledger', label: 'Buku besar / log keuangan' },
+        ].map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setActiveTab(t.id as 'payouts' | 'breakdown' | 'ledger')}
+            className={`min-h-[40px] px-4 rounded-[12px] text-xs font-semibold border transition-colors cursor-pointer ${
+              activeTab === t.id
+                ? 'bg-[#FFA500] border-[#FFA500] text-[#1F2430]'
+                : 'bg-surface border-line text-muted hover:text-ink hover:bg-accent-soft'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {activeTab !== 'payouts' && (
+        <Card padding="sm" className="flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'day', label: 'Harian' },
+                { id: 'week', label: 'Mingguan' },
+                { id: 'month', label: 'Bulanan' },
+                { id: 'range', label: 'Rentang kustom' },
+              ] as const
+            ).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setPeriodMode(m.id)}
+                className={`min-h-[36px] px-3 rounded-[10px] font-semibold border cursor-pointer ${
+                  periodMode === m.id
+                    ? 'bg-accent-soft border-accent/50 text-accent-text'
+                    : 'bg-surface border-line text-muted hover:text-ink'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+
+            {periodMode === 'range' ? (
+              <div className="flex items-center gap-2 ml-1">
+                <input
+                  type="date"
+                  value={rangeStart}
+                  onChange={(e) => setRangeStart(e.target.value)}
+                  className="min-h-[36px] px-2.5 rounded-[10px] bg-frame-bg border border-line text-ink font-semibold"
+                />
+                <span className="text-muted">s/d</span>
+                <input
+                  type="date"
+                  value={rangeEnd}
+                  onChange={(e) => setRangeEnd(e.target.value)}
+                  className="min-h-[36px] px-2.5 rounded-[10px] bg-frame-bg border border-line text-ink font-semibold"
+                />
+              </div>
+            ) : (
+              <input
+                type="date"
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                aria-label="Tanggal acuan periode"
+                className="min-h-[36px] px-2.5 rounded-[10px] bg-frame-bg border border-line text-ink font-semibold ml-1"
+              />
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {activeTab === 'breakdown' && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleCopySummary}
+                  disabled={!breakdownData}
+                  className="min-h-[36px] px-3 rounded-[10px] bg-surface hover:bg-frame-bg border border-line text-ink font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Salin ringkasan</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportBreakdownCsv}
+                  disabled={!breakdownData}
+                  className="min-h-[36px] px-3 rounded-[10px] bg-[#FFA500] hover:bg-[#E69500] text-[#1F2430] font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                >
+                  <FileDown className="w-3.5 h-3.5" />
+                  <span>Export CSV</span>
+                </button>
+              </>
+            )}
+            {activeTab === 'ledger' && (
+              <button
+                type="button"
+                onClick={handleExportLedgerCsv}
+                disabled={!ledgerData}
+                className="min-h-[36px] px-3 rounded-[10px] bg-[#FFA500] hover:bg-[#E69500] text-[#1F2430] font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+              >
+                <FileDown className="w-3.5 h-3.5" />
+                <span>Export CSV</span>
+              </button>
+            )}
+          </div>
+        </Card>
+      )}
+
+      {activeTab === 'breakdown' && (
+        <div className="space-y-4">
+          {breakdownData && (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <KpiCard
+                label="Nominal kotor"
+                value={formatRupiah(breakdownData.totals.grossAmount)}
+                icon={Ticket}
+                iconClassName="bg-[#FFF4E0] text-[#B86E00]"
+                comparisonText={`${breakdownData.totals.voucherCount} voucher masuk`}
+              />
+              <KpiCard
+                label="Potongan / koreksi"
+                value={formatRupiah(breakdownData.totals.adjustmentAmount)}
+                icon={AlertTriangle}
+                iconClassName="bg-bad-soft text-bad-text"
+                comparisonText={`Periode ${breakdownData.dari} s/d ${breakdownData.sampai}`}
+              />
+              <KpiCard
+                label="Siap cair"
+                value={formatRupiah(breakdownData.totals.readyAmount)}
+                icon={Coins}
+                iconClassName="bg-cyan-soft text-cyan-text"
+                comparisonText="Belum diajukan pencairan"
+              />
+              <KpiCard
+                label="Sudah dicairkan"
+                value={formatRupiah(breakdownData.totals.paidAmount)}
+                icon={CheckCircle2}
+                iconClassName="bg-good-soft text-good-text"
+                comparisonText={`Pending: ${formatRupiah(breakdownData.totals.pendingAmount)}`}
+              />
+            </div>
+          )}
+
+          <Card padding="none" className="overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-surface-alt border-b border-line text-muted font-semibold uppercase tracking-wider text-[11px]">
+                    <th className="py-3.5 px-4">Stan</th>
+                    <th className="py-3.5 px-3 text-right">Voucher</th>
+                    <th className="py-3.5 px-3 text-right">Kotor</th>
+                    <th className="py-3.5 px-3 text-right">Potongan</th>
+                    <th className="py-3.5 px-3 text-right">Siap cair</th>
+                    <th className="py-3.5 px-3 text-right">Dicairkan</th>
+                    <th className="py-3.5 px-3 text-right">Menunggu</th>
+                    <th className="py-3.5 px-4 text-right">Belum diambil</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line/60">
+                  {breakdownLoading ? (
+                    <tr>
+                      <td colSpan={8} className="py-12 text-center text-muted">
+                        Memuat rincian transaksi per stan...
+                      </td>
+                    </tr>
+                  ) : !breakdownData || breakdownData.tenants.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-12 text-center text-muted">
+                        Belum ada data rincian pada periode ini.
+                      </td>
+                    </tr>
+                  ) : (
+                    breakdownData.tenants.map((t, idx) => (
+                      <tr
+                        key={t.id}
+                        className={idx % 2 === 1 ? 'bg-frame-bg/45' : 'bg-surface'}
+                      >
+                        <td className="py-3 px-4">
+                          <div className="font-semibold text-ink">{t.name}</div>
+                          <div className="text-[11px] text-muted">{t.stall || '-'}</div>
+                        </td>
+                        <td className="py-3 px-3 text-right tabular-nums font-semibold text-ink">
+                          {t.voucherCount}
+                        </td>
+                        <td className="py-3 px-3 text-right tabular-nums font-mono text-ink">
+                          {formatRupiah(t.grossAmount)}
+                        </td>
+                        <td className="py-3 px-3 text-right tabular-nums font-mono text-bad-text">
+                          {formatRupiah(t.adjustmentAmount)}
+                        </td>
+                        <td className="py-3 px-3 text-right tabular-nums font-mono text-cyan-text font-semibold">
+                          {formatRupiah(t.readyAmount)}
+                        </td>
+                        <td className="py-3 px-3 text-right tabular-nums font-mono text-good-text font-semibold">
+                          {formatRupiah(t.paidAmount)}
+                        </td>
+                        <td className="py-3 px-3 text-right tabular-nums font-mono text-warn-text">
+                          {formatRupiah(t.pendingAmount)}
+                        </td>
+                        <td className="py-3 px-4 text-right tabular-nums font-mono text-ink font-semibold">
+                          {formatRupiah(t.unclaimedAmount)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {activeTab === 'ledger' && (
+        <Card padding="none" className="overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-surface-alt border-b border-line text-muted font-semibold uppercase tracking-wider text-[11px]">
+                  <th className="py-3.5 px-4">Waktu (WIB)</th>
+                  <th className="py-3.5 px-3">Aktivitas</th>
+                  <th className="py-3.5 px-3">No. kuitansi</th>
+                  <th className="py-3.5 px-3">Stan</th>
+                  <th className="py-3.5 px-3 text-right">Nominal</th>
+                  <th className="py-3.5 px-3">Petugas</th>
+                  <th className="py-3.5 px-4">Catatan</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line/60">
+                {ledgerLoading ? (
+                  <tr>
+                    <td colSpan={7} className="py-12 text-center text-muted">
+                      Memuat buku besar keuangan...
+                    </td>
+                  </tr>
+                ) : !ledgerData || ledgerData.entries.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-12 text-center text-muted">
+                      Belum ada catatan aktivitas keuangan pada periode ini.
+                    </td>
+                  </tr>
+                ) : (
+                  ledgerData.entries.map((entry, idx) => (
+                    <tr
+                      key={entry.id}
+                      className={idx % 2 === 1 ? 'bg-frame-bg/45' : 'bg-surface'}
+                    >
+                      <td className="py-3 px-4 font-mono text-[11px] text-muted whitespace-nowrap">
+                        {formatDateTimeWib(entry.timestamp)}
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <StatusPill
+                          label={entry.label}
+                          variant={
+                            entry.action === 'PAYOUT_CONFIRM' ||
+                            entry.action === 'TENANT_BANK_VERIFIED'
+                              ? 'good'
+                              : entry.action === 'PAYOUT_DISPUTE' ||
+                                  entry.action === 'PAYOUT_ADJUST'
+                                ? 'bad'
+                                : entry.action === 'PAYOUT_CLAIM'
+                                  ? 'cyan'
+                                  : 'neutral'
+                          }
+                        />
+                      </td>
+                      <td className="py-3 px-3 font-mono text-[11px] text-ink whitespace-nowrap">
+                        {entry.receiptNo || '-'}
+                      </td>
+                      <td className="py-3 px-3 font-medium text-ink whitespace-nowrap">
+                        {entry.tenantName || '-'}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono font-semibold text-ink tabular-nums whitespace-nowrap">
+                        {entry.amount !== null ? formatRupiah(entry.amount) : '-'}
+                      </td>
+                      <td className="py-3 px-3 text-muted whitespace-nowrap">{entry.officer}</td>
+                      <td className="py-3 px-4 text-muted max-w-[260px] whitespace-normal">
+                        {entry.note || '-'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+
+      {activeTab === 'payouts' && (
+        <>
+
       {/* Header Bar */}
       <PageHeader
         periodLabel={data?.dateLabel || date}
@@ -412,32 +875,29 @@ export default function FinancePayoutsPage() {
 
       {/* Summary KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <StatCard
-          highlighted
-          label="Total Voucher Diklaim"
-          value={data?.totalCount || 0}
+        <KpiCard
+          label="Total voucher diklaim"
+          value={(data?.totalCount || 0).toLocaleString('id-ID')}
           unit="lembar"
           icon={Ticket}
-          iconTone="blue"
-          footerText="Voucher tervalidasi kasir"
+          iconClassName="bg-[#EAF2F8] text-[#4688BD]"
+          comparisonText="Voucher tervalidasi kasir"
         />
 
-        <StatCard
-          label="Total Dana Subsidi"
+        <KpiCard
+          label="Total dana subsidi"
           value={formatRupiah(data?.totalAmount || 0)}
           icon={Coins}
-          iconTone="amber"
-          valueClassName="text-amber-700 font-mono text-2xl sm:text-[26px]"
-          footerText="Nominal transfer ke mitra"
+          iconClassName="bg-[#FFF4E0] text-[#B86E00]"
+          comparisonText="Nominal pencairan ke mitra"
         />
 
-        <StatCard
-          label="Tanggal Operasional"
+        <KpiCard
+          label="Tanggal operasional"
           value={data?.dateLabel || date}
           icon={Calendar}
-          iconTone="emerald"
-          valueClassName="text-ink text-xl sm:text-2xl"
-          footerText={isTodayBeforeClosing ? 'Cut-off pukul 16:00 WIB' : 'Siap dicairkan'}
+          iconClassName="bg-good-soft text-good-text"
+          comparisonText={isTodayBeforeClosing ? 'Cut-off pukul 16:00 WIB' : 'Siap dicairkan'}
         />
       </div>
 
@@ -473,15 +933,19 @@ export default function FinancePayoutsPage() {
                   </td>
                 </tr>
               ) : (
-                data.payouts.map((item: any) => {
+                data.payouts.map((item: any, idx: number) => {
                   const payoutStatus: 'pending' | 'transferred' | 'cancelled' | 'disputed' | null =
                     item.payoutStatus ?? (item.transferred ? 'transferred' : null)
                   return (
                     <tr
                       key={item.id}
                       onClick={() => selectTenant(item.id)}
-                      className={`hover:bg-subtle/80 transition-colors cursor-pointer ${
-                        selectedTenantId === item.id ? 'bg-brand-blue/5' : ''
+                      className={`hover:bg-accent-soft/55 transition-colors cursor-pointer ${
+                        selectedTenantId === item.id
+                          ? 'bg-accent-soft/75'
+                          : idx % 2 === 1
+                            ? 'bg-frame-bg/45'
+                            : 'bg-surface'
                       }`}
                     >
                       <td className="py-3.5 px-4">
@@ -499,12 +963,35 @@ export default function FinancePayoutsPage() {
                       </td>
 
                       <td className="py-3.5 px-4 text-ink-secondary">
-                        <div className="flex items-center gap-1.5 font-mono text-[11px]">
-                          <CreditCard className="w-3.5 h-3.5 text-brand-blue shrink-0" strokeWidth={1.5} />
-                          <span>
-                            <strong className="text-ink">{item.bankName}</strong>{' '}
-                            {item.bankAccount || '-'}
-                          </span>
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                            <CreditCard className="w-3.5 h-3.5 text-brand-blue shrink-0" strokeWidth={1.5} />
+                            <span>
+                              <strong className="text-ink">{item.bankName}</strong>{' '}
+                              {item.bankAccount || '-'}
+                            </span>
+                          </div>
+                          {item.bankChangePending && (
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <StatusPill label="Rekening baru" variant="warning" icon={AlertTriangle} />
+                              {!isAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    handleVerifyBank(item.id, item.name)
+                                  }}
+                                  disabled={verifyingBankId === item.id}
+                                  className="min-h-[28px] px-2 rounded-lg bg-good-soft hover:bg-[#CDEEDB] text-good-text text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <ShieldCheck className="w-3 h-3" />
+                                  <span>
+                                    {verifyingBankId === item.id ? 'Memproses...' : 'Verifikasi'}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </td>
 
@@ -527,10 +1014,7 @@ export default function FinancePayoutsPage() {
                           <span className="text-ink-muted italic text-[11px]">Nihil</span>
                         ) : payoutStatus === 'transferred' ? (
                           <div className="inline-flex flex-col items-end gap-1">
-                            <Badge tone="emerald">
-                              <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.5} />
-                              <span>Kas Dicairkan</span>
-                            </Badge>
+                            <StatusPill label="Kas dicairkan" variant="good" icon={CheckCircle2} />
                             {item.receiptNo && (
                               <span className="text-[10px] font-mono text-ink-muted">
                                 {item.receiptNo}
@@ -545,22 +1029,20 @@ export default function FinancePayoutsPage() {
                                 }}
                                 disabled={downloadingId === item.payoutId}
                                 title="Unduh kuitansi PDF pencairan"
-                                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-brand-blue hover:opacity-90 text-white font-semibold text-[11px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#4688BD] hover:bg-[#366E9B] text-white font-semibold text-[11px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                               >
                                 <Download className="w-3.5 h-3.5" strokeWidth={1.5} />
                                 <span>
                                   {downloadingId === item.payoutId
                                     ? 'Mengunduh...'
-                                    : 'Unduh Kuitansi'}
+                                    : 'Unduh kuitansi'}
                                 </span>
                               </button>
                             )}
                           </div>
                         ) : payoutStatus === 'pending' ? (
                           <div className="inline-flex flex-col items-end gap-1">
-                            <Badge tone="amber" dot>
-                              <span>Menunggu konfirmasi tenant</span>
-                            </Badge>
+                            <StatusPill label="Menunggu konfirmasi" variant="cyan" icon={Clock} />
                             {item.receiptNo && (
                               <span className="text-[10px] font-mono text-ink-muted">
                                 {item.receiptNo}
@@ -570,12 +1052,12 @@ export default function FinancePayoutsPage() {
                         ) : (
                           <div className="inline-flex flex-col items-end gap-1.5">
                             {payoutStatus === 'disputed' && (
-                              <Badge
-                                tone="rose"
+                              <StatusPill
+                                label="Disanggah tenant"
+                                variant="bad"
+                                icon={AlertTriangle}
                                 title={item.disputeReason || 'Disanggah tenant'}
-                              >
-                                <span>Disanggah tenant</span>
-                              </Badge>
+                              />
                             )}
                             {payoutStatus === 'disputed' && item.disputeReason && (
                               <span className="text-[10px] text-rose-700 max-w-[220px] whitespace-normal text-right">
@@ -583,12 +1065,11 @@ export default function FinancePayoutsPage() {
                               </span>
                             )}
                             {payoutStatus === 'cancelled' && (
-                              <Badge
-                                tone="slate"
+                              <StatusPill
+                                label="Dibatalkan (lewat 15 mnt)"
+                                variant="neutral"
                                 title={item.cancelledReason || 'Payout sebelumnya dibatalkan'}
-                              >
-                                <span>Dibatalkan (lewat 15 mnt)</span>
-                              </Badge>
+                              />
                             )}
                             {isAdmin ? (
                               <span className="text-[11px] text-ink-muted italic text-right">
@@ -607,15 +1088,15 @@ export default function FinancePayoutsPage() {
                                     ? 'Pencairan hari ini baru dibuka setelah pukul 16:00 WIB'
                                     : 'Cairkan kas stan'
                                 }
-                                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-brand-gold hover:bg-brand-gold-hover text-white font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#FFA500] hover:bg-[#E69500] text-[#1F2430] font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                               >
                                 {claimingId === item.id
                                   ? 'Memproses...'
                                   : isTodayBeforeClosing
                                     ? 'Tunggu 16:00 WIB'
                                     : payoutStatus === 'disputed' || payoutStatus === 'cancelled'
-                                      ? 'Cairkan Ulang'
-                                      : 'Cairkan Kas'}
+                                      ? 'Cairkan ulang'
+                                      : 'Cairkan kas'}
                               </button>
                             )}
                           </div>
@@ -832,7 +1313,7 @@ export default function FinancePayoutsPage() {
                         selectedDates.length > 31 ||
                         !!detail.pending
                       }
-                      className="min-h-[40px] px-4 py-2 rounded-xl bg-brand-gold hover:bg-brand-gold-hover text-white font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#FFA500] hover:bg-[#E69500] text-[#1F2430] font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                     >
                       {claimingMulti
                         ? 'Memproses...'
@@ -921,6 +1402,8 @@ export default function FinancePayoutsPage() {
             </>
           ) : null}
         </Card>
+      )}
+        </>
       )}
     </div>
   )

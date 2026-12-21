@@ -1,112 +1,99 @@
 import React, { useEffect, useState } from 'react'
-import {
-  Coins,
-  Wallet,
-  TrendingUp,
-  Clock,
-  Calendar,
-  RefreshCw,
-  Store,
-  Receipt,
-  ArrowUpRight,
-  HandCoins,
-  FileDown,
-  CheckCircle2,
-  AlertCircle,
-  Check,
-} from 'lucide-react'
 import { Link } from 'react-router-dom'
+import {
+  Wallet,
+  Clock,
+  HandCoins,
+  Ticket,
+  Calendar,
+  FileDown,
+  AlertCircle,
+  CheckCircle2,
+  XCircle,
+  AlertTriangle,
+  ChevronRight,
+  RefreshCw,
+} from 'lucide-react'
 import { api } from '../../services/api'
 import { handleUnauthorizedResponse, isSessionUnauthorized } from '../../services/authSession'
-import {
-  Card,
-  Badge,
-  StatCard,
-  ProgressList,
-  PageHeader,
-} from '../../components/ui'
+import { KpiCard } from '../../components/ui/KpiCard'
+import { StatusPill, StatusPillVariant } from '../../components/ui/StatusPill'
+import { GroupedBarChart, DonutChart } from '../../components/charts'
+import { FinanceDashboardStats } from '../../types'
 
-// Format tanggal Indonesia
-const formatTanggalIndo = (d: Date) => {
-  const hari = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu']
-  const bulan = [
-    'Januari',
-    'Februari',
-    'Maret',
-    'April',
-    'Mei',
-    'Juni',
-    'Juli',
-    'Agustus',
-    'September',
-    'Oktober',
-    'November',
-    'Desember',
-  ]
-  return `${hari[d.getDay()]}, ${d.getDate()} ${bulan[d.getMonth()]} ${d.getFullYear()}`
-}
+const getWibDateStr = () =>
+  new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date())
 
-const getWibDateStr = () => {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date())
-}
+const formatRupiah = (val: number) =>
+  new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    maximumFractionDigits: 0,
+  }).format(val || 0)
 
-const isWibAfter16 = () => {
-  const hour = parseInt(
-    new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Jakarta',
-      hour: '2-digit',
-      hour12: false,
-    }).format(new Date()),
-    10
-  )
-  return hour >= 16
+function payoutPill(status: string): {
+  label: string
+  variant: StatusPillVariant
+  icon: typeof CheckCircle2
+} {
+  switch (status) {
+    case 'transferred':
+    case 'confirmed':
+      return { label: 'Lunas', variant: 'good', icon: CheckCircle2 }
+    case 'pending':
+      return { label: 'Menunggu konfirmasi', variant: 'cyan', icon: Clock }
+    case 'disputed':
+      return { label: 'Disanggah', variant: 'bad', icon: AlertTriangle }
+    case 'cancelled':
+      return { label: 'Dibatalkan', variant: 'neutral', icon: XCircle }
+    default:
+      return { label: 'Belum diambil', variant: 'warning', icon: Clock }
+  }
 }
 
 export default function FinanceDashboard() {
-  const [data, setData] = useState<any>(null)
+  const [summary, setSummary] = useState<any>(null)
+  const [payoutsData, setPayoutsData] = useState<any>(null)
+  const [stats, setStats] = useState<FinanceDashboardStats | null>(null)
   const [loading, setLoading] = useState(true)
-  const [isSyncing, setIsSyncing] = useState(false)
+  const [syncing, setSyncing] = useState(false)
   const [date, setDate] = useState(() => getWibDateStr())
   const [exporting, setExporting] = useState(false)
-  const [lastUpdated, setLastUpdated] = useState<string>('')
   const [errorMessage, setErrorMessage] = useState('')
 
-  const loadSummary = async (selectedDate: string, silent = false) => {
+  const loadData = async (selectedDate: string, silent = false) => {
     try {
       if (!silent) setLoading(true)
-      setIsSyncing(true)
-      const res = await api.finance.getSummary(selectedDate)
-      setData(res)
+      setSyncing(true)
+      const [sumRes, payRes, statsRes] = await Promise.all([
+        api.finance.getSummary(selectedDate),
+        api.finance.getPayouts(selectedDate).catch(() => null),
+        api.finance.getDashboardStats(selectedDate).catch(() => null),
+      ])
+      setSummary(sumRes)
+      if (payRes) setPayoutsData(payRes)
+      if (statsRes) setStats(statsRes)
       setErrorMessage('')
-      setLastUpdated(
-        new Date().toLocaleTimeString('id-ID', {
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          timeZone: 'Asia/Jakarta',
-        }) + ' WIB'
-      )
     } catch (err: any) {
-      if (!silent) setErrorMessage(err.message || 'Gagal memuat data keuangan')
+      if (!silent) setErrorMessage(err.message || 'Gagal memuat data keuangan.')
     } finally {
       if (!silent) setLoading(false)
-      setIsSyncing(false)
+      setSyncing(false)
     }
   }
 
   useEffect(() => {
-    loadSummary(date)
+    loadData(date)
   }, [date])
 
   useEffect(() => {
-    const isToday = date === getWibDateStr()
-    if (!isToday) return
+    if (date !== getWibDateStr()) return
     const interval = setInterval(() => {
       if (isSessionUnauthorized()) {
         clearInterval(interval)
         return
       }
-      loadSummary(date, true)
+      loadData(date, true)
     }, 5000)
     return () => clearInterval(interval)
   }, [date])
@@ -128,421 +115,369 @@ export default function FinanceDashboard() {
       link.download = `rekap-voucher-${date}.csv`
       link.click()
       URL.revokeObjectURL(link.href)
-    } catch (err) {
+    } catch {
       alert('Gagal mengunduh file rekap. Silakan coba lagi.')
     } finally {
       setExporting(false)
     }
   }
 
-  const formatRupiah = (val: number) =>
-    new Intl.NumberFormat('id-ID', {
-      style: 'currency',
-      currency: 'IDR',
-      maximumFractionDigits: 0,
-    }).format(val || 0)
+  const payoutItems: any[] = payoutsData?.payouts || []
+  const usedCountToday = summary?.sum?.Used || 0
 
-  const parseTransactionTime = (tx: any) => {
-    if (tx.TimeStr && tx.TimeStr !== '-') return `${tx.TimeStr} WIB`
-    if (tx.At) {
-      try {
-        const d = new Date(tx.At)
-        if (!isNaN(d.getTime()))
-          return `${d.toLocaleTimeString('id-ID', {
-            hour: '2-digit',
-            minute: '2-digit',
-            timeZone: 'Asia/Jakarta',
-          })} WIB`
-      } catch (e) {}
+  let paidAmount = 0
+  let pendingAmount = 0
+  let unclaimedAmount = 0
+  let paidCountStalls = 0
+  let pendingCountStalls = 0
+  let unclaimedCountStalls = 0
+
+  payoutItems.forEach((p) => {
+    const amt = p.amount || 0
+    if (amt <= 0) return
+    const status = p.payoutStatus ?? (p.transferred ? 'transferred' : null)
+    if (status === 'transferred' || status === 'confirmed') {
+      paidAmount += amt
+      paidCountStalls += 1
+    } else if (status === 'pending') {
+      pendingAmount += amt
+      pendingCountStalls += 1
+    } else {
+      unclaimedAmount += amt
+      unclaimedCountStalls += 1
     }
-    return '-'
+  })
+
+  // Jika belum ada payout hari ini, tampilkan anggaran terpakai sebagai belum diambil
+  if (payoutItems.length === 0 && (summary?.budgetUsed || 0) > 0) {
+    unclaimedAmount = summary.budgetUsed
   }
 
-  const totalIssued = data?.sum?.Issued || 0
-  const totalUsed = data?.sum?.Used || 0
-  const totalUnused =
-    data?.unused !== undefined ? data.unused : Math.max(0, totalIssued - totalUsed)
-  const remainingBudget = totalUnused * 5000
-  const usedBudget = data?.budgetUsed || totalUsed * 5000
-  const issuedBudget = data?.budgetIssued || totalIssued * 5000
+  const topBills = [...payoutItems]
+    .filter((p) => (p.amount || 0) > 0)
+    .sort((a, b) => (b.amount || 0) - (a.amount || 0))
+    .slice(0, 4)
 
-  const today = new Date()
-  const maxTenantCount = data?.tenants?.length
-    ? Math.max(...data.tenants.map((t: any) => t.Count || 0), 1)
-    : 1
+  const recentRows = stats?.recentPayouts || []
+  const payouts7d = stats?.payouts7d || []
 
-  const tenantProgressItems = (data?.tenants || []).map((t: any, idx: number) => ({
-    label: t.Name,
-    valueText: formatRupiah(t.Amount),
-    secondaryText: `(${t.Count} voucher)`,
-    percent: Math.round(((t.Count || 0) / maxTenantCount) * 100),
-    barColorClass: ['bg-brand-blue', 'bg-brand-indigo', 'bg-brand-emerald', 'bg-blue-500'][
-      idx % 4
-    ],
-  }))
+  // Donut 1: Status tagihan
+  const statusDonutData = [
+    { label: 'Lunas', value: paidAmount, color: '#1F9D6B' },
+    { label: 'Menunggu konfirmasi', value: pendingAmount, color: '#FFA500' },
+    { label: 'Belum diambil', value: unclaimedAmount, color: '#4688BD' },
+  ]
+
+  // Donut 2: Porsi per stan
+  const palette = ['#FFA500', '#4688BD', '#83D7EA', '#1F9D6B']
+  const tenantsLive: Array<{ Name: string; Amount: number }> = summary?.tenants || []
+  const shareDonutData = tenantsLive
+    .filter((t) => t.Amount > 0)
+    .slice(0, 4)
+    .map((t, idx) => ({
+      label: t.Name,
+      value: t.Amount,
+      color: palette[idx % palette.length],
+    }))
 
   return (
-    <div className="space-y-6">
-      {/* ── Hero Card ── */}
-      <PageHeader
-        dateLabel={formatTanggalIndo(today)}
-        periodLabel={date === getWibDateStr() ? 'Live Sync Real-Time' : `Periode ${date}`}
-        periodTone={date === getWibDateStr() ? 'emerald' : 'blue'}
-        title="Audit Realisasi Anggaran"
-        subtitle="Monitoring pemotongan kuota voucher dan audit kewajiban pencairan dana kasir mitra stan UPITRA."
-        actions={
-          <>
-            <div className="min-h-[40px] flex items-center gap-2 bg-subtle border border-line px-3 py-2 rounded-xl">
-              <Calendar className="w-4 h-4 text-brand-blue shrink-0" strokeWidth={1.5} />
-              <input
-                type="date"
-                value={date}
-                onChange={(e) => setDate(e.target.value)}
-                aria-label="Pilih tanggal laporan"
-                className="bg-transparent text-xs text-ink font-semibold focus:outline-none cursor-pointer"
-              />
-            </div>
+    <div className="space-y-5">
+      {/* Toolbar tanggal & aksi */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-ink">
+            Ringkasan kas
+          </h2>
+          <p className="text-xs text-muted mt-0.5">
+            Pantau uang keluar harian, tagihan menunggu konfirmasi, dan pencairan belum diambil.
+          </p>
+        </div>
 
-            <button
-              type="button"
-              onClick={() => loadSummary(date)}
-              disabled={loading}
-              aria-label="Muat ulang laporan"
-              title={`Refresh (Terakhir: ${lastUpdated || '-'})`}
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-slate-50 text-ink-secondary hover:text-brand-blue rounded-xl border border-line transition-colors cursor-pointer"
-            >
-              <RefreshCw
-                className={`w-4 h-4 ${loading || isSyncing ? 'animate-spin text-brand-blue' : ''}`}
-                strokeWidth={1.5}
-              />
-            </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="min-h-[40px] flex items-center gap-2 bg-surface border border-line px-3 rounded-[12px] shadow-xs">
+            <Calendar className="w-4 h-4 text-[#B86E00] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+            <input
+              type="date"
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              aria-label="Pilih tanggal ringkasan kas"
+              className="bg-transparent text-xs font-semibold text-ink focus:outline-none cursor-pointer"
+            />
+          </div>
 
-            <Link
-              to="/finance/pencairan"
-              className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 bg-brand-gold hover:bg-brand-gold-hover text-white text-xs font-semibold rounded-xl shadow-card transition-colors"
-            >
-              <HandCoins className="w-4 h-4" strokeWidth={1.5} />
-              <span>Rekap Pencairan</span>
-            </Link>
+          <button
+            type="button"
+            onClick={() => loadData(date)}
+            aria-label="Muat ulang ringkasan kas"
+            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-[12px] bg-surface hover:bg-accent-soft border border-line text-muted hover:text-ink transition-colors cursor-pointer"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading || syncing ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+          </button>
 
-            <button
-              type="button"
-              onClick={handleExport}
-              disabled={exporting}
-              className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 bg-brand-blue hover:bg-brand-blue-hover disabled:opacity-60 text-white text-xs font-semibold rounded-xl shadow-card transition-colors cursor-pointer"
-            >
-              <FileDown className="w-4 h-4" strokeWidth={1.5} />
-              <span>{exporting ? 'Mengunduh...' : 'Export Excel'}</span>
-            </button>
-          </>
-        }
-      />
+          <button
+            type="button"
+            onClick={handleExport}
+            disabled={exporting}
+            className="min-h-[40px] px-4 rounded-[12px] bg-[#FFA500] hover:bg-[#E69500] text-[#1F2430] text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60 cursor-pointer"
+          >
+            <FileDown className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+            <span>{exporting ? 'Mengunduh...' : 'Ekspor CSV'}</span>
+          </button>
+        </div>
+      </div>
 
-      {/* Error */}
       {errorMessage && (
-        <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 flex items-center justify-between text-xs shadow-card">
+        <div className="p-4 rounded-[16px] bg-bad-soft border border-bad/25 text-bad-text flex items-center justify-between gap-3 text-xs">
           <div className="flex items-center gap-2.5">
-            <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" strokeWidth={1.5} />
+            <AlertCircle className="w-5 h-5 shrink-0" aria-hidden="true" />
             <span className="font-semibold">{errorMessage}</span>
           </div>
           <button
             type="button"
-            onClick={() => loadSummary(date)}
-            className="min-h-[36px] px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-semibold cursor-pointer"
+            onClick={() => loadData(date)}
+            className="min-h-[36px] px-3 rounded-[10px] bg-bad text-white font-semibold cursor-pointer"
           >
-            Coba Lagi
+            Coba lagi
           </button>
         </div>
       )}
 
-      {/* ── 4 KPI Stat Cards ── */}
+      {/* Baris 1: 4 Kartu KPI */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        <StatCard
-          highlighted
-          label="Plafon Anggaran Harian"
-          value={formatRupiah(issuedBudget)}
+        <KpiCard
+          label="Uang keluar hari ini"
+          value={formatRupiah(paidAmount)}
           icon={Wallet}
-          iconTone="blue"
-          valueClassName="text-ink font-mono text-2xl sm:text-[26px]"
-          footerText={`${totalIssued} kuota voucher terbit`}
+          iconClassName="bg-[#FFF4E0] text-[#B86E00]"
+          changePercent={stats?.deltas.outToday ?? undefined}
+          comparisonText="7 hari terakhir"
+          to="/finance/pencairan"
         />
 
-        <StatCard
-          label="Realisasi Terpotong"
-          value={formatRupiah(usedBudget)}
-          badge={{ text: `${data?.pctUsed || 0}%`, tone: 'emerald' }}
-          icon={TrendingUp}
-          iconTone="emerald"
-          valueClassName="text-emerald-700 font-mono text-2xl sm:text-[26px]"
-          footerText={`${totalUsed} voucher diklaim kasir`}
-          footerTo="/finance/transaksi"
+        <KpiCard
+          label="Menunggu konfirmasi"
+          value={formatRupiah(pendingAmount)}
+          icon={Clock}
+          iconClassName="bg-cyan-soft text-cyan-text"
+          changePercent={stats?.deltas.pendingConfirm ?? undefined}
+          comparisonText="7 hari terakhir"
+          invertChangeColor
+          to="/finance/pencairan"
         />
 
-        <StatCard
-          label="Sisa Kuota Aktif"
-          value={formatRupiah(remainingBudget)}
-          badge={{
-            text: totalUnused === 0 && totalIssued > 0 ? 'Habis' : 'Aktif',
-            tone: totalUnused === 0 && totalIssued > 0 ? 'emerald' : 'blue',
-          }}
-          icon={Coins}
-          iconTone="indigo"
-          valueClassName="text-brand-blue font-mono text-2xl sm:text-[26px]"
-          footerText={`${totalUnused} voucher belum ditukar`}
-        />
-
-        <StatCard
-          label="Kewajiban Pencairan Stan"
-          value={formatRupiah(usedBudget)}
+        <KpiCard
+          label="Belum diambil"
+          value={formatRupiah(unclaimedAmount)}
           icon={HandCoins}
-          iconTone="amber"
-          valueClassName="text-amber-700 font-mono text-2xl sm:text-[26px]"
-          footerText="Siap diverifikasi ke stan mitra"
-          footerTo="/finance/pencairan"
+          iconClassName="bg-[#EAF2F8] text-[#4688BD]"
+          changePercent={stats?.deltas.unclaimed ?? undefined}
+          comparisonText="7 hari terakhir"
+          invertChangeColor
+          to="/finance/pencairan"
+        />
+
+        <KpiCard
+          label="Voucher terpakai hari ini"
+          value={usedCountToday.toLocaleString('id-ID')}
+          unit="lembar"
+          icon={Ticket}
+          iconClassName="bg-good-soft text-good-text"
+          changePercent={stats?.deltas.usedToday ?? undefined}
+          comparisonText="7 hari terakhir"
+          to="/finance/transaksi"
         />
       </div>
 
-      {/* Status + Cut-Off Banners */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <Card padding="sm" className="flex items-start justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <div
-              className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
-                totalUnused === 0 && totalIssued > 0
-                  ? 'bg-emerald-50 text-emerald-600 border-emerald-100'
-                  : 'bg-blue-50 text-brand-blue border-blue-100'
-              }`}
-            >
-              {totalUnused === 0 && totalIssued > 0 ? (
-                <CheckCircle2 className="w-5 h-5" strokeWidth={1.5} />
-              ) : (
-                <TrendingUp className="w-5 h-5" strokeWidth={1.5} />
-              )}
-            </div>
+      {/* Baris 2: Kiri Lebar (GroupedBarChart) + Kanan (Tagihan terbesar) */}
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-start">
+        <section className="xl:col-span-2 bg-surface rounded-[16px] border border-line shadow-xs p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="font-bold text-xs text-ink">Status Pemotongan Subsidi</span>
-                {totalUnused === 0 && totalIssued > 0 ? (
-                  <Badge tone="emerald">
-                    <Check className="w-3 h-3" strokeWidth={1.5} /> Lunas 100%
-                  </Badge>
-                ) : (
-                  <Badge tone="amber">
-                    {totalUsed}/{totalIssued} Terpotong ({data?.pctUsed || 0}%)
-                  </Badge>
-                )}
+              <div className="flex items-center gap-2">
+                <h3 className="text-base font-bold text-ink">Pencairan per hari</h3>
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#FFF4E0] text-[#8F5600]">
+                  7 hari kerja terakhir
+                </span>
               </div>
-              <p className="text-xs text-ink-secondary mt-1 leading-relaxed">
-                Dari pagu <strong className="text-ink">{formatRupiah(issuedBudget)}</strong>, sebanyak{' '}
-                <strong className="text-emerald-700">{formatRupiah(usedBudget)}</strong> telah terpotong.
+              <p className="text-xs text-muted mt-0.5">
+                Perbandingan dana sudah dicairkan dengan tagihan yang belum diambil.
               </p>
             </div>
-          </div>
-        </Card>
-
-        {date === getWibDateStr() && (
-          <Card padding="sm" className="flex items-center justify-between gap-3">
-            <div className="flex items-start gap-3">
-              <div
-                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
-                  isWibAfter16()
-                    ? 'bg-emerald-50 text-emerald-600 border-emerald-100'
-                    : 'bg-amber-50 text-amber-600 border-amber-100'
-                }`}
-              >
-                {isWibAfter16() ? (
-                  <CheckCircle2 className="w-5 h-5" strokeWidth={1.5} />
-                ) : (
-                  <Clock className="w-5 h-5" strokeWidth={1.5} />
-                )}
-              </div>
-              <div>
-                <div className="text-xs font-bold text-ink">
-                  {isWibAfter16()
-                    ? 'Cut-Off Operasional Selesai (16:00 WIB)'
-                    : 'Jam Operasional Voucher Berlangsung (10:00 – 16:00 WIB)'}
-                </div>
-                <p className="text-xs text-ink-secondary mt-0.5">
-                  {isWibAfter16()
-                    ? 'Sisa voucher tidak terpakai hangus. Stan kantin siap dicairkan.'
-                    : 'Staf dapat menukarkan voucher hingga 16:00 WIB.'}
-                </p>
-              </div>
-            </div>
             <Link
               to="/finance/pencairan"
-              className="min-h-[40px] shrink-0 inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-surface hover:bg-slate-50 border border-line text-xs font-semibold text-ink transition-colors"
+              className="text-xs font-semibold text-accent-text hover:underline inline-flex items-center gap-0.5"
             >
-              <span>Pencairan</span>
-              <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.5} />
+              <span>Buka rekap</span>
+              <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
             </Link>
-          </Card>
-        )}
-      </div>
+          </div>
 
-      {/* Allocation Progress Bar Card */}
-      <Card padding="md" className="space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-          <span className="font-bold text-ink text-sm">
-            Alokasi & Penyerapan Subsidi Kampus Hari Ini
-          </span>
-          <span className="text-ink-secondary font-mono">
-            Total Pagu: {totalIssued} lembar ({formatRupiah(issuedBudget)})
-          </span>
-        </div>
-        <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden flex">
-          <div
-            title={`Terpotong: ${data?.pctUsed || 0}%`}
-            style={{ width: `${data?.pctUsed || 0}%` }}
-            className="bg-brand-emerald h-full transition-all duration-500"
+          <GroupedBarChart
+            data={payouts7d}
+            labelA="Sudah dicairkan"
+            labelB="Belum diambil"
+            colorA="#FFA500"
+            colorB="#4688BD"
+            formatValue={(v) => formatRupiah(v)}
+            formatYTick={(v) => (v === 0 ? '0' : `${Math.round(v / 1000)}rb`)}
+            ariaLabel="Perbandingan pencairan sudah dicairkan dan belum diambil 7 hari kerja terakhir"
           />
-          <div
-            title="Sisa Aktif"
-            style={{
-              width: `${Math.max(
-                0,
-                100 - (data?.pctUsed || 0) - (data?.pctExpired || 0) - (data?.pctVoid || 0)
-              )}%`,
-            }}
-            className="bg-brand-blue h-full transition-all duration-500"
-          />
-          <div
-            title="Hangus"
-            style={{ width: `${data?.pctExpired || 0}%` }}
-            className="bg-brand-gold h-full transition-all duration-500"
-          />
-          <div
-            title="Dibatalkan"
-            style={{ width: `${data?.pctVoid || 0}%` }}
-            className="bg-rose-500 h-full transition-all duration-500"
-          />
-        </div>
-        <div className="flex flex-wrap items-center gap-5 text-xs pt-1">
-          <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-brand-emerald" />
-            <span className="text-ink-secondary">
-              Terpotong: <strong className="text-ink">{data?.pctUsed || 0}%</strong> (
-              {formatRupiah(usedBudget)})
-            </span>
+        </section>
+
+        <section className="bg-surface rounded-[16px] border border-line shadow-xs p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-bold text-ink">Tagihan terbesar</h3>
+            <Link
+              to="/finance/pencairan"
+              className="text-xs font-semibold text-accent-text hover:underline"
+            >
+              Semua
+            </Link>
           </div>
-          <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-brand-blue" />
-            <span className="text-ink-secondary">
-              Sisa Kuota:{' '}
-              <strong className="text-ink">
-                {Math.max(
-                  0,
-                  100 - (data?.pctUsed || 0) - (data?.pctExpired || 0) - (data?.pctVoid || 0)
-                )}
-                %
-              </strong>{' '}
-              ({formatRupiah(remainingBudget)})
-            </span>
-          </div>
-          {data?.budgetExpired > 0 && (
-            <div className="flex items-center gap-2">
-              <span className="w-2.5 h-2.5 rounded-full bg-brand-gold" />
-              <span className="text-ink-secondary">
-                Hangus: <strong className="text-ink">{data?.pctExpired || 0}%</strong>
-              </span>
+
+          {topBills.length > 0 ? (
+            <ul className="divide-y divide-line/60">
+              {topBills.map((bill) => {
+                const statusKey =
+                  bill.payoutStatus ?? (bill.transferred ? 'transferred' : 'unpaid')
+                const pill = payoutPill(statusKey)
+                return (
+                  <li key={bill.id} className="py-3 first:pt-1 last:pb-1 space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-ink truncate">{bill.name}</div>
+                        <div className="text-[11px] text-muted tabular-nums">
+                          {bill.count} voucher
+                        </div>
+                      </div>
+                      <span className="text-sm font-bold text-ink tabular-nums shrink-0">
+                        {formatRupiah(bill.amount)}
+                      </span>
+                    </div>
+                    <StatusPill label={pill.label} variant={pill.variant} icon={pill.icon} />
+                  </li>
+                )
+              })}
+            </ul>
+          ) : (
+            <div className="py-8 text-center text-xs text-muted rounded-xl bg-frame-bg/60 border border-dashed border-line px-3">
+              Belum ada tagihan stan pada tanggal ini. Tagihan muncul otomatis setelah voucher ditukar.
             </div>
           )}
-        </div>
-      </Card>
-
-      {/* 2-col lower section */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Left: Klaim Kas per Stan Kantin */}
-        <ProgressList
-          title="Klaim Kas per Stan Kantin"
-          subtitle="Kewajiban pencairan dana per mitra stan"
-          icon={Store}
-          items={tenantProgressItems}
-          emptyIcon={Store}
-          emptyText="Belum ada klaim pencairan voucher pada tanggal ini."
-          headerAction={
-            <Link
-              to="/finance/pencairan"
-              className="text-xs text-brand-blue hover:text-brand-blue-hover flex items-center gap-1 font-semibold"
-            >
-              <span>Lihat Rekap</span>
-              <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.5} />
-            </Link>
-          }
-          footer={
-            <>
-              <span>Metode Pencairan:</span>
-              <span className="font-semibold text-ink">Transfer Bank Mitra (BCA / Mandiri / BRI)</span>
-            </>
-          }
-        />
-
-        {/* Right: Audit Transaksi Terkini */}
-        <Card hoverable padding="lg" className="flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between mb-5 pb-3 border-b border-slate-100">
-              <div>
-                <h3 className="font-bold text-base text-ink">Audit Transaksi Terkini</h3>
-                <p className="text-xs text-ink-secondary mt-0.5">
-                  Log klaim voucher terbaru di kasir stan
-                </p>
-              </div>
-              <Link
-                to="/finance/transaksi"
-                className="text-xs text-brand-blue hover:text-brand-blue-hover flex items-center gap-1 font-semibold"
-              >
-                <span>Buka Semua</span>
-                <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={1.5} />
-              </Link>
-            </div>
-
-            {data?.recent && data.recent.length > 0 ? (
-              <div className="divide-y divide-slate-100">
-                {data.recent.slice(0, 5).map((tx: any, idx: number) => (
-                  <div
-                    key={idx}
-                    className="py-3 flex items-center justify-between text-xs hover:bg-subtle px-2 -mx-2 rounded-xl transition-colors"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-bold text-ink truncate">{tx.Staff}</div>
-                      <div className="text-[11px] text-ink-secondary flex items-center gap-2 mt-0.5">
-                        <span>{tx.Unit}</span>
-                        <span className="text-ink-muted">•</span>
-                        <span className="text-brand-blue font-semibold">
-                          {tx.Tenant || tx.Kantin || 'Stan Kantin'}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <div className="font-mono text-emerald-700 font-bold text-sm">
-                        {formatRupiah(tx.Amount)}
-                      </div>
-                      <div className="text-[11px] text-ink-muted font-mono mt-0.5">
-                        {parseTransactionTime(tx)}
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="py-10 text-center text-ink-muted text-xs">
-                <Receipt className="w-8 h-8 mx-auto text-slate-200 mb-2" strokeWidth={1.5} />
-                Belum ada transaksi tercatat pada tanggal ini.
-              </div>
-            )}
-          </div>
-
-          <div className="mt-5 pt-4 border-t border-slate-100">
-            <Link
-              to="/finance/pencairan"
-              className="w-full min-h-[42px] flex items-center justify-center gap-2 py-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-xs font-semibold text-amber-900 transition-colors"
-            >
-              <HandCoins className="w-4 h-4 text-amber-600" strokeWidth={1.5} />
-              <span>Proses Rekap Pencairan Kas Stan Kantin</span>
-            </Link>
-          </div>
-        </Card>
+        </section>
       </div>
+
+      {/* Baris 3: Kiri (2 DonutChart) + Kanan (Tabel Pencairan terbaru) */}
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-start">
+        <div className="space-y-4">
+          <section className="bg-surface rounded-[16px] border border-line shadow-xs p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-ink">Status tagihan</h3>
+            </div>
+            <DonutChart
+              data={statusDonutData}
+              legendLayout="horizontal"
+              centerValue={String(paidCountStalls + pendingCountStalls + unclaimedCountStalls)}
+              centerLabel="stan bertagihan"
+              formatValue={(v) => formatRupiah(v)}
+              ariaLabel="Proporsi status tagihan pencairan"
+              emptyText="Belum ada tagihan pada tanggal ini."
+            />
+          </section>
+
+          <section className="bg-surface rounded-[16px] border border-line shadow-xs p-5 space-y-3">
+            <h3 className="text-sm font-bold text-ink">Porsi per stan</h3>
+            <DonutChart
+              data={shareDonutData}
+              legendLayout="vertical-percent"
+              size={128}
+              thickness={20}
+              centerValue={formatRupiah(summary?.budgetUsed || 0).replace('Rp', '').trim()}
+              centerLabel="Rupiah"
+              formatValue={(v) => formatRupiah(v)}
+              ariaLabel="Porsi nominal penukaran per stan"
+              emptyText="Belum ada klaim voucher dari stan pada tanggal ini."
+            />
+          </section>
+        </div>
+
+        <section className="xl:col-span-2 bg-surface rounded-[16px] border border-line shadow-xs overflow-hidden">
+          <div className="px-5 py-4 flex items-center justify-between gap-2 border-b border-line/70 flex-wrap">
+            <div>
+              <div className="flex items-center gap-2">
+                <h3 className="text-base font-bold text-ink">Pencairan terbaru</h3>
+              </div>
+              <p className="text-xs text-muted mt-0.5">
+                Daftar kuitansi, tanggal yang dicakup, petugas pencair, dan status terakhir.
+              </p>
+            </div>
+            <Link
+              to="/finance/pencairan"
+              className="text-xs font-semibold text-accent-text hover:underline inline-flex items-center gap-0.5"
+            >
+              <span>Proses pencairan</span>
+              <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+            </Link>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr className="text-[11px] font-semibold text-muted uppercase tracking-wider border-b border-line bg-surface-alt">
+                  <th className="py-3 px-4">No. kuitansi</th>
+                  <th className="py-3 px-4">Stan</th>
+                  <th className="py-3 px-4">Tanggal dicakup</th>
+                  <th className="py-3 px-4">Petugas</th>
+                  <th className="py-3 px-4">Status</th>
+                  <th className="py-3 px-4 text-right">Total</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recentRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-10 text-center text-xs text-muted">
+                      Belum ada riwayat pencairan tercatat di database.
+                    </td>
+                  </tr>
+                ) : (
+                  recentRows.map((row, idx) => {
+                    const pill = payoutPill(row.status)
+                    return (
+                      <tr
+                        key={`${row.id}-${idx}`}
+                        className={idx % 2 === 1 ? 'bg-frame-bg/45' : 'bg-surface'}
+                      >
+                        <td className="py-3.5 px-4 font-mono text-xs text-muted whitespace-nowrap">
+                          {row.receiptNo}
+                        </td>
+                        <td className="py-3.5 px-4 font-semibold text-ink whitespace-nowrap">
+                          {row.tenantName}
+                        </td>
+                        <td className="py-3.5 px-4 text-xs text-muted whitespace-nowrap">
+                          {row.coveredDates}
+                        </td>
+                        <td className="py-3.5 px-4 text-xs text-muted whitespace-nowrap">
+                          {row.officer}
+                        </td>
+                        <td className="py-3.5 px-4 whitespace-nowrap">
+                          <StatusPill label={pill.label} variant={pill.variant} icon={pill.icon} />
+                        </td>
+                        <td className="py-3.5 px-4 text-right font-semibold text-ink tabular-nums whitespace-nowrap">
+                          {formatRupiah(row.total)}
+                        </td>
+                      </tr>
+                    )
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <p className="text-[11px] text-muted text-right">
+        Seluruh angka dan grafik kas diambil langsung dari database PostgreSQL (zona waktu WIB).
+      </p>
     </div>
   )
 }

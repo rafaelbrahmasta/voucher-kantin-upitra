@@ -50,6 +50,7 @@ async fn get_test_pool_and_cfg() -> (PgPool, Config) {
         trust_proxy: false,
         allow_password_login: true,
         voucher_auto_issue_enabled: false,
+        demo_mode: false,
         simpeg_base_url: "http://127.0.0.1:5000".to_string(),
         simpeg_api_key: String::new(),
         simpeg_enabled: false,
@@ -82,6 +83,7 @@ async fn get_test_pool_and_cfg() -> (PgPool, Config) {
     cfg.database_url = test_db_url;
     cfg.mail_provider = "dry_run".to_string();
     cfg.mail_dry_run_log = false;
+    cfg.demo_mode = false;
     cfg.simpeg_enabled = false;
     cfg.simpeg_base_url = "http://127.0.0.1:5000".to_string();
     (pool, cfg)

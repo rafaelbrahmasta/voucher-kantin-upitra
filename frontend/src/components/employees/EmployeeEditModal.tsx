@@ -210,7 +210,7 @@ export function EmployeeEditModal({
                 value={namaLengkap}
                 onChange={(e) => setNamaLengkap(e.target.value)}
                 required
-                placeholder="Contoh: Dr. Budi Santoso, M.Kom."
+                placeholder="mis. Dr. Budi Santoso, M.Kom."
                 className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
               />
             </div>
@@ -261,7 +261,7 @@ export function EmployeeEditModal({
                 list="unit-kerja-suggestions"
                 value={unitKerja}
                 onChange={(e) => setUnitKerja(e.target.value)}
-                placeholder="Contoh: BAUK, Biro Akademik, Perpustakaan"
+                placeholder="mis. BAUK, Biro Akademik, Perpustakaan"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
               />
               <datalist id="unit-kerja-suggestions">
@@ -295,7 +295,7 @@ export function EmployeeEditModal({
                 list="prodi-suggestions"
                 value={prodi}
                 onChange={(e) => setProdi(e.target.value)}
-                placeholder="Contoh: S1 Informatika"
+                placeholder="mis. S1 Informatika"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
               />
               <datalist id="prodi-suggestions">
@@ -334,7 +334,7 @@ export function EmployeeEditModal({
                 type="text"
                 value={jabStruk}
                 onChange={(e) => setJabStruk(e.target.value)}
-                placeholder="Contoh: Kaprodi, Staf Administrasi"
+                placeholder="mis. Kaprodi, Staf Administrasi"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
               />
             </div>
@@ -403,7 +403,7 @@ export function EmployeeEditModal({
                 value={reason}
                 onChange={(e) => setReason(e.target.value)}
                 required
-                placeholder="Contoh: Konfirmasi kepegawaian 27 Nov — aktif di prodi S1 Fisioterapi"
+                placeholder="mis. Konfirmasi kepegawaian 27 Nov — aktif di prodi S1 Fisioterapi"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-blue-200 bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
               />
               <p className="text-[11px] text-ink-secondary mt-1">

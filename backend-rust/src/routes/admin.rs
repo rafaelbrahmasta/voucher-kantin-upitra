@@ -457,6 +457,159 @@ pub async fn handle_admin_tenant_revoke(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+pub async fn handle_admin_tenant_toggle(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let result = crate::db::toggle_tenant(&state.pool, id)
+        .await
+        .map_err(|e| db_err_internal("Gagal mengubah status stan kantin", e))?;
+
+    let Some((new_active, name)) = result else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Stan kantin tidak ditemukan." })),
+        ));
+    };
+
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "TENANT_TOGGLE",
+        None,
+        serde_json::json!({
+            "tenant_id": id,
+            "name": name,
+            "is_active": new_active,
+        }),
+        Some(if new_active {
+            "Stan kantin diaktifkan kembali oleh Admin Super IT"
+        } else {
+            "Stan kantin ditangguhkan (suspend) oleh Admin Super IT"
+        }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "active": new_active,
+        "name": name,
+    })))
+}
+
+// ── Master Pairing Code Global & Perangkat Master ─────────────────
+
+fn master_pairing_json(status: &crate::db::MasterPairingStatus) -> serde_json::Value {
+    let wib = wib_offset();
+    let qr_png_base64 =
+        crate::mailer::generate_qr_png_base64(&status.qr_payload).unwrap_or_default();
+    serde_json::json!({
+        "configured": true,
+        "code": status.code,
+        "formattedCode": status.formatted_code,
+        "qrPayload": status.qr_payload,
+        "qrPngBase64": qr_png_base64,
+        "codeVersion": status.code_version,
+        "createdAt": status.created_at.with_timezone(&wib).to_rfc3339(),
+        "updatedAt": status.updated_at.with_timezone(&wib).to_rfc3339(),
+    })
+}
+
+pub async fn handle_admin_master_pairing_get(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let status = crate::db::get_master_pairing(&state.pool, &state.config.qr_key)
+        .await
+        .map_err(|e| db_err_internal("Gagal membaca Master Pairing Code", e))?;
+
+    match status {
+        Some(st) => Ok(Json(master_pairing_json(&st))),
+        None => Ok(Json(serde_json::json!({ "configured": false }))),
+    }
+}
+
+pub async fn handle_admin_master_pairing_generate(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let status = crate::db::generate_master_pairing(&state.pool, &state.config.qr_key, user_id)
+        .await
+        .map_err(|e| db_err_internal("Gagal membuat ulang Master Pairing Code", e))?;
+
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "MASTER_PAIRING_REGENERATED",
+        None,
+        serde_json::json!({
+            "code_version": status.code_version,
+        }),
+        Some("Admin Super IT membuat ulang Master Pairing Code global (kode lama otomatis tidak berlaku)"),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(master_pairing_json(&status)))
+}
+
+pub async fn handle_admin_master_devices_list(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let devices = crate::db::list_master_devices(&state.pool)
+        .await
+        .map_err(|e| db_err_internal("Gagal memuat daftar perangkat kasir Master", e))?;
+
+    Ok(Json(serde_json::json!({ "devices": devices })))
+}
+
+pub async fn handle_admin_master_device_revoke(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(device_id): Path<i64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ok = crate::db::revoke_master_device(&state.pool, device_id)
+        .await
+        .map_err(|e| db_err_internal("Gagal memutus perangkat kasir Master", e))?;
+
+    if !ok {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Perangkat tidak ditemukan." })),
+        ));
+    }
+
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        user_id,
+        "MASTER_DEVICE_REVOKED",
+        None,
+        serde_json::json!({ "device_id": device_id }),
+        Some("Admin Super IT memutuskan paksa perangkat kasir Master"),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "ok": true, "deviceId": device_id })))
+}
+
 // ── Detail Aktivitas Stan Kantin ──────────────────────────────────
 
 #[derive(Deserialize)]
@@ -844,6 +997,12 @@ pub async fn handle_admin_tenant_overview(
             "menu_count": tenant.menu_count.unwrap_or(0),
             "bank_change_pending": tenant.bank_change_pending,
             "bank_changed_at": tenant.bank_changed_at.map(|t| t.with_timezone(&wib_offset()).to_rfc3339()),
+            "description": tenant.description.clone(),
+            "menu_category": tenant.menu_category.clone(),
+            "open_hours": tenant.open_hours.clone(),
+            "contact_phone": tenant.contact_phone.clone(),
+            "has_logo": tenant.has_logo,
+            "has_cover": tenant.has_cover,
         },
         "device": {
             "has_device": tenant.has_device,
@@ -1076,7 +1235,7 @@ pub async fn handle_admin_summary(
         .unwrap_or(0);
 
     let per_tenant_sql = r#"
-        SELECT t.name, count(v.id) AS count, COALESCE(sum(v.amount), 0) AS amount
+        SELECT t.id, t.name, count(v.id) AS count, COALESCE(sum(v.amount), 0) AS amount
         FROM tenants t
         LEFT JOIN vouchers v ON v.used_by_tenant_id = t.id AND v.voucher_date = $1::date AND v.status = 'used'
         WHERE t.is_active
@@ -1514,7 +1673,8 @@ pub async fn handle_admin_vouchers_list(
     let rows = sqlx::query(
         r#"
         SELECT v.id, s.name AS staff_name, v.amount, v.status::text AS status,
-               v.created_at, v.voucher_date, v.used_at
+               v.created_at, v.voucher_date, v.used_at, v.valid_from, v.valid_until,
+               v.email_sent_at, v.void_reason
         FROM vouchers v
         JOIN staff s ON s.id = v.staff_id
         WHERE ($1::text IS NULL OR v.status::text = $1)
@@ -1539,6 +1699,10 @@ pub async fn handle_admin_vouchers_list(
         .map(|r| {
             let created_at: chrono::DateTime<chrono::Utc> = r.get("created_at");
             let used_at: Option<chrono::DateTime<chrono::Utc>> = r.get("used_at");
+            let valid_from: chrono::DateTime<chrono::Utc> = r.get("valid_from");
+            let valid_until: chrono::DateTime<chrono::Utc> = r.get("valid_until");
+            let email_sent_at: Option<chrono::DateTime<chrono::Utc>> = r.get("email_sent_at");
+            let void_reason: Option<String> = r.get("void_reason");
             let voucher_date: chrono::NaiveDate = r.get("voucher_date");
             serde_json::json!({
                 "id": r.get::<i64, _>("id"),
@@ -1548,6 +1712,10 @@ pub async fn handle_admin_vouchers_list(
                 "created_at": created_at.with_timezone(&wib).to_rfc3339(),
                 "voucher_date": voucher_date.format("%Y-%m-%d").to_string(),
                 "used_at": used_at.map(|t| t.with_timezone(&wib).to_rfc3339()),
+                "valid_from": valid_from.with_timezone(&wib).to_rfc3339(),
+                "valid_until": valid_until.with_timezone(&wib).to_rfc3339(),
+                "email_sent_at": email_sent_at.map(|t| t.with_timezone(&wib).to_rfc3339()),
+                "void_reason": void_reason,
             })
         })
         .collect();
@@ -1920,16 +2088,16 @@ pub async fn handle_admin_voucher_preview(
     let today = chrono::Utc::now().with_timezone(&wib).date_naive();
     let date_str = today.format("%Y-%m-%d").to_string();
 
-    // A6: Pratinjau desain untuk Admin IT HANYA memakai data contoh palsu (tidak pernah membaca DB voucher asli).
-    let sample_code = "UP-CONTOH-0000";
-    let sample_payload = format!("UPITRA:CONTOH:TIDAK-BERLAKU:{}", today.format("%Y%m%d"));
+    // A6: Pratinjau desain untuk Admin IT HANYA memakai data pratinjau palsu (tidak pernah membaca DB voucher asli).
+    let sample_code = "UP-PREVIEW-0000";
+    let sample_payload = format!("UPITRA:PREVIEW:TIDAK-BERLAKU:{}", today.format("%Y%m%d"));
     let qr_png_base64 = crate::mailer::generate_qr_png_base64(&sample_payload).unwrap_or_default();
 
     Ok(Json(serde_json::json!({
         "is_sample": true,
-        "sample_notice": "Pratinjau contoh (bukan voucher aktif staf). Kode voucher asli hanya dikirim ke email masing-masing penerima.",
-        "staff_name": "Dr. Contoh Dosen UPITRA (Simulasi)",
-        "staff_email": "contoh.dosen@upitra.ac.id",
+        "sample_notice": "Pratinjau desain voucher (bukan voucher aktif staf). Kode voucher asli hanya dikirim ke email masing-masing penerima.",
+        "staff_name": "Nama Dosen / Staf UPITRA",
+        "staff_email": "nama.staf@upitra.ac.id",
         "unit": "Fakultas Teknologi Informasi",
         "date_str": date_str,
         "amount": 5000,
@@ -2680,6 +2848,588 @@ pub async fn handle_admin_audit(
         limit: validated.limit,
         chain_status,
     }))
+}
+
+// ── Dashboard Stats Real (Bagian 1) ───────────────────────────────
+
+fn calc_percent_change(current: i64, previous: i64) -> Option<f64> {
+    if previous <= 0 {
+        return None;
+    }
+    let pct = ((current - previous) as f64 / previous as f64) * 100.0;
+    Some((pct * 10.0).round() / 10.0)
+}
+
+fn id_weekday_short(wd: chrono::Weekday) -> &'static str {
+    use chrono::Weekday::*;
+    match wd {
+        Mon => "Sen",
+        Tue => "Sel",
+        Wed => "Rab",
+        Thu => "Kam",
+        Fri => "Jum",
+        Sat => "Sab",
+        Sun => "Min",
+    }
+}
+
+fn id_month_short(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "Mei",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Agu",
+        9 => "Sep",
+        10 => "Okt",
+        11 => "Nov",
+        12 => "Des",
+        _ => "",
+    }
+}
+
+/// GET /api/admin/dashboard/stats?tanggal=YYYY-MM-DD
+/// Mengembalikan statistik & seri grafik REAL dari database PostgreSQL (WIB).
+pub async fn handle_admin_dashboard_stats(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DateQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use chrono::Datelike;
+
+    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+    let today_wib = chrono::Utc::now().with_timezone(&wib).date_naive();
+    let target_date = match query
+        .tanggal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => crate::routes::finance::parse_strict_date(raw).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Format tanggal harus YYYY-MM-DD." })),
+            )
+        })?,
+        None => today_wib,
+    };
+
+    // Cari hari kerja sebelumnya (lewati Sabtu/Minggu dan tabel holidays)
+    let start_60 = target_date - chrono::Duration::days(59);
+    let holidays: Vec<chrono::NaiveDate> =
+        sqlx::query_scalar("SELECT date FROM holidays WHERE date >= $1 AND date <= $2")
+            .bind(start_60)
+            .bind(target_date)
+            .fetch_all(&state.pool)
+            .await
+            .unwrap_or_default();
+
+    let mut prev_workday = target_date - chrono::Duration::days(1);
+    for _ in 0..14 {
+        let is_weekend = matches!(
+            prev_workday.weekday(),
+            chrono::Weekday::Sat | chrono::Weekday::Sun
+        );
+        if !is_weekend && !holidays.contains(&prev_workday) {
+            break;
+        }
+        prev_workday -= chrono::Duration::days(1);
+    }
+
+    // Ringkasan tanggal terpilih & hari kerja sebelumnya
+    let day_stats = sqlx::query(
+        r#"
+        SELECT
+            COUNT(*) FILTER (WHERE voucher_date = $1) AS issued_today,
+            COUNT(*) FILTER (WHERE voucher_date = $1 AND status = 'used') AS used_today,
+            COALESCE(SUM(amount) FILTER (WHERE voucher_date = $1 AND status = 'used'), 0)::bigint AS nominal_today,
+            COUNT(*) FILTER (WHERE voucher_date = $2) AS issued_prev,
+            COUNT(*) FILTER (WHERE voucher_date = $2 AND status = 'used') AS used_prev
+        FROM vouchers
+        WHERE voucher_date IN ($1, $2)
+        "#,
+    )
+    .bind(target_date)
+    .bind(prev_workday)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|e| db_err_internal("Gagal memuat statistik harian dashboard", e))?;
+
+    let issued_today: i64 = day_stats.get("issued_today");
+    let used_today: i64 = day_stats.get("used_today");
+    let nominal_today: i64 = day_stats.get("nominal_today");
+    let issued_prev: i64 = day_stats.get("issued_prev");
+    let used_prev: i64 = day_stats.get("used_prev");
+    let unused_today = (issued_today - used_today).max(0);
+    let unused_prev = (issued_prev - used_prev).max(0);
+    let used_pct = if issued_today > 0 {
+        ((used_today as f64 / issued_today as f64) * 100.0).round() as i64
+    } else {
+        0
+    };
+
+    let total_tenants: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE is_active = true")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or(0);
+
+    // Agregasi harian 60 hari terakhir (30 hari ini + 30 hari sebelumnya)
+    let daily_rows = sqlx::query(
+        r#"
+        SELECT
+            voucher_date,
+            COUNT(*)::bigint AS issued,
+            COUNT(*) FILTER (WHERE status = 'used')::bigint AS used
+        FROM vouchers
+        WHERE voucher_date >= $1 AND voucher_date <= $2
+        GROUP BY voucher_date
+        ORDER BY voucher_date ASC
+        "#,
+    )
+    .bind(start_60)
+    .bind(target_date)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| db_err_internal("Gagal memuat tren 30 hari voucher", e))?;
+
+    let mut daily_map: std::collections::HashMap<chrono::NaiveDate, (i64, i64)> =
+        std::collections::HashMap::new();
+    for r in &daily_rows {
+        let d: chrono::NaiveDate = r.get("voucher_date");
+        daily_map.insert(d, (r.get::<i64, _>("issued"), r.get::<i64, _>("used")));
+    }
+
+    let start_30 = target_date - chrono::Duration::days(29);
+    let mut trend_30d = Vec::with_capacity(30);
+    let mut issued_30d_total: i64 = 0;
+    let mut used_30d_total: i64 = 0;
+    let mut used_prev_30d_total: i64 = 0;
+
+    for offset in 0..30 {
+        let d = start_30 + chrono::Duration::days(offset);
+        let d_prev = d - chrono::Duration::days(30);
+        let (issued_d, used_d) = daily_map.get(&d).copied().unwrap_or((0, 0));
+        let (_, used_p) = daily_map.get(&d_prev).copied().unwrap_or((0, 0));
+        issued_30d_total += issued_d;
+        used_30d_total += used_d;
+        used_prev_30d_total += used_p;
+
+        trend_30d.push(serde_json::json!({
+            "date": d.format("%Y-%m-%d").to_string(),
+            "label": format!("{} {}", d.day(), id_month_short(d.month())),
+            "issued": issued_d,
+            "used": used_d,
+            "current": used_d,
+            "previous": used_p,
+        }));
+    }
+
+    // Top 5 hari paling ramai dalam 30 hari terakhir (label hari nyata Senin-Minggu + tanggal)
+    let mut busiest_candidates: Vec<(chrono::NaiveDate, i64, i64)> = (0..30)
+        .map(|offset| {
+            let d = start_30 + chrono::Duration::days(offset);
+            let (issued_d, used_d) = daily_map.get(&d).copied().unwrap_or((0, 0));
+            (d, used_d, issued_d)
+        })
+        .filter(|(_, used_d, issued_d)| *used_d > 0 || *issued_d > 0)
+        .collect();
+    busiest_candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| b.0.cmp(&a.0)));
+    busiest_candidates.truncate(5);
+    // Urutkan kronologis naik agar grafik batang mudah dibaca kiri-ke-kanan
+    busiest_candidates.sort_by_key(|x| x.0);
+
+    let busiest_days: Vec<serde_json::Value> = busiest_candidates
+        .into_iter()
+        .map(|(d, used_d, issued_d)| {
+            serde_json::json!({
+                "date": d.format("%Y-%m-%d").to_string(),
+                "label": format!("{} {}", id_weekday_short(d.weekday()), d.day()),
+                "value": if used_d > 0 { used_d } else { issued_d },
+                "used": used_d,
+                "issued": issued_d,
+            })
+        })
+        .collect();
+
+    // Stan teratas berdasarkan jumlah scan dalam 30 hari terakhir (beserta hari ini)
+    let top_tenant_rows = sqlx::query(
+        r#"
+        SELECT
+            t.id,
+            t.name,
+            COALESCE(t.stall_location, '') AS stall_location,
+            COUNT(v.id) FILTER (WHERE v.voucher_date = $1)::bigint AS today_count,
+            COALESCE(SUM(v.amount) FILTER (WHERE v.voucher_date = $1), 0)::bigint AS today_amount,
+            COUNT(v.id)::bigint AS period_count,
+            COALESCE(SUM(v.amount), 0)::bigint AS period_amount,
+            (
+                EXISTS (SELECT 1 FROM tenant_devices td JOIN users u ON u.id = td.user_id WHERE u.tenant_id = t.id AND td.revoked_at IS NULL)
+                OR EXISTS (SELECT 1 FROM master_devices md WHERE md.current_tenant_id = t.id AND md.revoked_at IS NULL)
+                OR EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.tenant_id = t.id AND s.revoked_at IS NULL AND s.expires_at > now())
+            ) AS has_device
+        FROM tenants t
+        LEFT JOIN vouchers v
+            ON v.used_by_tenant_id = t.id
+           AND v.status = 'used'
+           AND v.voucher_date >= $2
+           AND v.voucher_date <= $1
+        WHERE t.is_active = true
+        GROUP BY t.id, t.name, t.stall_location
+        ORDER BY period_count DESC, today_count DESC, t.name ASC
+        "#,
+    )
+    .bind(target_date)
+    .bind(start_30)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| db_err_internal("Gagal memuat stan teratas dashboard", e))?;
+
+    let top_tenants: Vec<serde_json::Value> = top_tenant_rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "name": r.get::<String, _>("name"),
+                "stall": r.get::<String, _>("stall_location"),
+                "today_count": r.get::<i64, _>("today_count"),
+                "today_amount": r.get::<i64, _>("today_amount"),
+                "period_count": r.get::<i64, _>("period_count"),
+                "period_amount": r.get::<i64, _>("period_amount"),
+                "has_device": r.get::<bool, _>("has_device"),
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "date": target_date.format("%Y-%m-%d").to_string(),
+        "prevWorkday": prev_workday.format("%Y-%m-%d").to_string(),
+        "issuedToday": issued_today,
+        "usedToday": used_today,
+        "unusedToday": unused_today,
+        "usedPct": used_pct,
+        "nominalToday": nominal_today,
+        "totalTenants": total_tenants,
+        "issued30dTotal": issued_30d_total,
+        "redemption30dTotal": used_30d_total,
+        "deltas": {
+            "issued": calc_percent_change(issued_today, issued_prev),
+            "used": calc_percent_change(used_today, used_prev),
+            "unused": calc_percent_change(unused_today, unused_prev),
+            "redemption30d": calc_percent_change(used_30d_total, used_prev_30d_total),
+        },
+        "trend30d": trend_30d,
+        "busiestDays": busiest_days,
+        "topTenants": top_tenants,
+    })))
+}
+
+// ── Reveal / Regenerasi QR Voucher Terbit (Bagian 2) ──────────────
+
+/// POST /api/admin/vouchers/:id/reveal-qr
+/// Regenerasi token & kode manual baru tanpa menyimpan plaintext/cipher di DB,
+/// membatalkan outbox lama yang belum terkirim, memasukkan email baru ke outbox,
+/// dan mengembalikan payload QR baru sekali ke Admin IT.
+pub async fn handle_admin_voucher_reveal_qr(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(voucher_id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(admin_user_id) = get_admin_user_id(&jar, &state.config.qr_key) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "Akses ditolak: hanya Admin Super IT yang dapat melihat/merotasi QR voucher."
+            })),
+        ));
+    };
+
+    let (outcome, meta) =
+        crate::issuer::reveal_and_regenerate_voucher_by_id(&state.pool, &state.config, voucher_id)
+            .await
+            .map_err(|(code, msg)| {
+                let st = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                (st, Json(serde_json::json!({ "error": msg })))
+            })?;
+
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    // JANGAN pernah menyimpan short_code atau qr_payload plaintext ke audit_log!
+    let _ = crate::db::write_audit_log(
+        &state.pool,
+        Some(admin_user_id),
+        "VOUCHER_QR_REVEALED",
+        Some(voucher_id),
+        serde_json::json!({
+            "voucher_id": voucher_id,
+            "staff_id": meta.staff_id,
+            "voucher_date": meta.voucher_date.format("%Y-%m-%d").to_string(),
+            "email_queued": outcome.queued_ok,
+        }),
+        Some("Admin IT menampilkan ulang QR dengan merotasi token & kode baru dan mengirim ulang email"),
+        Some(&ip),
+    )
+    .await;
+
+    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+    let valid_hours = format!(
+        "{} – {} WIB",
+        meta.valid_from.with_timezone(&wib).format("%H:%M"),
+        meta.valid_until.with_timezone(&wib).format("%H:%M")
+    );
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "voucherId": voucher_id,
+        "staffName": meta.staff_name,
+        "staffEmail": meta.staff_email,
+        "unit": meta.unit,
+        "voucherDate": meta.voucher_date.format("%Y-%m-%d").to_string(),
+        "amount": meta.amount,
+        "status": "issued",
+        "validHours": valid_hours,
+        "shortCode": outcome.short_code,
+        "qrPayload": outcome.qr_payload,
+        "emailQueued": outcome.queued_ok,
+        "message": if outcome.queued_ok {
+            "Token & QR baru dibuat. QR lama tidak berlaku dan email baru telah dimasukkan ke antrean pengiriman."
+        } else {
+            "Token & QR baru dibuat. QR lama tidak berlaku (email penerima belum valid/kosong)."
+        },
+    })))
+}
+
+// ── Manajemen Akun Admin IT & Finance (Bagian 5) ──────────────────
+
+#[derive(Deserialize)]
+pub struct AdminAccountCreateRequest {
+    pub username: String,
+    pub display_name: String,
+    pub password: String,
+    pub role: String,
+    #[serde(default = "default_true_account")]
+    pub is_active: bool,
+}
+
+fn default_true_account() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+pub struct AdminAccountUpdateRequest {
+    pub display_name: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub is_active: Option<bool>,
+}
+
+fn validate_portal_username(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim().to_lowercase();
+    if trimmed.len() < 3 || trimmed.len() > 64 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Username harus 3–64 karakter." })),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == '@')
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Username hanya boleh berisi huruf, angka, titik, garis bawah, strip, atau '@'."
+            })),
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub async fn handle_admin_accounts_list(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let accounts = crate::db::list_portal_accounts(&state.pool, &["admin", "finance"])
+        .await
+        .map_err(|e| db_err_internal("Gagal memuat daftar akun portal", e))?;
+    Ok(Json(serde_json::json!({ "accounts": accounts })))
+}
+
+pub async fn handle_admin_account_create(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(payload): Json<AdminAccountCreateRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let Some(actor_id) = get_admin_user_id(&jar, &state.config.qr_key) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Sesi Admin IT tidak sah." })),
+        ));
+    };
+
+    let role = payload.role.trim();
+    if role != "admin" && role != "finance" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Role harus 'admin' atau 'finance'." })),
+        ));
+    }
+    let username = validate_portal_username(&payload.username)?;
+    let display_name = payload.display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 150 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Nama tampilan wajib diisi (maks 150 karakter)." })),
+        ));
+    }
+    if payload.password.chars().count() < 8 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Password minimal 8 karakter." })),
+        ));
+    }
+
+    let password_hash = crate::crypto::hash_password(&payload.password).map_err(|e| {
+        tracing::error!("Gagal hash password akun baru: {}", e);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Gagal memproses kata sandi." })),
+        )
+    })?;
+
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let account = crate::db::create_portal_account(
+        &state.pool,
+        role,
+        &username,
+        display_name,
+        &password_hash,
+        payload.is_active,
+        actor_id,
+        Some(&ip),
+    )
+    .await
+    .map_err(|(code, msg)| {
+        let st = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (st, Json(serde_json::json!({ "error": msg })))
+    })?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "ok": true, "account": account })),
+    ))
+}
+
+pub async fn handle_admin_account_update(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(id): Path<i64>,
+    Json(payload): Json<AdminAccountUpdateRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(actor_id) = get_admin_user_id(&jar, &state.config.qr_key) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Sesi Admin IT tidak sah." })),
+        ));
+    };
+
+    let display_name = payload.display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 150 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Nama tampilan wajib diisi (maks 150 karakter)." })),
+        ));
+    }
+    let role_opt = match payload.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) if r == "admin" || r == "finance" => Some(r),
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Role harus 'admin' atau 'finance'." })),
+            ));
+        }
+        None => None,
+    };
+    let pw_hash = match payload.password.as_deref().filter(|s| !s.is_empty()) {
+        Some(pw) if pw.chars().count() < 8 => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Password baru minimal 8 karakter." })),
+            ));
+        }
+        Some(pw) => Some(crate::crypto::hash_password(pw).map_err(|e| {
+            tracing::error!("Gagal hash password reset akun id={}: {}", id, e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Gagal memproses kata sandi." })),
+            )
+        })?),
+        None => None,
+    };
+
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let account = crate::db::update_portal_account(
+        &state.pool,
+        id,
+        &["admin", "finance"],
+        display_name,
+        role_opt,
+        pw_hash.as_deref(),
+        payload.is_active,
+        actor_id,
+        Some(&ip),
+    )
+    .await
+    .map_err(|(code, msg)| {
+        let st = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (st, Json(serde_json::json!({ "error": msg })))
+    })?;
+
+    Ok(Json(serde_json::json!({ "ok": true, "account": account })))
+}
+
+pub async fn handle_admin_account_delete(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(actor_id) = get_admin_user_id(&jar, &state.config.qr_key) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Sesi Admin IT tidak sah." })),
+        ));
+    };
+
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let account = crate::db::deactivate_portal_account(
+        &state.pool,
+        id,
+        &["admin", "finance"],
+        actor_id,
+        Some(&ip),
+    )
+    .await
+    .map_err(|(code, msg)| {
+        let st = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (st, Json(serde_json::json!({ "error": msg })))
+    })?;
+
+    Ok(Json(serde_json::json!({ "ok": true, "account": account })))
 }
 
 #[cfg(test)]

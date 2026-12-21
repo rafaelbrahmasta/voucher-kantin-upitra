@@ -13,15 +13,44 @@ import {
   X,
   AlertCircle,
   RefreshCw,
+  Copy,
+  Power,
+  QrCode,
+  Wifi,
+  WifiOff,
+  Clock,
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
+import { QRCodeSVG } from 'qrcode.react'
 import { api } from '../../services/api'
-import { Tenant } from '../../types'
+import { MasterDeviceInfo, MasterPairingInfo, Tenant } from '../../types'
 import { Card, Badge, PageHeader } from '../../components/ui'
+import { StatusPill } from '../../components/ui/StatusPill'
 
-export default function AdminTenantsPage() {
+const formatDateTimeWib = (iso: string | null | undefined) => {
+  if (!iso) return '-'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return (
+    new Intl.DateTimeFormat('id-ID', {
+      timeZone: 'Asia/Jakarta',
+      day: '2-digit',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(d) + ' WIB'
+  )
+}
+
+export default function AdminTenantsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const navigate = useNavigate()
   const [tenants, setTenants] = useState<Tenant[]>([])
+  const [masterPairing, setMasterPairing] = useState<MasterPairingInfo | null>(null)
+  const [masterDevices, setMasterDevices] = useState<MasterDeviceInfo[]>([])
+  const [generatingMaster, setGeneratingMaster] = useState(false)
+  const [revokingMasterId, setRevokingMasterId] = useState<number | null>(null)
+  const [copiedMaster, setCopiedMaster] = useState(false)
   const [loading, setLoading] = useState(true)
 
   // Modal State
@@ -34,9 +63,13 @@ export default function AdminTenantsPage() {
     bank_name: '',
     bank_account: '',
     active: true,
+    description: '',
+    menu_category: '',
+    open_hours: '10:00 – 16:00 WIB',
+    contact_phone: '',
   })
 
-  // Pairing Code Modal
+  // Pairing Code Modal (cadangan per-stan)
   const [pairingModal, setPairingModal] = useState<{ open: boolean; tenantName: string; code: string }>({
     open: false,
     tenantName: '',
@@ -49,14 +82,20 @@ export default function AdminTenantsPage() {
   const [infoModal, setInfoModal] = useState<{ title: string; message: string } | null>(null)
 
   useEffect(() => {
-    loadTenants()
+    loadAll()
   }, [])
 
-  const loadTenants = async () => {
+  const loadAll = async () => {
     try {
       setLoading(true)
-      const res = await api.admin.getTenants()
-      setTenants(res.tenants || [])
+      const [tenRes, mpRes, devRes] = await Promise.all([
+        api.admin.getTenants(),
+        api.admin.getMasterPairing().catch(() => null),
+        api.admin.getMasterDevices().catch(() => null),
+      ])
+      setTenants(tenRes.tenants || [])
+      if (mpRes) setMasterPairing(mpRes)
+      if (devRes?.devices) setMasterDevices(devRes.devices)
     } catch (err: any) {
       setErrorMessage(err.message || 'Gagal memuat daftar stan kantin')
     } finally {
@@ -67,6 +106,54 @@ export default function AdminTenantsPage() {
   const showToast = (msg: string) => {
     setToastMessage(msg)
     setTimeout(() => setToastMessage(''), 3500)
+  }
+
+  const handleGenerateMasterPairing = async () => {
+    if (
+      masterPairing?.configured &&
+      !window.confirm(
+        'Generate ulang Master Pairing Code? Kode lama akan langsung tidak berlaku untuk pairing perangkat baru. Perangkat yang sudah terhubung tetap aktif kecuali diputus paksa.'
+      )
+    ) {
+      return
+    }
+    try {
+      setGeneratingMaster(true)
+      const res = await api.admin.generateMasterPairing()
+      setMasterPairing(res)
+      showToast('Master Pairing Code baru berhasil dibuat')
+    } catch (err: any) {
+      alert(err.message || 'Gagal membuat ulang Master Pairing Code')
+    } finally {
+      setGeneratingMaster(false)
+    }
+  }
+
+  const handleCopyMasterCode = () => {
+    if (!masterPairing?.formattedCode) return
+    navigator.clipboard.writeText(masterPairing.formattedCode)
+    setCopiedMaster(true)
+    setTimeout(() => setCopiedMaster(false), 2000)
+  }
+
+  const handleRevokeMasterDevice = async (device: MasterDeviceInfo) => {
+    if (
+      !window.confirm(
+        `Putuskan paksa perangkat "${device.label}"? Sesi perangkat tersebut akan langsung tidak berlaku.`
+      )
+    ) {
+      return
+    }
+    try {
+      setRevokingMasterId(device.id)
+      await api.admin.revokeMasterDevice(device.id)
+      showToast(`Perangkat "${device.label}" berhasil diputus paksa`)
+      await loadAll()
+    } catch (err: any) {
+      alert(err.message || 'Gagal memutus perangkat')
+    } finally {
+      setRevokingMasterId(null)
+    }
   }
 
   const handleOpenModal = (tenant?: Tenant) => {
@@ -80,6 +167,10 @@ export default function AdminTenantsPage() {
         bank_name: tenant.bank_name || '',
         bank_account: tenant.bank_account || '',
         active: tenant.active ?? true,
+        description: tenant.description || '',
+        menu_category: tenant.menu_category || '',
+        open_hours: tenant.open_hours || '10:00 – 16:00 WIB',
+        contact_phone: tenant.contact_phone || '',
       })
     } else {
       setEditingTenant(null)
@@ -90,6 +181,10 @@ export default function AdminTenantsPage() {
         bank_name: 'BCA',
         bank_account: '',
         active: true,
+        description: '',
+        menu_category: '',
+        open_hours: '10:00 – 16:00 WIB',
+        contact_phone: '',
       })
     }
     setIsModalOpen(true)
@@ -109,11 +204,27 @@ export default function AdminTenantsPage() {
         showToast('Stan kantin baru berhasil ditambahkan')
       }
       setIsModalOpen(false)
-      loadTenants()
+      await loadAll()
     } catch (err: any) {
       setErrorMessage(err.message || 'Gagal menyimpan stan kantin')
     } finally {
       setSubmitting(false)
+    }
+  }
+
+  const handleToggleActive = async (t: Tenant) => {
+    const actionLabel = t.active ? 'tangguhkan (suspend)' : 'aktifkan kembali'
+    if (!window.confirm(`Yakin ingin men-${actionLabel} stan "${t.name}"?`)) return
+    try {
+      const res = await api.admin.toggleTenant(t.id)
+      showToast(
+        res.active
+          ? `Stan "${t.name}" berhasil diaktifkan kembali`
+          : `Stan "${t.name}" berhasil ditangguhkan`
+      )
+      await loadAll()
+    } catch (err: any) {
+      alert(err.message || 'Gagal mengubah status stan')
     }
   }
 
@@ -135,7 +246,7 @@ export default function AdminTenantsPage() {
     try {
       await api.admin.revokeDevices(id)
       showToast('Koneksi HP stan berhasil diputus')
-      loadTenants()
+      await loadAll()
     } catch (err: any) {
       alert(err.message || 'Gagal memutuskan HP')
     }
@@ -146,7 +257,7 @@ export default function AdminTenantsPage() {
     try {
       await api.admin.deleteTenant(id)
       showToast('Stan kantin berhasil dihapus')
-      loadTenants()
+      await loadAll()
     } catch (err: any) {
       setInfoModal({
         title: 'Tidak Dapat Menghapus Stan Kantin',
@@ -155,56 +266,251 @@ export default function AdminTenantsPage() {
     }
   }
 
+  const activeDevices = masterDevices.filter((d) => !d.revoked_at)
+
   return (
     <div className="space-y-6">
       {/* Toast Notification */}
       {toastMessage && (
-        <div className="fixed top-20 right-6 z-50 bg-emerald-600 text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-2.5">
-          <CheckCircle2 className="w-5 h-5" strokeWidth={1.5} />
+        <div className="fixed top-20 right-6 z-50 bg-good text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-2.5">
+          <CheckCircle2 className="w-5 h-5" strokeWidth={1.75} />
           <span className="text-xs font-semibold">{toastMessage}</span>
         </div>
       )}
 
       {/* Header Bar */}
-      <PageHeader
-        periodLabel={`${tenants.length} Stan Terdaftar`}
-        title="Manajemen Stan Kantin"
-        subtitle="Kelola stan makanan & minuman mitra UPITRA, koneksi scanner HP kasir, dan rekening pencairan."
-        actions={
-          <>
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs font-semibold text-muted">
+            {tenants.length} Stan Terdaftar — kelola stan, reset kode pairing, dan status aktif/nonaktif
+          </div>
+          <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => handleOpenModal()}
-              className="min-h-[40px] inline-flex items-center justify-center gap-2 bg-brand-blue hover:bg-brand-blue-hover text-white text-xs font-semibold px-4 py-2 rounded-xl shadow-card transition-colors cursor-pointer"
+              className="min-h-[38px] inline-flex items-center justify-center gap-2 bg-[#4688BD] hover:bg-[#366E9B] text-white text-xs font-semibold px-3.5 py-2 rounded-[12px] shadow-xs transition-colors cursor-pointer"
             >
-              <Plus className="w-4 h-4" strokeWidth={1.5} />
-              <span>Tambah Stan Kantin</span>
+              <Plus className="w-4 h-4" strokeWidth={1.75} />
+              <span>Tambah stan kantin</span>
             </button>
             <button
               type="button"
-              onClick={loadTenants}
+              onClick={loadAll}
               aria-label="Muat ulang daftar stan"
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-slate-50 text-ink-secondary hover:text-brand-blue rounded-xl border border-line transition-colors cursor-pointer"
+              className="min-w-[38px] min-h-[38px] flex items-center justify-center bg-surface hover:bg-frame-bg text-muted hover:text-ink rounded-[12px] border border-line transition-colors cursor-pointer"
             >
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.5} />
+              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
             </button>
-          </>
-        }
-      />
+          </div>
+        </div>
+      ) : (
+        <PageHeader
+          periodLabel={`${tenants.length} Stan Terdaftar`}
+          title="Manajemen Stan & Master Pairing"
+          subtitle="Kelola Master Pairing Code global, pantau perangkat kasir online/offline, dan kendalikan seluruh stan kantin UPITRA."
+          actions={
+            <>
+              <button
+                type="button"
+                onClick={() => handleOpenModal()}
+                className="min-h-[40px] inline-flex items-center justify-center gap-2 bg-[#4688BD] hover:bg-[#366E9B] text-white text-xs font-semibold px-4 py-2 rounded-[12px] shadow-xs transition-colors cursor-pointer"
+              >
+                <Plus className="w-4 h-4" strokeWidth={1.75} />
+                <span>Tambah stan kantin</span>
+              </button>
+              <button
+                type="button"
+                onClick={loadAll}
+                aria-label="Muat ulang daftar stan"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-frame-bg text-muted hover:text-ink rounded-[12px] border border-line transition-colors cursor-pointer"
+              >
+                <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+              </button>
+            </>
+          }
+        />
+      )}
+
+      {/* Panel Master Pairing Code Global + Monitoring Perangkat */}
+      <div className="grid grid-cols-1 lg:grid-cols-5 gap-5">
+        {/* Kiri: Master Pairing Code Global */}
+        <Card padding="lg" className="lg:col-span-2 flex flex-col justify-between gap-4">
+          <div className="space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-[10px] bg-accent-soft text-accent-icon flex items-center justify-center shrink-0">
+                  <QrCode className="w-5 h-5" strokeWidth={1.75} />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-ink">Master Pairing Code</h3>
+                  <p className="text-[11px] text-muted">
+                    1 kode global untuk semua stan kantin
+                  </p>
+                </div>
+              </div>
+              {masterPairing?.configured && (
+                <Badge tone="blue">v{masterPairing.codeVersion}</Badge>
+              )}
+            </div>
+
+            {masterPairing?.configured && masterPairing.formattedCode ? (
+              <div className="p-4 rounded-[14px] bg-accent-soft/70 border border-accent/25 flex flex-col sm:flex-row items-center gap-4">
+                <div className="bg-white p-2 rounded-[12px] border border-line shrink-0">
+                  <QRCodeSVG
+                    value={masterPairing.qrPayload || masterPairing.formattedCode}
+                    size={96}
+                  />
+                </div>
+                <div className="min-w-0 text-center sm:text-left space-y-2 flex-1">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-accent-text">
+                    Kode aktif (HMAC-SHA256)
+                  </div>
+                  <div className="font-mono text-xl sm:text-2xl font-extrabold tracking-widest text-ink select-all">
+                    {masterPairing.formattedCode}
+                  </div>
+                  <div className="flex flex-wrap justify-center sm:justify-start gap-2">
+                    <button
+                      type="button"
+                      onClick={handleCopyMasterCode}
+                      className="min-h-[34px] px-3 rounded-[10px] bg-surface hover:bg-frame-bg border border-line text-xs font-semibold text-ink inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>{copiedMaster ? 'Tersalin' : 'Salin kode'}</span>
+                    </button>
+                  </div>
+                  <div className="text-[10px] text-muted">
+                    Diperbarui: {formatDateTimeWib(masterPairing.updatedAt)}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="p-5 rounded-[14px] bg-frame-bg border border-dashed border-line text-center text-xs text-muted">
+                Belum ada Master Pairing Code aktif. Klik tombol di bawah untuk membuat kode pertama.
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={handleGenerateMasterPairing}
+              disabled={generatingMaster}
+              className="w-full min-h-[40px] px-4 rounded-[12px] bg-[#4688BD] hover:bg-[#366E9B] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`w-4 h-4 ${generatingMaster ? 'animate-spin' : ''}`} />
+              <span>
+                {generatingMaster
+                  ? 'Membuat kode...'
+                  : masterPairing?.configured
+                    ? 'Generate ulang Master Code'
+                    : 'Buat Master Pairing Code'}
+              </span>
+            </button>
+            <p className="text-[11px] text-muted leading-relaxed">
+              Generate ulang langsung menonaktifkan kode lama. Perangkat kasir yang sudah terpairing tetap aktif sampai diputus paksa.
+            </p>
+          </div>
+        </Card>
+
+        {/* Kanan: Daftar Perangkat Master Online / Offline */}
+        <Card padding="lg" className="lg:col-span-3 space-y-3 overflow-hidden">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-[10px] bg-good-soft text-good-text flex items-center justify-center shrink-0">
+                <Smartphone className="w-5 h-5" strokeWidth={1.75} />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-ink">Perangkat kasir terpusat</h3>
+                <p className="text-[11px] text-muted">
+                  Status online/offline dan waktu aktif terakhir perangkat Master Pairing
+                </p>
+              </div>
+            </div>
+            <Badge tone={activeDevices.length > 0 ? 'emerald' : 'slate'}>
+              {activeDevices.length} aktif
+            </Badge>
+          </div>
+
+          {masterDevices.length === 0 ? (
+            <div className="py-10 rounded-[14px] bg-frame-bg/60 border border-dashed border-line text-center text-xs text-muted px-4">
+              Belum ada perangkat kasir yang terhubung memakai Master Pairing Code. Buka <strong>/scan/masuk</strong> lalu masukkan kode di samping.
+            </div>
+          ) : (
+            <div className="overflow-x-auto -mx-2 px-2">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="text-[10px] font-semibold uppercase tracking-wider text-muted border-b border-line">
+                    <th className="py-2.5 px-2">Perangkat</th>
+                    <th className="py-2.5 px-2">Stan aktif</th>
+                    <th className="py-2.5 px-2">Status</th>
+                    <th className="py-2.5 px-2">Terakhir aktif</th>
+                    <th className="py-2.5 px-2 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line/60">
+                  {masterDevices.slice(0, 10).map((d) => (
+                    <tr key={d.id} className="hover:bg-frame-bg/40">
+                      <td className="py-2.5 px-2">
+                        <div className="font-semibold text-ink">{d.label}</div>
+                        <div className="text-[10px] text-muted font-mono">{d.ip || '-'}</div>
+                      </td>
+                      <td className="py-2.5 px-2 text-ink">
+                        {d.current_tenant_name || (
+                          <span className="text-muted italic">Belum memilih stan</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-2">
+                        {d.revoked_at ? (
+                          <StatusPill label="Dicabut" variant="bad" icon={Unplug} />
+                        ) : d.online ? (
+                          <StatusPill label="Online" variant="good" icon={Wifi} />
+                        ) : (
+                          <StatusPill label="Offline" variant="neutral" icon={WifiOff} />
+                        )}
+                      </td>
+                      <td className="py-2.5 px-2 text-muted whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="w-3 h-3" aria-hidden="true" />
+                          {formatDateTimeWib(d.last_seen_at)}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-2 text-right">
+                        {!d.revoked_at ? (
+                          <button
+                            type="button"
+                            onClick={() => handleRevokeMasterDevice(d)}
+                            disabled={revokingMasterId === d.id}
+                            className="min-h-[32px] px-2.5 rounded-[8px] bg-bad-soft hover:bg-bad/15 text-bad-text text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Unplug className="w-3 h-3" />
+                            <span>Putus paksa</span>
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-muted">-</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+      </div>
 
       {/* Tenant Cards Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
         {loading ? (
-          <div className="col-span-full py-16 text-center text-ink-secondary">
-            <div className="inline-block w-8 h-8 border-2 border-brand-blue border-t-transparent rounded-full animate-spin mb-3"></div>
+          <div className="col-span-full py-16 text-center text-muted">
+            <div className="inline-block w-8 h-8 border-2 border-[#4688BD] border-t-transparent rounded-full animate-spin mb-3" />
             <p className="text-xs">Memuat daftar stan kantin...</p>
           </div>
         ) : tenants.length === 0 ? (
-          <Card padding="lg" className="col-span-full py-16 text-center text-ink-secondary">
+          <Card padding="lg" className="col-span-full py-16 text-center text-muted">
             <Store className="w-10 h-10 mx-auto text-slate-300 mb-2" strokeWidth={1.5} />
             <p className="text-sm font-semibold text-ink">Belum ada stan kantin terdaftar</p>
-            <p className="text-xs text-ink-muted mt-1">
-              Klik tombol &quot;Tambah Stan Kantin&quot; untuk mendaftarkan stan baru.
+            <p className="text-xs text-muted mt-1">
+              Klik tombol &quot;Tambah stan kantin&quot; untuk mendaftarkan stan baru.
             </p>
           </Card>
         ) : (
@@ -225,46 +531,64 @@ export default function AdminTenantsPage() {
               }}
             >
               <div>
-                {/* Top Badge & Title */}
                 <div className="flex items-start justify-between gap-3 mb-3">
-                  <div className="min-w-0">
-                    <span className="text-[11px] font-semibold uppercase tracking-wider px-2.5 py-0.5 rounded-md bg-blue-50 text-brand-blue border border-blue-100 inline-block">
-                      {t.stall || 'Stan Umum'}
-                    </span>
-                    <h3 className="font-bold text-base text-ink mt-2 group-hover:text-brand-blue transition-colors truncate">
-                      {t.name}
-                    </h3>
+                  <div className="flex items-center gap-3 min-w-0">
+                    {t.has_logo ? (
+                      <img
+                        src={`/api/tenants/${t.id}/avatar`}
+                        alt={t.name}
+                        className="w-11 h-11 rounded-[12px] object-cover border border-line shrink-0"
+                      />
+                    ) : (
+                      <div className="w-11 h-11 rounded-[12px] bg-accent-soft text-accent-icon flex items-center justify-center shrink-0">
+                        <Store className="w-5 h-5" strokeWidth={1.75} />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-md bg-accent-soft text-accent-text inline-block">
+                        {t.stall || 'Stan Umum'}
+                      </span>
+                      <h3 className="font-bold text-base text-ink mt-1 group-hover:text-accent-text transition-colors truncate">
+                        {t.name}
+                      </h3>
+                    </div>
                   </div>
-                  <Badge tone={t.active ? 'emerald' : 'slate'} dot>
-                    {t.active ? 'Aktif' : 'Tutup'}
-                  </Badge>
+                  <StatusPill
+                    label={t.active ? 'Aktif' : 'Ditangguhkan'}
+                    variant={t.active ? 'good' : 'neutral'}
+                  />
                 </div>
 
-                {/* Info Fields */}
-                <div className="space-y-2.5 text-xs text-ink-secondary py-3.5 border-y border-slate-100 my-3">
+                {t.bank_change_pending && (
+                  <div className="mb-2 px-2.5 py-1.5 rounded-[10px] bg-warn-soft text-warn-text text-[11px] font-semibold">
+                    Perubahan rekening menunggu verifikasi Biro Keuangan
+                  </div>
+                )}
+
+                <div className="space-y-2 text-xs text-muted py-3 border-y border-line/70 my-3">
                   <div className="flex items-center gap-2">
-                    <User className="w-4 h-4 text-ink-muted shrink-0" strokeWidth={1.5} />
+                    <User className="w-4 h-4 text-muted shrink-0" strokeWidth={1.75} />
                     <span>
                       Pemilik: <strong className="text-ink">{t.owner || '-'}</strong>
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <CreditCard className="w-4 h-4 text-ink-muted shrink-0" strokeWidth={1.5} />
+                    <CreditCard className="w-4 h-4 text-muted shrink-0" strokeWidth={1.75} />
                     <span>
                       Rekening:{' '}
                       <strong className="font-mono text-ink">
-                        {t.bank_name} {t.bank_account}
+                        {t.bank_name || '-'} {t.bank_account || '-'}
                       </strong>
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <Smartphone className="w-4 h-4 text-ink-muted shrink-0" strokeWidth={1.5} />
+                    <Smartphone className="w-4 h-4 text-muted shrink-0" strokeWidth={1.75} />
                     <span>
-                      Perangkat Kasir:{' '}
+                      Perangkat:{' '}
                       {t.has_device ? (
-                        <span className="text-emerald-700 font-semibold">Terhubung</span>
+                        <span className="text-good-text font-semibold">Terhubung</span>
                       ) : (
-                        <span className="text-ink-muted italic">Belum terhubung</span>
+                        <span className="text-muted italic">Belum terhubung</span>
                       )}
                     </span>
                   </div>
@@ -273,7 +597,7 @@ export default function AdminTenantsPage() {
 
               {/* Action Buttons */}
               <div
-                className="space-y-2.5 pt-1"
+                className="space-y-2 pt-1"
                 onClick={(e) => e.stopPropagation()}
                 onKeyDown={(e) => e.stopPropagation()}
               >
@@ -281,42 +605,57 @@ export default function AdminTenantsPage() {
                   <button
                     type="button"
                     onClick={() => handleIssueCode(t.id, t.name)}
-                    className="min-h-[40px] flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-blue-50 hover:bg-blue-100 text-brand-blue border border-blue-200 text-xs font-semibold transition-colors cursor-pointer"
+                    className="min-h-[38px] flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-[10px] bg-accent-soft hover:bg-[#DCEAF5] text-accent-text text-xs font-semibold transition-colors cursor-pointer"
                   >
-                    <KeyRound className="w-3.5 h-3.5" strokeWidth={1.5} />
-                    <span>Kode Pairing</span>
+                    <KeyRound className="w-3.5 h-3.5" strokeWidth={1.75} />
+                    <span>Kode stan</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => handleRevokeDevice(t.id, t.name)}
                     disabled={!t.has_device}
-                    className="min-h-[40px] flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-subtle hover:bg-slate-100 text-ink-secondary border border-line text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                    className="min-h-[38px] flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-[10px] bg-frame-bg hover:bg-slate-200/70 text-ink border border-line text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
                   >
-                    <Unplug className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    <Unplug className="w-3.5 h-3.5" strokeWidth={1.75} />
                     <span>Putus HP</span>
                   </button>
                 </div>
 
-                <div className="flex items-center justify-end gap-2 pt-1">
+                <div className="flex items-center justify-between gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() => handleOpenModal(t)}
-                    aria-label={`Ubah stan ${t.name}`}
-                    title="Ubah stan"
-                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-subtle hover:bg-blue-50 text-ink-secondary hover:text-brand-blue border border-line transition-colors cursor-pointer"
+                    onClick={() => handleToggleActive(t)}
+                    className={`min-h-[38px] px-3 rounded-[10px] text-xs font-semibold inline-flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                      t.active
+                        ? 'bg-warn-soft hover:bg-[#FFE8BE] text-warn-text border-warn/30'
+                        : 'bg-good-soft hover:bg-[#CDEEDB] text-good-text border-good/30'
+                    }`}
                   >
-                    <Edit2 className="w-4 h-4" strokeWidth={1.5} />
+                    <Power className="w-3.5 h-3.5" strokeWidth={1.75} />
+                    <span>{t.active ? 'Tangguhkan' : 'Aktifkan'}</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDelete(t.id, t.name)}
-                    aria-label={`Hapus stan ${t.name}`}
-                    title="Hapus stan"
-                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" strokeWidth={1.5} />
-                  </button>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenModal(t)}
+                      aria-label={`Ubah stan ${t.name}`}
+                      title="Ubah profil stan"
+                      className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-[10px] bg-frame-bg hover:bg-accent-soft text-muted hover:text-accent-text border border-line transition-colors cursor-pointer"
+                    >
+                      <Edit2 className="w-4 h-4" strokeWidth={1.75} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(t.id, t.name)}
+                      aria-label={`Hapus stan ${t.name}`}
+                      title="Hapus stan"
+                      className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-[10px] bg-bad-soft hover:bg-bad/15 text-bad-text border border-bad/25 transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" strokeWidth={1.75} />
+                    </button>
+                  </div>
                 </div>
               </div>
             </Card>
@@ -326,133 +665,165 @@ export default function AdminTenantsPage() {
 
       {/* Modal Tambah / Edit Stan */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-surface border border-line rounded-2xl max-w-md w-full shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-line bg-subtle">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-surface border border-line rounded-[18px] max-w-lg w-full my-auto shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-line bg-surface-alt">
               <h3 className="font-bold text-sm text-ink flex items-center gap-2">
-                <Store className="w-4 h-4 text-brand-blue" strokeWidth={1.5} />
-                <span>{editingTenant ? `Ubah Stan: ${editingTenant.name}` : 'Tambah Stan Kantin Baru'}</span>
+                <Store className="w-4 h-4 text-[#4688BD]" strokeWidth={1.75} />
+                <span>{editingTenant ? `Ubah stan: ${editingTenant.name}` : 'Tambah stan kantin baru'}</span>
               </h3>
               <button
                 type="button"
                 onClick={() => setIsModalOpen(false)}
                 aria-label="Tutup modal"
-                className="min-w-[40px] min-h-[40px] flex items-center justify-center text-ink-muted hover:text-ink rounded-xl hover:bg-slate-100 transition-colors cursor-pointer"
+                className="w-9 h-9 flex items-center justify-center text-muted hover:text-ink rounded-lg hover:bg-frame-bg cursor-pointer"
               >
-                <X className="w-4 h-4" strokeWidth={1.5} />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSubmit} className="p-6 space-y-4">
+            <form onSubmit={handleSubmit} className="p-6 space-y-3.5 max-h-[78vh] overflow-y-auto">
               {errorMessage && (
-                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0" strokeWidth={1.5} />
+                <div className="p-3 rounded-xl bg-bad-soft border border-bad/25 text-bad-text text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
                   <span>{errorMessage}</span>
                 </div>
               )}
 
-              <div className="p-3 bg-blue-50 border border-blue-200/80 rounded-xl text-[11px] text-blue-900 leading-relaxed">
-                <strong>Catatan Kode Pairing:</strong> Anda tidak perlu mengetik kode di form ini. Setelah stan ditambahkan, klik tombol <strong>&quot;Kode Pairing&quot;</strong> pada kartu stan untuk menghasilkan kode kasir.
-              </div>
-
               <div>
-                <label className="block text-xs font-semibold text-ink mb-1.5">
-                  Nama Stan / Warung <span className="text-rose-500">*</span>
+                <label className="block text-xs font-semibold text-ink mb-1">
+                  Nama stan / warung <span className="text-bad">*</span>
                 </label>
                 <input
                   type="text"
                   required
                   value={formData.name}
                   onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                  placeholder="Contoh: Kantin Mbak Siti / Soto Ayam Barokah"
-                  className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-medium"
+                  placeholder="mis. Ayam Gunting / Bakso Mas Budi"
+                  className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
                 />
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-ink mb-1.5">
-                    Nomor / Lokasi Stan
-                  </label>
+                  <label className="block text-xs font-semibold text-ink mb-1">Nomor / lokasi</label>
                   <input
                     type="text"
                     value={formData.stall}
                     onChange={(e) => setFormData({ ...formData, stall: e.target.value })}
                     placeholder="Stan 01 / Pujasera"
-                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-medium"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
                   />
                 </div>
-
                 <div>
-                  <label className="block text-xs font-semibold text-ink mb-1.5">
-                    Nama Pemilik / Pengelola
-                  </label>
+                  <label className="block text-xs font-semibold text-ink mb-1">Nama pemilik</label>
                   <input
                     type="text"
                     value={formData.owner}
                     onChange={(e) => setFormData({ ...formData, owner: e.target.value })}
                     placeholder="Siti Rahayu"
-                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-medium"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-ink mb-1.5">Bank</label>
+                  <label className="block text-xs font-semibold text-ink mb-1">Kategori menu</label>
+                  <input
+                    type="text"
+                    value={formData.menu_category}
+                    onChange={(e) => setFormData({ ...formData, menu_category: e.target.value })}
+                    placeholder="Makanan Berat / Minuman"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-ink mb-1">Jam operasional</label>
+                  <input
+                    type="text"
+                    value={formData.open_hours}
+                    onChange={(e) => setFormData({ ...formData, open_hours: e.target.value })}
+                    placeholder="10:00 – 16:00 WIB"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-ink mb-1">Kontak / WhatsApp</label>
+                  <input
+                    type="text"
+                    value={formData.contact_phone}
+                    onChange={(e) => setFormData({ ...formData, contact_phone: e.target.value })}
+                    placeholder="0812-xxxx-xxxx"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-ink mb-1">Deskripsi singkat</label>
+                  <input
+                    type="text"
+                    value={formData.description}
+                    onChange={(e) => setFormData({ ...formData, description: e.target.value })}
+                    placeholder="Info menu unggulan stan"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-ink mb-1">Bank / e-wallet</label>
                   <input
                     type="text"
                     value={formData.bank_name}
                     onChange={(e) => setFormData({ ...formData, bank_name: e.target.value })}
-                    placeholder="BCA / Mandiri / BRI"
-                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-medium"
+                    placeholder="BCA / Mandiri / GoPay"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
                   />
                 </div>
-
                 <div>
-                  <label className="block text-xs font-semibold text-ink mb-1.5">
-                    Nomor Rekening
-                  </label>
+                  <label className="block text-xs font-semibold text-ink mb-1">Nomor rekening</label>
                   <input
                     type="text"
                     value={formData.bank_account}
                     onChange={(e) => setFormData({ ...formData, bank_account: e.target.value })}
                     placeholder="1234567890"
-                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-mono font-bold"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink font-mono font-semibold focus:bg-surface focus:outline-none focus:border-[#4688BD]"
                   />
                 </div>
               </div>
 
-              <div>
-                <label className="min-h-[44px] flex items-center gap-2.5 p-3 rounded-xl bg-subtle border border-line cursor-pointer hover:bg-blue-50/40 transition-colors">
-                  <input
-                    type="checkbox"
-                    checked={formData.active}
-                    onChange={(e) => setFormData({ ...formData, active: e.target.checked })}
-                    className="rounded border-slate-300 text-brand-blue focus:ring-brand-blue w-4 h-4 cursor-pointer"
-                  />
-                  <span className="text-xs font-semibold text-ink">Stan Beroperasi Aktif</span>
-                </label>
-              </div>
+              <label className="min-h-[42px] flex items-center gap-2.5 p-3 rounded-xl bg-frame-bg border border-line cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={formData.active}
+                  onChange={(e) => setFormData({ ...formData, active: e.target.checked })}
+                  className="rounded border-slate-300 text-[#4688BD] w-4 h-4 cursor-pointer"
+                />
+                <span className="text-xs font-semibold text-ink">Stan beroperasi aktif</span>
+              </label>
 
-              <div className="flex items-center justify-end gap-2.5 pt-4 border-t border-slate-100">
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-line">
                 <button
                   type="button"
                   onClick={() => setIsModalOpen(false)}
-                  className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold text-ink-secondary hover:text-ink bg-subtle hover:bg-slate-200/70 border border-line transition-colors cursor-pointer"
+                  className="min-h-[40px] px-4 rounded-xl text-xs font-semibold text-muted hover:text-ink bg-frame-bg border border-line cursor-pointer"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="min-h-[40px] px-5 py-2 rounded-xl text-xs font-semibold text-white bg-brand-blue hover:bg-brand-blue-hover transition-colors disabled:opacity-50 cursor-pointer"
+                  className="min-h-[40px] px-5 rounded-xl text-xs font-semibold text-white bg-[#4688BD] hover:bg-[#366E9B] disabled:opacity-50 cursor-pointer"
                 >
                   {submitting
                     ? 'Menyimpan...'
                     : editingTenant
-                    ? 'Simpan Perubahan'
-                    : 'Tambahkan Stan'}
+                      ? 'Simpan perubahan'
+                      : 'Tambahkan stan'}
                 </button>
               </div>
             </form>
@@ -460,72 +831,55 @@ export default function AdminTenantsPage() {
         </div>
       )}
 
-      {/* Modal Kode Pairing HP Kasir */}
+      {/* Modal Kode Pairing Per-Stan (Cadangan) */}
       {pairingModal.open && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-surface border border-line rounded-2xl max-w-sm w-full p-6 text-center shadow-2xl">
-            <div className="w-12 h-12 rounded-2xl bg-blue-50 text-brand-blue mx-auto flex items-center justify-center mb-4 border border-blue-100">
-              <KeyRound className="w-6 h-6" strokeWidth={1.5} />
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-surface border border-line rounded-[18px] max-w-sm w-full p-6 text-center shadow-2xl">
+            <div className="w-12 h-12 rounded-2xl bg-accent-soft text-accent-icon mx-auto flex items-center justify-center mb-4">
+              <KeyRound className="w-6 h-6" strokeWidth={1.75} />
             </div>
-
-            <h3 className="font-bold text-lg text-ink">Kode Pairing HP Kasir</h3>
-            <p className="text-xs text-brand-blue font-semibold mt-1">{pairingModal.tenantName}</p>
-
-            <div className="my-5 p-5 rounded-2xl bg-blue-50/70 border border-blue-200">
-              <div className="font-mono text-3xl font-extrabold text-brand-blue tracking-widest select-all">
+            <h3 className="font-bold text-lg text-ink">Kode pairing cadangan stan</h3>
+            <p className="text-xs text-accent-text font-semibold mt-1">{pairingModal.tenantName}</p>
+            <div className="my-5 p-5 rounded-2xl bg-accent-soft border border-accent/25">
+              <div className="font-mono text-3xl font-extrabold text-ink tracking-widest select-all">
                 {pairingModal.code}
               </div>
-              <p className="text-xs text-ink-secondary mt-2.5 leading-relaxed">
-                Buka <strong>/scan/masuk</strong> di HP kasir, lalu masukkan kode aktivasi di atas.
+              <p className="text-xs text-muted mt-2.5 leading-relaxed">
+                Berlaku 15 menit (sekali pakai). Untuk pairing seluruh stan sekaligus, gunakan <strong>Master Pairing Code</strong>.
               </p>
             </div>
-
             <button
               type="button"
               onClick={() => setPairingModal({ open: false, tenantName: '', code: '' })}
-              className="w-full min-h-[42px] py-2.5 rounded-xl bg-brand-blue hover:bg-brand-blue-hover text-white text-xs font-semibold transition-colors cursor-pointer"
+              className="w-full min-h-[42px] rounded-xl bg-[#4688BD] hover:bg-[#366E9B] text-white text-xs font-semibold cursor-pointer"
             >
-              Selesai & Tutup
+              Selesai & tutup
             </button>
           </div>
         </div>
       )}
 
-      {/* Info / Restriction Modal */}
+      {/* Info Modal */}
       {infoModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
-          <div className="bg-surface rounded-2xl max-w-md w-full shadow-2xl border border-line overflow-hidden">
-            <div className="p-6">
-              <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-600 mb-4 mx-auto">
-                <AlertCircle className="w-6 h-6" strokeWidth={1.5} />
-              </div>
-
-              <h3 className="text-base font-bold text-ink text-center mb-2">{infoModal.title}</h3>
-
-              <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 mb-4">
-                <p className="text-xs text-amber-900 leading-relaxed text-left whitespace-pre-line">
-                  {infoModal.message}
-                </p>
-              </div>
-
-              <div className="text-xs text-ink-secondary space-y-1.5 mb-5 bg-subtle p-3.5 rounded-xl border border-line">
-                <p className="font-semibold text-ink">Mengapa ini terjadi?</p>
-                <p>
-                  Sistem menjaga <strong>integritas riwayat transaksi dan pencairan dana</strong>. Stan yang sudah memiliki transaksi tidak boleh dihapus agar rekapitulasi audit keuangan tetap akurat.
-                </p>
-                <p className="pt-1">
-                  <strong>Solusi:</strong> Nonaktifkan stan melalui menu edit (centang status stan).
-                </p>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setInfoModal(null)}
-                className="w-full min-h-[42px] py-2.5 px-4 rounded-xl text-xs font-semibold text-white bg-ink hover:bg-slate-800 transition-colors cursor-pointer"
-              >
-                Saya Mengerti
-              </button>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-[1px]">
+          <div className="bg-surface rounded-[18px] max-w-md w-full shadow-2xl border border-line p-6 space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-warn-soft flex items-center justify-center text-warn-text mx-auto">
+              <AlertCircle className="w-6 h-6" />
             </div>
+            <h3 className="text-base font-bold text-ink text-center">{infoModal.title}</h3>
+            <div className="bg-warn-soft rounded-xl p-3.5 text-xs text-warn-text whitespace-pre-line">
+              {infoModal.message}
+            </div>
+            <p className="text-xs text-muted">
+              Stan yang memiliki riwayat transaksi tidak dapat dihapus demi integritas audit keuangan. Gunakan tombol <strong>Tangguhkan</strong> untuk menonaktifkan stan sementara.
+            </p>
+            <button
+              type="button"
+              onClick={() => setInfoModal(null)}
+              className="w-full min-h-[40px] rounded-xl text-xs font-semibold text-white bg-ink hover:bg-slate-800 cursor-pointer"
+            >
+              Saya mengerti
+            </button>
           </div>
         </div>
       )}

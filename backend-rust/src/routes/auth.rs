@@ -589,6 +589,91 @@ pub async fn finance_auth_middleware(
     ))
 }
 
+/// Middleware ketat khusus manajemen akun Finance: HANYA role `finance` (tidak mengizinkan `admin`).
+pub async fn strict_finance_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
+    let now_unix = Utc::now().timestamp();
+    if let Some(cookie) = jar.get(FINANCE_COOKIE) {
+        match crypto::decode_admin_session_checked(&state.config.qr_key, cookie.value(), now_unix) {
+            Ok(mut decoded) if decoded.session.role == "finance" => {
+                let db_state = match crate::db::get_auth_user_state(
+                    &state.pool,
+                    decoded.session.user_id,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::error!(
+                            "Gagal memverifikasi status user finance di database: {}",
+                            e
+                        );
+                        return Err(unauthorized_json(
+                            "Sesi tidak dapat diverifikasi saat ini. Silakan login kembali.",
+                        ));
+                    }
+                };
+                if let Some(u) = verify_session_against_db_state(
+                    &decoded.session,
+                    db_state.as_ref(),
+                    &["finance"],
+                ) {
+                    decoded.session.display_name = u.display_name;
+                    return Ok(run_with_sliding_session(
+                        &state,
+                        FINANCE_COOKIE,
+                        &decoded,
+                        req,
+                        next,
+                    )
+                    .await);
+                }
+                return Err(unauthorized_json(
+                    "Sesi Biro Keuangan tidak lagi aktif atau telah dicabut. Silakan login kembali.",
+                ));
+            }
+            Err(AdminSessionDecodeError::Expired) => {
+                return Err(unauthorized_json(
+                    "Sesi Biro Keuangan telah kedaluwarsa karena tidak aktif lebih dari 15 menit. Silakan login kembali.",
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // Jika hanya membawa sesi admin tanpa sesi finance, tolak dengan 403 Forbidden.
+    if let Some(cookie) = jar.get(ADMIN_COOKIE) {
+        if let Ok(decoded) =
+            crypto::decode_admin_session_checked(&state.config.qr_key, cookie.value(), now_unix)
+        {
+            if decoded.session.role == "admin" {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "Akses ditolak: endpoint ini khusus akun Biro Keuangan."
+                    })),
+                ));
+            }
+        }
+    }
+
+    Err(unauthorized_json(
+        "Akses ditolak: Anda harus login sebagai Biro Keuangan terlebih dahulu.",
+    ))
+}
+
+pub fn get_strict_finance_user_id(jar: &CookieJar, key: &[u8]) -> Option<i64> {
+    let now_unix = Utc::now().timestamp();
+    jar.get(FINANCE_COOKIE)
+        .and_then(|c| crypto::decode_admin_session(key, c.value(), now_unix))
+        .filter(|s| s.role == "finance")
+        .map(|s| s.user_id)
+}
+
 pub async fn handle_auth_logout(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,

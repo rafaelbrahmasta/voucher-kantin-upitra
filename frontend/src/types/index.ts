@@ -50,6 +50,106 @@ export interface VoucherHistoryItem {
   created_at: string
   voucher_date?: string
   used_at?: string | null
+  valid_from?: string | null
+  valid_until?: string | null
+  email_sent_at?: string | null
+  void_reason?: string | null
+}
+
+export interface RevealedVoucherQr {
+  ok: boolean
+  voucherId: number
+  staffName: string
+  staffEmail: string
+  unit: string
+  voucherDate: string
+  amount: number
+  status: string
+  validHours: string
+  shortCode: string
+  qrPayload: string
+  emailQueued: boolean
+  message: string
+}
+
+export interface AdminDashboardStats {
+  date: string
+  prevWorkday: string
+  issuedToday: number
+  usedToday: number
+  unusedToday: number
+  usedPct: number
+  nominalToday: number
+  totalTenants: number
+  issued30dTotal: number
+  redemption30dTotal: number
+  deltas: {
+    issued: number | null
+    used: number | null
+    unused: number | null
+    redemption30d: number | null
+  }
+  trend30d: Array<{
+    date: string
+    label: string
+    issued: number
+    used: number
+    current: number
+    previous: number
+  }>
+  busiestDays: Array<{
+    date: string
+    label: string
+    value: number
+    used: number
+    issued: number
+  }>
+  topTenants: Array<{
+    id: number
+    name: string
+    stall: string
+    today_count: number
+    today_amount: number
+    period_count: number
+    period_amount: number
+    has_device: boolean
+  }>
+}
+
+export interface FinanceDashboardStats {
+  date: string
+  payouts7d: Array<{
+    date: string
+    label: string
+    seriesA: number
+    seriesB: number
+  }>
+  deltas: {
+    outToday: number | null
+    pendingConfirm: number | null
+    unclaimed: number | null
+    usedToday: number | null
+  }
+  recentPayouts: Array<{
+    id: number
+    receiptNo: string
+    tenantName: string
+    coveredDates: string
+    officer: string
+    status: 'transferred' | 'confirmed' | 'pending' | 'unpaid' | 'disputed' | 'cancelled' | string
+    total: number
+  }>
+}
+
+export interface PortalAccount {
+  id: number
+  role: 'admin' | 'finance' | string
+  username: string
+  display_name: string
+  is_active: boolean
+  failed_logins: number
+  locked_until: string | null
+  created_at: string
 }
 
 export interface Tenant {
@@ -62,6 +162,127 @@ export interface Tenant {
   active: boolean
   has_device: boolean
   device_time?: string
+  bank_change_pending?: boolean
+  bank_changed_at?: string | null
+  description?: string
+  menu_category?: string
+  open_hours?: string
+  contact_phone?: string
+  has_logo?: boolean
+  has_cover?: boolean
+}
+
+export interface MasterPairingInfo {
+  configured: boolean
+  code?: string
+  formattedCode?: string
+  qrPayload?: string
+  qrPngBase64?: string
+  codeVersion?: number
+  createdAt?: string
+  updatedAt?: string
+}
+
+export interface MasterDeviceInfo {
+  id: number
+  label: string
+  current_tenant_id: number | null
+  current_tenant_name: string | null
+  online: boolean
+  approved_at: string
+  last_seen_at: string | null
+  revoked_at: string | null
+  ip: string | null
+  user_agent: string
+}
+
+export interface PublicAppConfig {
+  demoMode: boolean
+  payoutCutoffWib: string | null
+  voucherValidHours: string
+}
+
+export interface TenantProfileData {
+  id: number
+  name: string
+  stall: string
+  owner: string
+  description: string
+  menuCategory: string
+  openHours: string
+  contactPhone: string
+  bankName: string
+  bankAccount: string
+  bankChangePending: boolean
+  bankChangedAt: string | null
+  active: boolean
+  hasDevice: boolean
+  hasLogo: boolean
+  hasCover: boolean
+  logoUrl: string | null
+  coverUrl: string | null
+}
+
+export interface ScanTenantOption {
+  id: number
+  name: string
+  stall: string
+  owner: string
+  menu_category: string
+  has_logo: boolean
+}
+
+export interface FinanceTenantBreakdownRow {
+  id: number
+  name: string
+  stall: string
+  active: boolean
+  bankChangePending: boolean
+  voucherCount: number
+  grossAmount: number
+  adjustmentAmount: number
+  netAmount: number
+  readyAmount: number
+  paidAmount: number
+  pendingAmount: number
+  unclaimedAmount: number
+}
+
+export interface FinanceTenantBreakdownResponse {
+  mode: 'day' | 'week' | 'month' | 'range' | string
+  dari: string
+  sampai: string
+  totals: {
+    voucherCount: number
+    grossAmount: number
+    adjustmentAmount: number
+    netAmount: number
+    readyAmount: number
+    paidAmount: number
+    pendingAmount: number
+    unclaimedAmount: number
+  }
+  tenants: FinanceTenantBreakdownRow[]
+}
+
+export interface FinanceLedgerEntry {
+  id: number
+  timestamp: string
+  action: string
+  label: string
+  receiptNo: string | null
+  tenantName: string | null
+  amount: number | null
+  officer: string
+  note: string
+}
+
+export interface FinanceLedgerResponse {
+  mode: string
+  dari: string
+  sampai: string
+  total: number
+  entries: FinanceLedgerEntry[]
 }
 
 export interface MenuItem {
@@ -309,6 +530,10 @@ export interface AuthSession {
   userId?: number
   tenantId?: number
   stall?: string
+  stallLocation?: string
+  masterPaired?: boolean
+  canSwitchStall?: boolean
+  deviceId?: number
 }
 
 // Kasir / Scan types

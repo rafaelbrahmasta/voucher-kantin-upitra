@@ -1,0 +1,160 @@
+/* Sistem Tema & Token Desain — Canteen UPITRA
+ * Mendukung:
+ * - data-theme="admin"   (Admin IT — Biru #4688BD)
+ * - data-theme="finance" (Biro Keuangan — Oranye #FFA500)
+ * - data-theme="kasir"   (Kasir Mobile-First — Biru #4688BD, font system-ui saja)
+ */
+
+:root {
+  /* Palet netral & semantik bersama */
+  --surface: #FFFFFF;
+  --surface-alt: #F9FAFB;
+  --frame-bg: #F3F6F4;
+
+  --good: #1F9D6B;
+  --good-soft: #E3F6EC;
+  --good-text: #146C49;
+
+  --bad: #E5484D;
+  --bad-soft: #FDECEC;
+  --bad-text: #B42329;
+
+  --cyan: #83D7EA;
+  --cyan-soft: #E6F7FB;
+  --cyan-ink: #1F2430;
+  --cyan-text: #0E5B6E;
+
+  --warn: #FFA500;
+  --warn-soft: #FFF4E0;
+  --warn-text: #8F5600;
+
+  /* Default fallback (admin biru) */
+  --accent: #4688BD;
+  --accent-hover: #366E9B;
+  --accent-soft: #EAF2F8;
+  --accent-ink: #FFFFFF;
+  --accent-text: #2B6291;
+  --accent-icon: #4688BD;
+  --accent-ring: rgba(70, 136, 189, 0.35);
+
+  --app-bg: #EEF0F6;
+  --ink: #151B2D;
+  --muted: #6B7280;
+  --line: #E5E7EB;
+
+  /* Font default sistem (aman untuk /scan dan fallback sebelum font variabel dimuat) */
+  --font-portal: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  --font-system: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+
+  /* Alias variabel lama agar halaman sekunder yang belum direfactor otomatis selaras */
+  --bg-page: var(--frame-bg);
+  --bg-surface: var(--surface);
+  --bg-subtle: #F7F9F8;
+  --border-subtle: var(--line);
+  --text-primary: var(--ink);
+  --text-secondary: var(--muted);
+  --text-muted: #767E8A;
+  --color-primary: var(--accent);
+  --color-primary-hover: var(--accent-hover);
+  --color-primary-soft: var(--accent-soft);
+  --color-accent: #FFA500;
+  --color-accent-hover: #E69500;
+  --color-accent-soft: #FFF4E0;
+  --color-success: var(--good);
+  --color-success-soft: var(--good-soft);
+  --color-danger: var(--bad);
+  --color-danger-soft: var(--bad-soft);
+  --color-indigo: #4688BD;
+}
+
+[data-theme='admin'] {
+  --accent: #4688BD;
+  --accent-hover: #366E9B;
+  --accent-soft: #EAF2F8;
+  --accent-ink: #FFFFFF;
+  --accent-text: #2B6291;
+  --accent-icon: #4688BD;
+  --accent-ring: rgba(70, 136, 189, 0.35);
+
+  --app-bg: #EEF0F6;
+  --frame-bg: #F3F6F4;
+  --surface: #FFFFFF;
+  --ink: #151B2D;
+  --muted: #5F6775;
+  --line: #E5E7EB;
+
+  --series-1: #4688BD;
+  --series-2: #83D7EA;
+  --series-3: #FFA500;
+  --series-4: #1F9D6B;
+
+  --bg-page: var(--frame-bg);
+  --bg-surface: var(--surface);
+  --border-subtle: var(--line);
+  --text-primary: var(--ink);
+  --text-secondary: var(--muted);
+  font-family: var(--font-portal);
+}
+
+[data-theme='finance'] {
+  --accent: #FFA500;
+  --accent-hover: #E69500;
+  --accent-soft: #FFF4E0;
+  --accent-ink: #1F2430;
+  --accent-text: #8F5600;
+  --accent-icon: #B86E00;
+  --accent-ring: rgba(230, 149, 0, 0.45);
+
+  --app-bg: linear-gradient(135deg, #FFB733 0%, #E69500 100%);
+  --frame-bg: #F3F6F4;
+  --surface: #FFFFFF;
+  --ink: #1F2430;
+  --muted: #5E6470;
+  --line: #EAE5DF;
+
+  --series-1: #FFA500;
+  --series-2: #4688BD;
+  --series-3: #83D7EA;
+  --series-4: #1F9D6B;
+
+  --bg-page: var(--frame-bg);
+  --bg-surface: var(--surface);
+  --border-subtle: var(--line);
+  --text-primary: var(--ink);
+  --text-secondary: var(--muted);
+  font-family: var(--font-portal);
+}
+
+[data-theme='kasir'] {
+  --accent: #4688BD;
+  --accent-hover: #366E9B;
+  --accent-soft: #EAF2F8;
+  --accent-ink: #FFFFFF;
+  --accent-text: #2B6291;
+  --accent-icon: #4688BD;
+  --accent-ring: rgba(70, 136, 189, 0.35);
+
+  --app-bg: #EEF0F6;
+  --frame-bg: #F3F6F4;
+  --surface: #FFFFFF;
+  --ink: #151B2D;
+  --muted: #5F6775;
+  --line: #E5E7EB;
+
+  --bg-page: var(--frame-bg);
+  --bg-surface: var(--surface);
+  --border-subtle: var(--line);
+  --text-primary: var(--ink);
+  --text-secondary: var(--muted);
+  /* Wajib system-ui saja di halaman kasir */
+  font-family: var(--font-system) !important;
+}
+
+.app-bg-canvas {
+  background: var(--app-bg);
+}
+
+.portal-focus:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--accent);
+}

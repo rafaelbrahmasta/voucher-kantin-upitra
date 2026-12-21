@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   XCircle,
   AlertCircle,
+  AlertTriangle,
   Clock,
   LogOut,
   ChevronRight,
@@ -12,13 +13,28 @@ import {
   Camera,
   List,
   Wallet,
+  Store,
+  Search,
+  Upload,
+  Save,
+  ArrowLeftRight,
+  Phone,
+  Clock3,
+  ShieldCheck,
 } from 'lucide-react'
 import { api, ApiError } from '../../services/api'
-import { ScanResult, TenantHistoryData, PayoutPending } from '../../types'
+import {
+  ScanResult,
+  TenantHistoryData,
+  PayoutPending,
+  TenantProfileData,
+} from '../../types'
 import { BrandLogo, Card, Badge } from '../../components/ui'
+import { CommandSearchModal, CommandSearchItem } from '../../components/ui/CommandSearchModal'
 
 // ─── Tipe tampilan utama ───────────────────────────────────────────────
-type View = 'scan' | 'result' | 'history' | 'payout'
+type View = 'scan' | 'result' | 'history' | 'payout' | 'profile'
+const MAX_IMAGE_SIZE_BYTES = 1_048_576
 
 const NAMA_BULAN_ID = [
   'Januari',
@@ -106,40 +122,30 @@ function ResultCard({
   const isOk = result.result === 'ok'
   const configs: Record<
     string,
-    { icon: React.ReactNode; color: string; bg: string; label: string; desc: string }
+    { icon: React.ReactNode; label: string; desc: string }
   > = {
     ok: {
-      icon: <CheckCircle2 className="w-10 h-10" strokeWidth={1.5} />,
-      color: 'text-emerald-700',
-      bg: 'border-emerald-200 bg-emerald-50/70',
-      label: 'Voucher Diterima!',
-      desc: `Rp${(result.amount ?? 0).toLocaleString('id')} berhasil diklaim`,
+      icon: <CheckCircle2 className="w-24 h-24 text-white" strokeWidth={2.2} aria-hidden="true" />,
+      label: 'Voucher diterima',
+      desc: `Rp${(result.amount ?? 0).toLocaleString('id-ID')} berhasil diklaim`,
     },
     invalid: {
-      icon: <XCircle className="w-10 h-10" strokeWidth={1.5} />,
-      color: 'text-rose-700',
-      bg: 'border-rose-200 bg-rose-50/70',
-      label: 'QR Tidak Valid',
-      desc: 'Kode voucher tidak dikenali atau rusak',
+      icon: <XCircle className="w-24 h-24 text-white" strokeWidth={2.2} aria-hidden="true" />,
+      label: 'QR tidak valid',
+      desc: result.message || 'Kode voucher tidak dikenali atau rusak',
     },
     used: {
-      icon: <AlertCircle className="w-10 h-10" strokeWidth={1.5} />,
-      color: 'text-amber-700',
-      bg: 'border-amber-200 bg-amber-50/70',
-      label: 'Sudah Digunakan',
+      icon: <AlertTriangle className="w-24 h-24 text-white" strokeWidth={2.2} aria-hidden="true" />,
+      label: 'Sudah digunakan',
       desc: 'Voucher ini sudah diklaim sebelumnya',
     },
     expired: {
-      icon: <Clock className="w-10 h-10" strokeWidth={1.5} />,
-      color: 'text-ink-secondary',
-      bg: 'border-line bg-subtle',
+      icon: <Clock className="w-24 h-24 text-white" strokeWidth={2.2} aria-hidden="true" />,
       label: 'Kedaluwarsa',
       desc: 'Voucher hari ini sudah tidak berlaku',
     },
     void: {
-      icon: <XCircle className="w-10 h-10" strokeWidth={1.5} />,
-      color: 'text-rose-700',
-      bg: 'border-rose-200 bg-rose-50/70',
+      icon: <XCircle className="w-24 h-24 text-white" strokeWidth={2.2} aria-hidden="true" />,
       label: 'Dibatalkan',
       desc: 'Voucher ini sudah dibatalkan',
     },
@@ -147,48 +153,66 @@ function ResultCard({
   const cfg = configs[result.result] ?? configs.invalid
 
   return (
-    <div className={`rounded-2xl border p-6 ${cfg.bg} flex flex-col gap-4 shadow-card`}>
-      {/* Status */}
-      <div className="flex items-center gap-4">
-        <div className={cfg.color}>{cfg.icon}</div>
-        <div>
-          <div className={`text-lg font-bold ${cfg.color}`}>{cfg.label}</div>
-          <div className="text-xs text-ink-secondary">{cfg.desc}</div>
-        </div>
+    <div
+      role="alertdialog"
+      aria-live="assertive"
+      data-theme="kasir"
+      className={`fixed inset-0 z-50 flex flex-col items-center justify-between p-6 text-white font-system ${
+        isOk ? 'bg-[#1F9D6B]' : 'bg-[#E5484D]'
+      }`}
+    >
+      <div className="pt-4 text-xs font-semibold uppercase tracking-widest text-white/90">
+        {isOk ? 'Berhasil' : 'Ditolak'}
       </div>
 
-      {/* Detail staf */}
-      {result.staff && (
-        <div className="bg-surface rounded-xl p-3.5 border border-line text-xs space-y-1.5">
-          <div className="flex justify-between">
-            <span className="text-ink-secondary">Pemilik Voucher</span>
-            <span className="font-bold text-ink">{result.staff}</span>
-          </div>
-          {result.unit && (
-            <div className="flex justify-between">
-              <span className="text-ink-secondary">Unit / Fakultas</span>
-              <span className="text-ink font-medium">{result.unit}</span>
-            </div>
-          )}
-          {isOk && result.amount && (
-            <div className="flex justify-between border-t border-slate-100 pt-1.5 mt-1.5">
-              <span className="text-ink-secondary font-medium">Nilai Voucher</span>
-              <span className="font-bold text-emerald-700">
-                Rp{result.amount.toLocaleString('id')}
-              </span>
-            </div>
-          )}
+      <div className="w-full max-w-sm flex flex-col items-center text-center gap-4 my-auto">
+        <div className="w-32 h-32 rounded-full bg-white/15 flex items-center justify-center">
+          {cfg.icon}
         </div>
-      )}
+        <div className="space-y-1.5">
+          <h2 className="text-3xl font-extrabold tracking-tight leading-tight">
+            {cfg.label}
+          </h2>
+          <p className="text-base font-medium text-white/95">{cfg.desc}</p>
+        </div>
 
-      <button
-        type="button"
-        onClick={onReset}
-        className="w-full min-h-[44px] flex items-center justify-center gap-2 bg-brand-blue hover:bg-brand-blue-hover text-white rounded-xl py-2.5 text-xs font-semibold shadow-card transition-colors cursor-pointer"
-      >
-        <RotateCcw className="w-4 h-4" strokeWidth={1.5} />
-        <span>Scan Berikutnya</span>
-      </button>
+        {result.staff && (
+          <div className="w-full bg-white text-[#151B2D] rounded-[16px] p-4 shadow-lg text-sm space-y-2 text-left mt-2">
+            <div className="flex justify-between gap-3">
+              <span className="text-[#5F6775]">Pemilik voucher</span>
+              <span className="font-bold text-right">{result.staff}</span>
+            </div>
+            {result.unit && (
+              <div className="flex justify-between gap-3">
+                <span className="text-[#5F6775]">Unit / fakultas</span>
+                <span className="font-medium text-right">{result.unit}</span>
+              </div>
+            )}
+            {isOk && result.amount !== undefined && (
+              <div className="flex justify-between gap-3 border-t border-slate-200 pt-2">
+                <span className="text-[#5F6775] font-medium">Nilai voucher</span>
+                <span className="font-extrabold text-[#146C49] tabular-nums">
+                  Rp{result.amount.toLocaleString('id-ID')}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="w-full max-w-sm pb-2">
+        <button
+          type="button"
+          onClick={onReset}
+          autoFocus
+          className={`w-full min-h-[56px] flex items-center justify-center gap-2.5 bg-white rounded-[16px] py-4 text-base font-extrabold shadow-lg active:scale-[0.99] transition-transform cursor-pointer ${
+            isOk ? 'text-[#146C49]' : 'text-[#B42329]'
+          }`}
+        >
+          <RotateCcw className="w-5 h-5" strokeWidth={2.2} aria-hidden="true" />
+          <span>Pindai lagi</span>
+        </button>
+      </div>
     </div>
   )
 }
@@ -199,9 +223,31 @@ function goToKasirLogin() {
 }
 
 export default function ScanPage() {
-  // State autentikasi
+  // State autentikasi & konfigurasi publik
   const [stallName, setStallName] = useState('')
   const [authLoading, setAuthLoading] = useState(true)
+  const [voucherValidHours, setVoucherValidHours] = useState('10:00 – 16:00 WIB')
+  const [canSwitchStall, setCanSwitchStall] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+
+  // State profil stan kantin
+  const [profile, setProfile] = useState<TenantProfileData | null>(null)
+  const [profileLoading, setProfileLoading] = useState(false)
+  const [profileSaving, setProfileSaving] = useState(false)
+  const [profileMessage, setProfileMessage] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null)
+  const [profileForm, setProfileForm] = useState({
+    name: '',
+    description: '',
+    menu_category: '',
+    open_hours: '10:00 – 16:00 WIB',
+    contact_phone: '',
+    bank_name: '',
+    bank_account: '',
+  })
+  const [logoPreview, setLogoPreview] = useState<string | null>(null)
+  const [coverPreview, setCoverPreview] = useState<string | null>(null)
+  const [uploadingKind, setUploadingKind] = useState<'logo' | 'cover' | null>(null)
+  const [mediaVersion, setMediaVersion] = useState<number>(0)
 
   // State view & scan
   const [view, setView] = useState<View>('scan')
@@ -252,19 +298,39 @@ export default function ScanPage() {
   const jsqrRef = useRef<any>(null)
   const [scannerLoading, setScannerLoading] = useState(false)
   const [scannerError, setScannerError] = useState<string | null>(null)
+  const [cameraActive, setCameraActive] = useState(false)
 
-  // ── Cek autentikasi kasir ───────────────────────────────────────────
+  // ── Cek autentikasi kasir & jam berlaku ─────────────────────────────
   useEffect(() => {
     checkAuth()
     return () => stopCamera()
   }, [])
 
+  // Shortcut global Ctrl+K / Cmd+K
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setSearchOpen((prev) => !prev)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
   const checkAuth = async () => {
     try {
-      const session = await api.kasir.me()
+      const [session, cfg] = await Promise.all([
+        api.kasir.me(),
+        api.config.get().catch(() => null),
+      ])
+      if (cfg && cfg.voucherValidHours && !cfg.demoMode) {
+        setVoucherValidHours(cfg.voucherValidHours)
+      }
       if (session.authenticated) {
         const name = session.stall || session.displayName || 'Stan Kantin'
         setStallName(name)
+        setCanSwitchStall(Boolean(session.canSwitchStall || session.masterPaired))
         localStorage.setItem(
           'upitra_kasir_session',
           JSON.stringify({
@@ -283,6 +349,55 @@ export default function ScanPage() {
       setAuthLoading(false)
     }
   }
+
+  // ── Muat profil stan kantin ─────────────────────────────────────────
+  const fetchProfile = useCallback(async () => {
+    setProfileLoading(true)
+    try {
+      const res = await api.kasir.getProfile()
+      const p = res.profile
+      setProfile(p)
+      setStallName(p.name)
+      setProfileForm({
+        name: p.name || '',
+        description: p.description || '',
+        menu_category: p.menuCategory || '',
+        open_hours: p.openHours || '10:00 – 16:00 WIB',
+        contact_phone: p.contactPhone || '',
+        bank_name: p.bankName || '',
+        bank_account: p.bankAccount || '',
+      })
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        goToKasirLogin()
+        return
+      }
+      setProfileMessage({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Gagal memuat profil stan.',
+      })
+    } finally {
+      setProfileLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (view === 'profile' && !authLoading) {
+      void fetchProfile()
+    }
+  }, [view, authLoading, fetchProfile])
+
+  // Bersihkan preview blob URL saat unmount / berubah
+  useEffect(() => {
+    return () => {
+      if (logoPreview) URL.revokeObjectURL(logoPreview)
+    }
+  }, [logoPreview])
+  useEffect(() => {
+    return () => {
+      if (coverPreview) URL.revokeObjectURL(coverPreview)
+    }
+  }, [coverPreview])
 
   // ── Muat riwayat bulanan stan ───────────────────────────────────────
   const fetchHistory = useCallback(async (month: string) => {
@@ -583,35 +698,54 @@ export default function ScanPage() {
     return loadJsqrFallback()
   }, [loadJsqrFallback])
 
-  // ── Inisialisasi Kamera & QR Scanner ────────────────────────────────
+  // ── Inisialisasi Kamera & QR Scanner (rear mobile + fallback webcam) ─
   const startCamera = useCallback(async () => {
     try {
       stopCamera()
       setScannerError(null)
-      const ready = await loadScannerLibs()
-      if (!ready) {
-        setInputMode('manual')
+      setCameraActive(false)
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setScannerError(
+          'Kamera tidak tersedia pada browser ini. Gunakan HTTPS/localhost atau tab Ketik Kode.'
+        )
         return
       }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 } },
-      })
+      const ready = await loadScannerLibs()
+      if (!ready) {
+        return
+      }
+      let stream: MediaStream
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 } },
+        })
+      } catch {
+        // Fallback ke webcam default (laptop / desktop)
+        stream = await navigator.mediaDevices.getUserMedia({ video: true })
+      }
       streamRef.current = stream
       if (videoRef.current) {
         videoRef.current.srcObject = stream
         videoRef.current.setAttribute('playsinline', 'true')
         await videoRef.current.play()
         scannerRef.current = true
+        setCameraActive(true)
         tick()
       }
-    } catch {
-      setInputMode('manual')
+    } catch (err: any) {
+      setCameraActive(false)
+      const msg =
+        err?.name === 'NotAllowedError'
+          ? 'Izin kamera ditolak oleh browser. Izinkan akses kamera lalu klik Coba Nyalakan Kamera, atau gunakan tab Ketik Kode.'
+          : 'Kamera tidak ditemukan atau sedang dipakai aplikasi lain. Gunakan tab Ketik Kode di bawah.'
+      setScannerError(msg)
     }
   }, [loadScannerLibs])
 
   const stopCamera = () => {
     scannerRef.current = false
     detectingRef.current = false
+    setCameraActive(false)
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current)
     }
@@ -745,15 +879,147 @@ export default function ScanPage() {
     }
   }
 
-  // ── Logout kasir ────────────────────────────────────────────────────
-  const handleLogout = async () => {
+  // ── Simpan profil & rekening stan ───────────────────────────────────
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!profileForm.name.trim()) {
+      setProfileMessage({ tone: 'err', text: 'Nama stan wajib diisi.' })
+      return
+    }
+    setProfileSaving(true)
+    setProfileMessage(null)
+    try {
+      const res = await api.kasir.updateProfile(profileForm)
+      setProfile(res.profile)
+      setStallName(res.profile.name)
+      setProfileMessage(
+        res.bankChangePending
+          ? {
+              tone: 'warn',
+              text: 'Profil tersimpan. Perubahan rekening ditandai menunggu verifikasi Biro Keuangan sebelum pencairan.',
+            }
+          : { tone: 'ok', text: 'Profil stan berhasil disimpan.' }
+      )
+    } catch (err: any) {
+      setProfileMessage({
+        tone: 'err',
+        text: err?.message || 'Gagal menyimpan profil stan.',
+      })
+    } finally {
+      setProfileSaving(false)
+    }
+  }
+
+  // ── Unggah logo / foto sampul stan (validasi <= 1 MB) ───────────────
+  const handleImageUpload = async (kind: 'logo' | 'cover', file: File | null) => {
+    if (!file) return
+    if (file.size > MAX_IMAGE_SIZE_BYTES) {
+      setProfileMessage({
+        tone: 'err',
+        text: `Ukuran file terlalu besar (${Math.round(file.size / 1024)} KB). Maksimal 1 MB.`,
+      })
+      return
+    }
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setProfileMessage({
+        tone: 'err',
+        text: 'Format gambar harus PNG, JPG, atau WebP.',
+      })
+      return
+    }
+
+    const previewUrl = URL.createObjectURL(file)
+    if (kind === 'logo') setLogoPreview(previewUrl)
+    else setCoverPreview(previewUrl)
+
+    setUploadingKind(kind)
+    setProfileMessage(null)
+    try {
+      await api.kasir.uploadProfileImage(kind, file)
+      setMediaVersion(Date.now())
+      await fetchProfile()
+      setProfileMessage({
+        tone: 'ok',
+        text: kind === 'logo' ? 'Foto profil/logo stan berhasil diperbarui.' : 'Foto sampul stan berhasil diperbarui.',
+      })
+      if (kind === 'logo') setLogoPreview(null)
+      else setCoverPreview(null)
+    } catch (err: any) {
+      setProfileMessage({
+        tone: 'err',
+        text: err?.message || 'Gagal mengunggah gambar.',
+      })
+    } finally {
+      setUploadingKind(null)
+    }
+  }
+
+  // ── Ganti stan (hanya untuk perangkat Master Pairing) ───────────────
+  const handleSwitchStall = async () => {
     try {
       localStorage.removeItem('upitra_kasir_session')
-      await fetch('/keluar', { method: 'POST' })
+      await api.kasir.logout('stall')
     } finally {
       goToKasirLogin()
     }
   }
+
+  // ── Logout kasir ────────────────────────────────────────────────────
+  const handleLogout = async () => {
+    try {
+      localStorage.removeItem('upitra_kasir_session')
+      await api.kasir.logout('all')
+    } finally {
+      goToKasirLogin()
+    }
+  }
+
+  const kasirCommandItems: CommandSearchItem[] = [
+    {
+      id: 'tab-scan',
+      label: 'Pindai QR Voucher',
+      group: 'Navigasi Kasir',
+      subtitle: 'Kamera & input kode manual',
+      icon: Camera,
+      onSelect: () => setView('scan'),
+    },
+    {
+      id: 'tab-history',
+      label: 'Riwayat Transaksi',
+      group: 'Navigasi Kasir',
+      subtitle: 'Rekap bulanan WIB',
+      icon: List,
+      onSelect: () => setView('history'),
+    },
+    {
+      id: 'tab-payout',
+      label: 'Pencairan Dana',
+      group: 'Navigasi Kasir',
+      subtitle: 'Konfirmasi pencairan dari Biro Keuangan',
+      icon: Wallet,
+      onSelect: () => setView('payout'),
+    },
+    {
+      id: 'tab-profile',
+      label: 'Profil Stan Kantin',
+      group: 'Navigasi Kasir',
+      subtitle: 'Identitas, foto, jam operasional & rekening',
+      icon: Store,
+      onSelect: () => setView('profile'),
+    },
+    ...(canSwitchStall
+      ? [
+          {
+            id: 'act-switch-stall',
+            label: 'Ganti Stan Kantin',
+            group: 'Aksi Cepat',
+            subtitle: 'Kembali ke pemilih stan Master Pairing',
+            icon: ArrowLeftRight,
+            onSelect: () => void handleSwitchStall(),
+          },
+        ]
+      : []),
+  ]
 
   const currentMonthWib = getCurrentMonthWib()
   const todayDateWib = getTodayDateWib()
@@ -761,9 +1027,12 @@ export default function ScanPage() {
 
   if (authLoading) {
     return (
-      <div className="min-h-screen bg-canvas flex items-center justify-center font-sans text-ink-secondary">
+      <div
+        data-theme="kasir"
+        className="min-h-screen bg-frame-bg flex items-center justify-center font-system text-muted"
+      >
         <div className="flex items-center gap-3">
-          <Loader2 className="w-5 h-5 animate-spin text-brand-blue" strokeWidth={1.5} />
+          <Loader2 className="w-5 h-5 animate-spin text-[#4688BD]" strokeWidth={1.75} />
           <span className="text-xs font-semibold">Memuat portal kasir UPITRA...</span>
         </div>
       </div>
@@ -771,67 +1040,58 @@ export default function ScanPage() {
   }
 
   return (
-    <div className="min-h-screen bg-canvas text-ink font-sans flex flex-col max-w-md mx-auto border-x border-line">
-      {/* ── Header ── */}
+    <div
+      data-theme="kasir"
+      className="min-h-screen bg-frame-bg text-ink font-system flex flex-col max-w-md mx-auto border-x border-line"
+    >
+      {/* ── Header ringkas mobile-first ── */}
       <header className="sticky top-0 z-30 bg-surface border-b border-line px-4 py-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <BrandLogo variant="compact" size="sm" />
             <div className="min-w-0">
-              <div className="text-xs font-extrabold text-ink leading-tight truncate">
-                {stallName}
+              <div className="flex items-center gap-1.5 min-w-0">
+                <div className="text-sm font-bold text-ink leading-tight truncate">
+                  {stallName}
+                </div>
               </div>
-              <div className="text-[10px] text-brand-blue font-semibold uppercase tracking-wider">
-                Kasir UPITRA
+              <div className="text-[11px] text-accent-text font-semibold">
+                Kasir Canteen UPITRA
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              aria-label="Cari cepat (Ctrl+K)"
+              title="Pencarian cepat (Ctrl+K)"
+              className="min-h-[40px] w-[40px] flex items-center justify-center text-muted hover:text-ink bg-surface hover:bg-frame-bg border border-line rounded-[12px] transition-colors cursor-pointer"
+            >
+              <Search className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+            </button>
             <button
               type="button"
               onClick={handleLogout}
-              className="min-h-[40px] flex items-center gap-1.5 text-xs text-ink-secondary hover:text-rose-600 bg-surface hover:bg-rose-50 border border-line hover:border-rose-200 px-3 py-1.5 rounded-xl transition-colors font-semibold cursor-pointer"
+              className="min-h-[40px] flex items-center gap-1.5 text-xs text-muted hover:text-bad-text bg-surface hover:bg-bad-soft border border-line hover:border-bad/30 px-3 py-1.5 rounded-[12px] transition-colors font-semibold cursor-pointer"
             >
-              <LogOut className="w-4 h-4" strokeWidth={1.5} />
-              <span className="hidden sm:inline">Keluar</span>
+              <LogOut className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              <span>Keluar</span>
             </button>
           </div>
         </div>
-
-        {/* Tab nav */}
-        <div className="flex gap-1.5 mt-3 bg-subtle p-1 rounded-xl border border-line">
-          {[
-            { id: 'scan', label: 'Scanner', icon: Camera },
-            { id: 'history', label: 'Riwayat', icon: List },
-            { id: 'payout', label: 'Pencairan', icon: Wallet },
-          ].map(({ id, label, icon: Icon }) => (
-            <button
-              type="button"
-              key={id}
-              onClick={() => setView(id as View)}
-              className={`flex-1 min-h-[40px] flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                view === id
-                  ? 'bg-brand-blue text-white shadow-card'
-                  : 'text-ink-secondary hover:text-ink'
-              }`}
-            >
-              <Icon className="w-4 h-4" strokeWidth={1.5} />
-              <span>{label}</span>
-            </button>
-          ))}
-        </div>
       </header>
 
-      {/* ── Main content ── */}
-      <main className="flex-1 p-4 space-y-4 overflow-y-auto">
+      {/* ── Main content (padding bawah untuk nav tab besar) ── */}
+      <main className="flex-1 p-4 pb-24 space-y-4 overflow-y-auto">
         {/* Security & Operating Hours Banner */}
         <Card padding="sm" className="flex items-center justify-between gap-2 text-[11px]">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <span className="w-2 h-2 rounded-full bg-brand-emerald shrink-0"></span>
-            <span className="font-bold text-ink">10:00 – 16:00 WIB</span>
-            <span className="text-ink-muted">|</span>
-            <span className="text-emerald-700 font-medium">Proteksi Kriptografis</span>
+            <span className="font-bold text-ink truncate">
+              {voucherValidHours}
+            </span>
           </div>
           <Badge tone="emerald">HMAC-SHA256</Badge>
         </Card>
@@ -853,7 +1113,7 @@ export default function ScanPage() {
                     </div>
                   )}
 
-                {/* Error pemindai (pustaka gagal dimuat) */}
+                {/* Error pemindai / kamera */}
                 {scannerError && (
                   <div className="bg-rose-50 border border-rose-200 text-rose-700 text-[11px] p-3 rounded-xl flex items-start gap-2">
                     <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" strokeWidth={1.5} />
@@ -865,11 +1125,12 @@ export default function ScanPage() {
                           setScannerError(null)
                           barcodeDetectorRef.current = null
                           jsqrRef.current = null
+                          setInputMode('camera')
                           void startCamera()
                         }}
                         className="mt-2 inline-flex items-center gap-1 text-xs text-brand-blue underline underline-offset-4 font-semibold hover:text-brand-blue-hover cursor-pointer"
                       >
-                        Coba Lagi
+                        Coba nyalakan kamera
                       </button>
                     </div>
                   </div>
@@ -929,9 +1190,16 @@ export default function ScanPage() {
                           <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />
                           <span>Memproses voucher...</span>
                         </div>
+                      ) : scannerLoading ? (
+                        <div className="flex items-center gap-2 bg-slate-900/80 backdrop-blur rounded-full px-4 py-1.5 text-xs text-slate-200 font-medium">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />
+                          <span>Memuat pemindai QR...</span>
+                        </div>
                       ) : (
                         <div className="bg-slate-900/80 backdrop-blur rounded-full px-4 py-1.5 text-xs text-slate-200 font-medium">
-                          Arahkan kamera ke QR code voucher
+                          {cameraActive
+                            ? 'Arahkan kamera ke QR code voucher'
+                            : 'Menunggu izin kamera...'}
                         </div>
                       )}
                     </div>
@@ -954,7 +1222,7 @@ export default function ScanPage() {
                           type="text"
                           value={manualCode}
                           onChange={(e) => setManualCode(e.target.value)}
-                          placeholder="Contoh: UP-2026-X89K2P atau kode dari email"
+                          placeholder="mis. UP-2026-X89K2P atau kode dari email"
                           className="w-full min-h-[44px] bg-subtle border border-line text-ink rounded-xl px-4 py-3 text-sm focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-mono font-bold"
                           autoComplete="off"
                           autoFocus
@@ -1361,7 +1629,7 @@ export default function ScanPage() {
                       required
                       autoFocus
                       disabled={payoutSubmitting === 'dispute'}
-                      placeholder="Contoh: Nominal yang diterima tidak sesuai dengan kuitansi."
+                      placeholder="mis. Nominal yang diterima tidak sesuai dengan kuitansi."
                       className="w-full bg-subtle border border-line text-ink rounded-xl px-3 py-2.5 text-xs focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue resize-none disabled:opacity-60"
                     />
                     <div className="flex justify-between text-[10px] text-ink-secondary">
@@ -1414,19 +1682,330 @@ export default function ScanPage() {
                 </div>
               </Card>
             )}
+          </div>
+        )}
 
-            <button
-              type="button"
-              onClick={() => void fetchPendingPayout()}
-              disabled={payoutLoaded && payoutSubmitting !== null}
-              className="w-full min-h-[42px] flex items-center justify-center gap-2 bg-surface hover:bg-slate-50 border border-line rounded-xl py-2.5 text-xs font-semibold text-ink transition-colors shadow-card cursor-pointer disabled:opacity-40"
-            >
-              <RotateCcw className="w-3.5 h-3.5 text-brand-blue" strokeWidth={1.5} />
-              <span>Refresh Data</span>
-            </button>
+        {/* ======= VIEW: PROFIL STAN KANTIN ======= */}
+        {view === 'profile' && (
+          <div className="space-y-4">
+            {profileMessage && (
+              <div
+                className={`text-[11px] p-3 rounded-xl font-medium border ${
+                  profileMessage.tone === 'ok'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : profileMessage.tone === 'warn'
+                    ? 'bg-amber-50 border-amber-200 text-amber-900'
+                    : 'bg-rose-50 border-rose-200 text-rose-700'
+                }`}
+              >
+                {profileMessage.text}
+              </div>
+            )}
+
+            {profileLoading && !profile ? (
+              <Card padding="sm" className="flex items-center justify-center gap-2 py-10">
+                <Loader2 className="w-4 h-4 animate-spin text-brand-blue" />
+                <span className="text-xs text-ink-secondary">Memuat profil stan...</span>
+              </Card>
+            ) : profile ? (
+              <>
+                {/* Kartu pratinjau profil stan */}
+                <Card padding="none" className="overflow-hidden">
+                  <div className="relative h-28 bg-slate-200">
+                    {coverPreview || profile.coverUrl ? (
+                      <img
+                        src={
+                          coverPreview ||
+                          `${profile.coverUrl}${mediaVersion ? `?t=${mediaVersion}` : ''}`
+                        }
+                        alt={`Sampul ${profile.name}`}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full bg-gradient-to-r from-[#4688BD] to-[#316796]" />
+                    )}
+                    <label className="absolute right-2.5 bottom-2.5 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900/75 text-white text-[11px] font-semibold cursor-pointer hover:bg-slate-900">
+                      {uploadingKind === 'cover' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" />
+                      )}
+                      <span>Ganti sampul</span>
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        className="hidden"
+                        disabled={uploadingKind !== null}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0] ?? null
+                          e.target.value = ''
+                          void handleImageUpload('cover', f)
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="p-4 pt-0 -mt-8 relative flex flex-col gap-3">
+                    <div className="flex items-end justify-between gap-3">
+                      <div className="relative">
+                        {logoPreview || profile.logoUrl ? (
+                          <img
+                            src={
+                              logoPreview ||
+                              `${profile.logoUrl}${mediaVersion ? `?t=${mediaVersion}` : ''}`
+                            }
+                            alt={profile.name}
+                            className="w-16 h-16 rounded-2xl object-cover border-2 border-surface bg-surface shadow-sm"
+                          />
+                        ) : (
+                          <div className="w-16 h-16 rounded-2xl border-2 border-surface bg-blue-50 text-brand-blue flex items-center justify-center shadow-sm">
+                            <Store className="w-7 h-7" />
+                          </div>
+                        )}
+                        <label
+                          title="Unggah logo stan (maks 1 MB)"
+                          className="absolute -right-1 -bottom-1 w-7 h-7 rounded-full bg-brand-blue text-white flex items-center justify-center shadow cursor-pointer hover:bg-brand-blue-hover"
+                        >
+                          {uploadingKind === 'logo' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Upload className="w-3.5 h-3.5" />
+                          )}
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            className="hidden"
+                            disabled={uploadingKind !== null}
+                            onChange={(e) => {
+                              const f = e.target.files?.[0] ?? null
+                              e.target.value = ''
+                              void handleImageUpload('logo', f)
+                            }}
+                          />
+                        </label>
+                      </div>
+                      <div className="flex flex-wrap justify-end gap-1.5 pb-1">
+                        <Badge tone={profile.hasDevice ? 'emerald' : 'amber'}>
+                          <ShieldCheck className="w-3 h-3 mr-1 inline" />
+                          {profile.hasDevice ? 'Perangkat aktif' : 'Belum dipairing'}
+                        </Badge>
+                      </div>
+                    </div>
+
+                    <div>
+                      <h2 className="text-base font-extrabold text-ink leading-tight">
+                        {profile.name}
+                      </h2>
+                      <p className="text-[11px] text-ink-secondary mt-0.5">
+                        {profile.stall || 'Kantin UPITRA'}
+                        {profile.menuCategory ? ` · ${profile.menuCategory}` : ''}
+                      </p>
+                      <div className="mt-2 flex flex-wrap gap-3 text-[11px] text-ink-secondary">
+                        <span className="inline-flex items-center gap-1">
+                          <Clock3 className="w-3.5 h-3.5" />
+                          {profile.openHours || '10:00 – 16:00 WIB'}
+                        </span>
+                        {profile.contactPhone && (
+                          <span className="inline-flex items-center gap-1">
+                            <Phone className="w-3.5 h-3.5" />
+                            {profile.contactPhone}
+                          </span>
+                        )}
+                      </div>
+                      {profile.bankChangePending && (
+                        <div className="mt-2.5 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 text-[11px] text-amber-900 font-medium">
+                          Perubahan rekening sedang menunggu verifikasi Biro Keuangan sebelum dipakai untuk pencairan.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </Card>
+
+                {/* Form edit profil & rekening */}
+                <Card padding="sm">
+                  <form onSubmit={handleSaveProfile} className="space-y-3">
+                    <div className="text-xs font-bold text-ink border-b border-slate-100 pb-2">
+                      Kelola Profil & Rekening Pencairan
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-ink mb-1">
+                        Nama Stan
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={profileForm.name}
+                        onChange={(e) => setProfileForm((f) => ({ ...f, name: e.target.value }))}
+                        className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-ink mb-1">
+                        Deskripsi Singkat
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={profileForm.description}
+                        onChange={(e) =>
+                          setProfileForm((f) => ({ ...f, description: e.target.value }))
+                        }
+                        placeholder="Menu andalan atau informasi stan"
+                        className="w-full bg-subtle border border-line rounded-xl px-3 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 resize-none"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-ink mb-1">
+                          Kategori Menu
+                        </label>
+                        <input
+                          type="text"
+                          value={profileForm.menu_category}
+                          onChange={(e) =>
+                            setProfileForm((f) => ({ ...f, menu_category: e.target.value }))
+                          }
+                          placeholder="Makanan berat / Minuman"
+                          className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-ink mb-1">
+                          Jam Operasional
+                        </label>
+                        <input
+                          type="text"
+                          value={profileForm.open_hours}
+                          onChange={(e) =>
+                            setProfileForm((f) => ({ ...f, open_hours: e.target.value }))
+                          }
+                          placeholder="10:00 – 16:00 WIB"
+                          className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-ink mb-1">
+                        Kontak / WhatsApp
+                      </label>
+                      <input
+                        type="text"
+                        value={profileForm.contact_phone}
+                        onChange={(e) =>
+                          setProfileForm((f) => ({ ...f, contact_phone: e.target.value }))
+                        }
+                        placeholder="0812xxxxxxxx"
+                        className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5 pt-1 border-t border-slate-100">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-ink mb-1">
+                          Bank / E-Wallet
+                        </label>
+                        <input
+                          type="text"
+                          value={profileForm.bank_name}
+                          onChange={(e) =>
+                            setProfileForm((f) => ({ ...f, bank_name: e.target.value }))
+                          }
+                          placeholder="BRI / BCA / DANA"
+                          className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-ink mb-1">
+                          No. Rekening / E-Wallet
+                        </label>
+                        <input
+                          type="text"
+                          value={profileForm.bank_account}
+                          onChange={(e) =>
+                            setProfileForm((f) => ({ ...f, bank_account: e.target.value }))
+                          }
+                          placeholder="Nomor rekening"
+                          className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-xs font-mono text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20"
+                        />
+                      </div>
+                    </div>
+                    <p className="text-[10px] text-ink-muted">
+                      Foto logo/sampul berformat PNG, JPG, atau WebP maksimal 1 MB. Mengubah rekening akan memerlukan verifikasi Biro Keuangan.
+                    </p>
+                    <button
+                      type="submit"
+                      disabled={profileSaving}
+                      className="w-full min-h-[44px] flex items-center justify-center gap-2 bg-brand-blue hover:bg-brand-blue-hover text-white font-semibold rounded-xl py-2.5 text-xs shadow-card transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {profileSaving ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Save className="w-4 h-4" />
+                      )}
+                      <span>{profileSaving ? 'Menyimpan...' : 'Simpan Profil Stan'}</span>
+                    </button>
+                  </form>
+                </Card>
+
+                {canSwitchStall && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSwitchStall()}
+                    className="w-full min-h-[42px] flex items-center justify-center gap-2 bg-surface hover:bg-blue-50 border border-line hover:border-brand-blue/40 rounded-xl py-2.5 text-xs font-semibold text-brand-blue transition-colors cursor-pointer"
+                  >
+                    <ArrowLeftRight className="w-4 h-4" />
+                    <span>Ganti stan kantin</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              <Card padding="sm" className="text-center py-8 text-xs text-ink-muted">
+                Profil stan belum tersedia.
+              </Card>
+            )}
           </div>
         )}
       </main>
+
+      {/* ── Pencarian Global (Ctrl+K / Cmd+K) ── */}
+      <CommandSearchModal
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        items={kasirCommandItems}
+        placeholder="Cari menu kasir atau aksi cepat..."
+        title="Pencarian cepat kasir"
+      />
+
+      {/* ── Navigasi tab bawah besar (mobile-first) ── */}
+      <nav
+        aria-label="Navigasi kasir"
+        className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-md z-30 bg-surface border-t border-line px-2 py-2 shadow-[0_-4px_16px_rgba(21,27,45,0.06)]"
+      >
+        <div className="grid grid-cols-4 gap-1">
+          {[
+            { id: 'scan', label: 'Pindai', icon: Camera },
+            { id: 'history', label: 'Riwayat', icon: List },
+            { id: 'payout', label: 'Pencairan', icon: Wallet },
+            { id: 'profile', label: 'Profil', icon: Store },
+          ].map(({ id, label, icon: Icon }) => {
+            const active = view === id || (id === 'scan' && view === 'result')
+            return (
+              <button
+                key={id}
+                type="button"
+                aria-current={active ? 'page' : undefined}
+                onClick={() => setView(id as View)}
+                className={`min-h-[56px] flex flex-col items-center justify-center gap-1 rounded-[14px] text-[11px] font-semibold transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-[#4688BD] text-white shadow-xs'
+                    : 'text-muted hover:text-ink hover:bg-frame-bg'
+                }`}
+              >
+                <Icon className="w-5 h-5" strokeWidth={active ? 2.2 : 1.75} aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            )
+          })}
+        </div>
+      </nav>
     </div>
   )
 }
