@@ -9,3 +9,4 @@ Aturan kerja untuk semua tugas:
 - Selesai = ringkasan perubahan, daftar file, hasil tes. Jika ada keputusan desain yang ambigu, berhenti dan tanyakan, jangan menebak.
 - Jangan pernah menulis password, API key, atau isi file .env ke output, log, atau commit.
 - Hanya satu agent yang boleh mengedit repo pada satu waktu.
+- Jangan menjalankan git commit atau git push kecuali diminta secara eksplisit. Jangan mengubah riwayat git.
