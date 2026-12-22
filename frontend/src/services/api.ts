@@ -265,6 +265,10 @@ export const api = {
       request<{ ok: boolean; deviceId: number }>(`/admin/master-devices/${deviceId}/revoke`, {
         method: 'POST',
       }),
+    clearRevokedMasterDevices: () =>
+      request<{ ok: boolean; deleted: number }>('/admin/tenants/devices/revoked', {
+        method: 'DELETE',
+      }),
     getTenantOverview: (id: number, month?: string) =>
       request<TenantOverviewData>(
         `/admin/tenants/${id}/overview${month ? `?month=${encodeURIComponent(month)}` : ''}`

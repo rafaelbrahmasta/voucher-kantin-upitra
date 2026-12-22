@@ -13271,6 +13271,76 @@ async fn test_tenant_profile_blank_owner_preserves_existing(
 
 #[tokio::test]
 #[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_admin_clear_revoked_master_devices_deletes_only_revoked_and_audits(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin Clear Devices', true) RETURNING id",
+    )
+    .bind(format!("adm_clear_dev_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let active_id: i64 = sqlx::query_scalar(
+        "INSERT INTO master_devices (device_token_hash, label, revoked_at) VALUES ($1, 'Kasir Aktif', NULL) RETURNING id",
+    )
+    .bind(format!("active-device-{}", uid).into_bytes())
+    .fetch_one(&pool)
+    .await?;
+
+    let revoked_id: i64 = sqlx::query_scalar(
+        "INSERT INTO master_devices (device_token_hash, label, revoked_at) VALUES ($1, 'Kasir Dicabut', now()) RETURNING id",
+    )
+    .bind(format!("revoked-device-{}", uid).into_bytes())
+    .fetch_one(&pool)
+    .await?;
+
+    let deleted = db::delete_revoked_master_devices(&pool, Some(admin_id), Some("127.0.0.1")).await?;
+    assert!(deleted >= 1);
+
+    let revoked_left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM master_devices WHERE id = $1")
+            .bind(revoked_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(revoked_left, 0);
+
+    let active_left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM master_devices WHERE id = $1")
+            .bind(active_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(active_left, 1);
+
+    let audit_reason: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM audit_log WHERE action = 'MASTER_REVOKED_DEVICES_CLEARED' AND user_id = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(admin_id)
+    .fetch_optional(&pool)
+    .await?;
+    let expected_reason = format!("Admin membersihkan {} perangkat revoked", deleted);
+    assert_eq!(audit_reason.as_deref(), Some(expected_reason.as_str()));
+
+    let _ = sqlx::query("DELETE FROM master_devices WHERE id = $1")
+        .bind(active_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        .bind(admin_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(admin_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
 async fn test_finance_payout_reset_timer_rules() -> Result<(), Box<dyn std::error::Error>> {
     use axum::middleware::from_fn_with_state;
     use axum::routing::post;

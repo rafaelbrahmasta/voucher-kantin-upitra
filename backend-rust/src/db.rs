@@ -1931,6 +1931,31 @@ pub async fn revoke_master_device(pool: &PgPool, device_id: i64) -> Result<bool,
     Ok(res.rows_affected() > 0)
 }
 
+pub async fn delete_revoked_master_devices(
+    pool: &PgPool,
+    admin_user_id: Option<i64>,
+    client_ip: Option<&str>,
+) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query("DELETE FROM master_devices WHERE revoked_at IS NOT NULL")
+        .execute(&mut *tx)
+        .await?;
+    let deleted = res.rows_affected();
+    let reason = format!("Admin membersihkan {} perangkat revoked", deleted);
+    write_audit_log_tx(
+        &mut tx,
+        admin_user_id,
+        "MASTER_REVOKED_DEVICES_CLEARED",
+        None,
+        serde_json::json!({ "deleted_count": deleted }),
+        Some(&reason),
+        client_ip,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(deleted)
+}
+
 pub async fn unbind_master_device_tenant(
     pool: &PgPool,
     device_id: i64,

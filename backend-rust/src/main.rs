@@ -1,4 +1,4 @@
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{middleware, Router};
 use std::path::Path;
 use std::sync::Arc;
@@ -253,6 +253,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/tenants",
             get(routes::admin::handle_admin_tenants_list)
                 .post(routes::admin::handle_admin_tenant_create),
+        )
+        .route(
+            "/tenants/devices/revoked",
+            delete(routes::admin::handle_admin_master_devices_clear_revoked),
         )
         .route(
             "/tenants/:id",

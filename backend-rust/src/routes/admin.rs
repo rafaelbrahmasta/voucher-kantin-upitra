@@ -610,6 +610,23 @@ pub async fn handle_admin_master_device_revoke(
     Ok(Json(serde_json::json!({ "ok": true, "deviceId": device_id })))
 }
 
+pub async fn handle_admin_master_devices_clear_revoked(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let user_id = get_admin_user_id(&jar, &state.config.qr_key);
+    let ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+    let deleted =
+        crate::db::delete_revoked_master_devices(&state.pool, user_id, Some(&ip))
+            .await
+            .map_err(|e| db_err_internal("Gagal membersihkan perangkat kasir revoked", e))?;
+
+    Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
+}
+
 // ── Detail Aktivitas Stan Kantin ──────────────────────────────────
 
 #[derive(Deserialize)]

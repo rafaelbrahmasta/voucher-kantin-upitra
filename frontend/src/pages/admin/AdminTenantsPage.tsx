@@ -50,6 +50,8 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
   const [masterDevices, setMasterDevices] = useState<MasterDeviceInfo[]>([])
   const [generatingMaster, setGeneratingMaster] = useState(false)
   const [revokingMasterId, setRevokingMasterId] = useState<number | null>(null)
+  const [clearingRevoked, setClearingRevoked] = useState(false)
+  const [clearRevokedModalOpen, setClearRevokedModalOpen] = useState(false)
   const [copiedMaster, setCopiedMaster] = useState(false)
   const [loading, setLoading] = useState(true)
 
@@ -267,6 +269,21 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
   }
 
   const activeDevices = masterDevices.filter((d) => !d.revoked_at)
+  const revokedDevicesCount = masterDevices.length - activeDevices.length
+
+  const handleClearRevokedDevices = async () => {
+    try {
+      setClearingRevoked(true)
+      const res = await api.admin.clearRevokedMasterDevices()
+      setClearRevokedModalOpen(false)
+      showToast(`${res.deleted} perangkat dicabut berhasil dibersihkan`)
+      await loadAll()
+    } catch (err: any) {
+      alert(err.message || 'Gagal membersihkan perangkat dicabut')
+    } finally {
+      setClearingRevoked(false)
+    }
+  }
 
   return (
     <div className="space-y-6">
@@ -426,9 +443,22 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                 </p>
               </div>
             </div>
-            <Badge tone={activeDevices.length > 0 ? 'emerald' : 'slate'}>
-              {activeDevices.length} aktif
-            </Badge>
+            <div className="flex items-center gap-2 flex-wrap">
+              <Badge tone={activeDevices.length > 0 ? 'emerald' : 'slate'}>
+                {activeDevices.length} aktif
+              </Badge>
+              {revokedDevicesCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setClearRevokedModalOpen(true)}
+                  disabled={clearingRevoked}
+                  className="min-h-[32px] px-3 rounded-[10px] bg-[#FEF2F2] hover:bg-[#DC2626] text-[#DC2626] hover:text-white border border-[#FCA5A5] hover:border-[#DC2626] text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer portal-focus"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Bersihkan Perangkat Dicabut</span>
+                </button>
+              )}
+            </div>
           </div>
 
           {masterDevices.length === 0 ? (
@@ -873,6 +903,49 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
             >
               Selesai & tutup
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Konfirmasi Bersihkan Perangkat Dicabut */}
+      {clearRevokedModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-[1px]"
+          onClick={() => {
+            if (!clearingRevoked) setClearRevokedModalOpen(false)
+          }}
+        >
+          <div
+            className="w-full max-w-sm bg-surface rounded-[20px] border border-line shadow-2xl p-5 space-y-4 text-center"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-11 h-11 rounded-2xl bg-[#FEF2F2] text-[#DC2626] mx-auto flex items-center justify-center">
+              <Trash2 className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-ink">Konfirmasi Hapus Perangkat</h3>
+              <p className="text-xs text-muted mt-1 leading-relaxed">
+                Yakin hapus {revokedDevicesCount} perangkat revoked?
+              </p>
+            </div>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => setClearRevokedModalOpen(false)}
+                disabled={clearingRevoked}
+                className="flex-1 min-h-[40px] rounded-xl border border-line bg-surface hover:bg-frame-bg text-xs font-semibold text-ink cursor-pointer disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleClearRevokedDevices()}
+                disabled={clearingRevoked}
+                className="flex-1 min-h-[40px] rounded-xl text-xs font-semibold text-white bg-[#DC2626] hover:bg-[#B91C1C] cursor-pointer disabled:opacity-50"
+              >
+                {clearingRevoked ? 'Membersihkan...' : 'Ya, Hapus'}
+              </button>
+            </div>
           </div>
         </div>
       )}
