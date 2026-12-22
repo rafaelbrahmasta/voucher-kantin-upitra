@@ -26,8 +26,8 @@ export function GroupedBarChart({
   data,
   labelA,
   labelB,
-  colorA = '#FFA500',
-  colorB = '#4688BD',
+  colorA = 'var(--accent)',
+  colorB = 'var(--series-2)',
   height = 230,
   formatValue = (v) => v.toLocaleString('id-ID'),
   formatYTick = (v) => (v >= 1000 ? `${Math.round(v / 1000)}k` : String(v)),
@@ -85,14 +85,14 @@ export function GroupedBarChart({
                 y1={yAt(t)}
                 x2={width - pad.right}
                 y2={yAt(t)}
-                stroke="#EAE5DF"
+                stroke="var(--line)"
                 strokeWidth="1"
               />
               <text
                 x={pad.left - 8}
                 y={yAt(t) + 4}
                 textAnchor="end"
-                fill="#5E6470"
+                fill="var(--muted)"
                 fontSize="11"
               >
                 {formatYTick(t)}
@@ -145,7 +145,7 @@ export function GroupedBarChart({
                   x={centerX}
                   y={height - 10}
                   textAnchor="middle"
-                  fill={isActive ? '#1F2430' : '#5E6470'}
+                  fill={isActive ? 'var(--ink)' : 'var(--muted)'}
                   fontWeight={isActive ? 600 : 400}
                   fontSize="11"
                 >

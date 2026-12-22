@@ -20,8 +20,8 @@ export interface WeekdayBarsProps {
  */
 export function WeekdayBars({
   data,
-  accentColor = '#4688BD',
-  mutedColor = '#EAEEF2',
+  accentColor = 'var(--accent)',
+  mutedColor = 'var(--line)',
   height = 148,
   formatValue = (v) => v.toLocaleString('id-ID'),
   ariaLabel = 'Grafik hari paling ramai',
@@ -87,7 +87,7 @@ export function WeekdayBars({
                 x={x + barW / 2}
                 y={y - 7}
                 textAnchor="middle"
-                fill="#151B2D"
+                fill="var(--ink)"
                 fontSize="11"
                 fontWeight="700"
               >
@@ -100,13 +100,13 @@ export function WeekdayBars({
               width={barW}
               height={barH}
               rx="6"
-              fill={isPeak ? accentColor : isHover ? '#B8CEE0' : mutedColor}
+              fill={isPeak ? accentColor : isHover ? 'var(--accent-soft)' : mutedColor}
             />
             <text
               x={x + barW / 2}
               y={height - 6}
               textAnchor="middle"
-              fill={isPeak || isHover ? '#151B2D' : '#6B7280'}
+              fill={isPeak || isHover ? 'var(--ink)' : 'var(--muted)'}
               fontSize="11"
               fontWeight={isPeak ? '700' : '500'}
             >

@@ -1,14 +1,15 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react'
+import { createPortal } from 'react-dom'
 import {
   CheckCircle2,
   XCircle,
+  X,
+  WifiOff,
   AlertCircle,
-  AlertTriangle,
   Clock,
   LogOut,
   ChevronRight,
   Loader2,
-  RotateCcw,
   Keyboard,
   Camera,
   List,
@@ -21,19 +22,24 @@ import {
   Phone,
   Clock3,
   ShieldCheck,
+  Power,
 } from 'lucide-react'
 import { api, ApiError } from '../../services/api'
 import {
   ScanResult,
   TenantHistoryData,
   PayoutPending,
+  PayoutHistoryResponse,
   TenantProfileData,
 } from '../../types'
 import { BrandLogo, Card, Badge } from '../../components/ui'
 import { CommandSearchModal, CommandSearchItem } from '../../components/ui/CommandSearchModal'
 
 // ─── Tipe tampilan utama ───────────────────────────────────────────────
-type View = 'scan' | 'result' | 'history' | 'payout' | 'profile'
+type View = 'scan' | 'history' | 'payout' | 'profile'
+type ScanAlert =
+  | { kind: 'rejected'; result: ScanResult }
+  | { kind: 'network' }
 const MAX_IMAGE_SIZE_BYTES = 1_048_576
 
 const NAMA_BULAN_ID = [
@@ -111,109 +117,258 @@ function formatCountdown(totalSeconds: number): string {
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
 }
 
-// ─── Komponen kartu hasil scan ─────────────────────────────────────────
-function ResultCard({
+// ─── Format waktu WIB ──────────────────────────────────────────────────
+function formatWibTime(value: string | number): string {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return typeof value === 'string' ? value : '-'
+  return new Intl.DateTimeFormat('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date)
+}
+
+function formatWibDateTime(value?: string): string {
+  if (!value) return '-'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  const time = formatWibTime(date.getTime())
+  const dateKey = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date)
+  if (dateKey === getTodayDateWib()) return `${time} WIB`
+  const fullDate = new Intl.DateTimeFormat('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  }).format(date)
+  return `${fullDate}, ${time} WIB`
+}
+
+// ─── Komponen notifikasi & hasil scan ──────────────────────────────────
+type RecentScanStatus = 'ok' | 'used' | 'expired' | 'void' | 'invalid' | 'network'
+
+interface RecentScanEntry {
+  id: number
+  name: string
+  at: number
+  status: RecentScanStatus
+}
+
+const RECENT_STATUS_META: Record<
+  RecentScanStatus,
+  { label: string; className: string; Icon: React.ElementType }
+> = {
+  ok: { label: 'Diterima', className: 'text-emerald-700', Icon: CheckCircle2 },
+  used: { label: 'Sudah dipakai', className: 'text-rose-700', Icon: X },
+  expired: { label: 'Kedaluwarsa', className: 'text-amber-700', Icon: Clock },
+  void: { label: 'Dibatalkan', className: 'text-rose-700', Icon: X },
+  invalid: { label: 'Tidak valid', className: 'text-rose-700', Icon: X },
+  network: { label: 'Jaringan', className: 'text-amber-700', Icon: WifiOff },
+}
+
+const REJECT_META = {
+  invalid: { label: 'QR tidak valid', fallback: 'Kode voucher tidak dikenali atau rusak' },
+  used: { label: 'Sudah digunakan', fallback: 'Voucher ini sudah digunakan sebelumnya' },
+  expired: { label: 'Kedaluwarsa', fallback: 'Voucher hari ini sudah tidak berlaku' },
+  void: { label: 'Dibatalkan', fallback: 'Voucher ini sudah dibatalkan' },
+} as const
+
+function getRejectMeta(result: ScanResult) {
+  if (result.result === 'ok') return REJECT_META.invalid
+  return REJECT_META[result.result]
+}
+
+function getAlertDetails(result: ScanResult): Array<{ label: string; value: string }> | undefined {
+  if (result.result !== 'used') return undefined
+  const details: Array<{ label: string; value: string }> = []
+  if (result.staff) details.push({ label: 'Pemilik voucher', value: result.staff })
+  details.push({ label: 'Stan', value: result.tenant || 'Tidak tercatat' })
+  details.push({ label: 'Jam pemakaian pertama', value: formatWibDateTime(result.usedAt) })
+  return details
+}
+
+function SuccessNotification({
   result,
-  onReset,
+  onDismiss,
 }: {
   result: ScanResult
-  onReset: () => void
+  onDismiss: () => void
 }) {
-  const isOk = result.result === 'ok'
-  const configs: Record<
-    string,
-    { icon: React.ReactNode; label: string; desc: string }
-  > = {
-    ok: {
-      icon: <CheckCircle2 className="w-24 h-24 text-white" strokeWidth={2.2} aria-hidden="true" />,
-      label: 'Voucher diterima',
-      desc: `Rp${(result.amount ?? 0).toLocaleString('id-ID')} berhasil diklaim`,
-    },
-    invalid: {
-      icon: <XCircle className="w-24 h-24 text-white" strokeWidth={2.2} aria-hidden="true" />,
-      label: 'QR tidak valid',
-      desc: result.message || 'Kode voucher tidak dikenali atau rusak',
-    },
-    used: {
-      icon: <AlertTriangle className="w-24 h-24 text-white" strokeWidth={2.2} aria-hidden="true" />,
-      label: 'Sudah digunakan',
-      desc: 'Voucher ini sudah diklaim sebelumnya',
-    },
-    expired: {
-      icon: <Clock className="w-24 h-24 text-white" strokeWidth={2.2} aria-hidden="true" />,
-      label: 'Kedaluwarsa',
-      desc: 'Voucher hari ini sudah tidak berlaku',
-    },
-    void: {
-      icon: <XCircle className="w-24 h-24 text-white" strokeWidth={2.2} aria-hidden="true" />,
-      label: 'Dibatalkan',
-      desc: 'Voucher ini sudah dibatalkan',
-    },
-  }
-  const cfg = configs[result.result] ?? configs.invalid
+  return createPortal(
+    <div
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+      data-theme="kasir"
+      className="fixed inset-x-0 top-0 z-[9998] flex justify-center p-3 font-system pointer-events-none"
+      style={{ paddingTop: 'max(0.75rem, env(safe-area-inset-top))' }}
+    >
+      <button
+        type="button"
+        onClick={onDismiss}
+        aria-label="Tutup notifikasi voucher diterima"
+        className="pointer-events-auto w-full max-w-md flex items-start gap-3 rounded-2xl bg-[#059669] p-4 text-left text-white shadow-2xl ring-1 ring-black/15 cursor-pointer motion-safe:transition-transform motion-safe:active:scale-[0.99]"
+      >
+        <span className="w-11 h-11 shrink-0 rounded-full bg-white/20 flex items-center justify-center">
+          <CheckCircle2 className="w-7 h-7" strokeWidth={2.4} aria-hidden="true" />
+        </span>
+        <span className="flex-1 min-w-0">
+          <span className="block text-base font-extrabold leading-tight">Voucher diterima</span>
+          <span className="block text-sm font-bold truncate">
+            {result.staff || 'Pemilik voucher'}
+          </span>
+          <span className="block text-xs text-white/90 truncate">{result.unit || '-'}</span>
+        </span>
+        <span className="shrink-0 text-lg font-extrabold tabular-nums">
+          Rp{(result.amount ?? 0).toLocaleString('id-ID')}
+        </span>
+      </button>
+    </div>,
+    document.body
+  )
+}
 
-  return (
+function FullScreenAlert({
+  tone,
+  title,
+  subtitle,
+  reason,
+  details,
+  onClose,
+}: {
+  tone: 'rejected' | 'network'
+  title: string
+  subtitle?: string
+  reason: string
+  details?: Array<{ label: string; value: string }>
+  onClose: () => void
+}) {
+  const titleId = React.useId()
+  const descId = React.useId()
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const isNetwork = tone === 'network'
+
+  useEffect(() => {
+    closeRef.current?.focus()
+  }, [])
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Tab') {
+      e.preventDefault()
+      closeRef.current?.focus()
+    }
+  }
+
+  return createPortal(
     <div
       role="alertdialog"
-      aria-live="assertive"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      aria-describedby={descId}
       data-theme="kasir"
-      className={`fixed inset-0 z-50 flex flex-col items-center justify-between p-6 text-white font-system ${
-        isOk ? 'bg-[#1F9D6B]' : 'bg-[#E5484D]'
+      onKeyDown={handleKeyDown}
+      style={{ position: 'fixed', inset: 0, zIndex: 9999, minHeight: '100dvh' }}
+      className={`fixed inset-0 z-[9999] flex flex-col items-center justify-between p-6 font-system ${
+        isNetwork ? 'bg-[#F59E0B] text-[#1F1300]' : 'bg-[#DC2626] text-white'
       }`}
     >
-      <div className="pt-4 text-xs font-semibold uppercase tracking-widest text-white/90">
-        {isOk ? 'Berhasil' : 'Ditolak'}
+      <div
+        className={`pt-4 text-xs font-semibold uppercase tracking-widest ${
+          isNetwork ? 'text-[#1F1300]/80' : 'text-white/90'
+        }`}
+      >
+        {isNetwork ? 'Gangguan jaringan' : 'Ditolak'}
       </div>
 
       <div className="w-full max-w-sm flex flex-col items-center text-center gap-4 my-auto">
-        <div className="w-32 h-32 rounded-full bg-white/15 flex items-center justify-center">
-          {cfg.icon}
+        <div
+          className={`w-32 h-32 rounded-full flex items-center justify-center ${
+            isNetwork ? 'bg-black/10' : 'bg-white/15'
+          }`}
+        >
+          {isNetwork ? (
+            <WifiOff className="w-24 h-24" strokeWidth={2.2} aria-hidden="true" />
+          ) : (
+            <X className="w-24 h-24" strokeWidth={2.8} aria-hidden="true" />
+          )}
         </div>
         <div className="space-y-1.5">
-          <h2 className="text-3xl font-extrabold tracking-tight leading-tight">
-            {cfg.label}
+          <h2 id={titleId} className="text-3xl font-extrabold tracking-tight leading-tight">
+            {title}
           </h2>
-          <p className="text-base font-medium text-white/95">{cfg.desc}</p>
+          <div id={descId} className="space-y-1">
+            {subtitle && <p className="text-lg font-bold">{subtitle}</p>}
+            <p className="text-base font-medium opacity-95">{reason}</p>
+          </div>
         </div>
 
-        {result.staff && (
-          <div className="w-full bg-white text-[#151B2D] rounded-[16px] p-4 shadow-lg text-sm space-y-2 text-left mt-2">
-            <div className="flex justify-between gap-3">
-              <span className="text-[#5F6775]">Pemilik voucher</span>
-              <span className="font-bold text-right">{result.staff}</span>
-            </div>
-            {result.unit && (
-              <div className="flex justify-between gap-3">
-                <span className="text-[#5F6775]">Unit / fakultas</span>
-                <span className="font-medium text-right">{result.unit}</span>
+        {details && details.length > 0 && (
+          <div
+            className={`w-full rounded-[16px] p-4 shadow-lg text-sm space-y-2 text-left mt-2 ${
+              isNetwork ? 'bg-[#FFF7E6] text-[#1F1300]' : 'bg-white text-[#0F172A]'
+            }`}
+          >
+            {details.map((detail) => (
+              <div key={detail.label} className="flex justify-between gap-3">
+                <span className="text-[#475569]">{detail.label}</span>
+                <span className="font-bold text-right">{detail.value}</span>
               </div>
-            )}
-            {isOk && result.amount !== undefined && (
-              <div className="flex justify-between gap-3 border-t border-slate-200 pt-2">
-                <span className="text-[#5F6775] font-medium">Nilai voucher</span>
-                <span className="font-extrabold text-[#146C49] tabular-nums">
-                  Rp{result.amount.toLocaleString('id-ID')}
-                </span>
-              </div>
-            )}
+            ))}
           </div>
         )}
       </div>
 
       <div className="w-full max-w-sm pb-2">
         <button
+          ref={closeRef}
           type="button"
-          onClick={onReset}
-          autoFocus
-          className={`w-full min-h-[56px] flex items-center justify-center gap-2.5 bg-white rounded-[16px] py-4 text-base font-extrabold shadow-lg active:scale-[0.99] transition-transform cursor-pointer ${
-            isOk ? 'text-[#146C49]' : 'text-[#B42329]'
+          onClick={onClose}
+          className={`w-full min-h-[60px] flex items-center justify-center gap-2.5 rounded-[16px] py-4 text-lg font-extrabold shadow-lg cursor-pointer motion-safe:transition-transform motion-safe:active:scale-[0.99] ${
+            isNetwork ? 'bg-[#1F1300] text-[#FFF7E6]' : 'bg-white text-[#B91C1C]'
           }`}
         >
-          <RotateCcw className="w-5 h-5" strokeWidth={2.2} aria-hidden="true" />
-          <span>Pindai lagi</span>
+          <span>Tutup</span>
         </button>
       </div>
-    </div>
+    </div>,
+    document.body
+  )
+}
+
+function RecentScansStrip({ scans }: { scans: RecentScanEntry[] }) {
+  if (scans.length === 0) return null
+  return (
+    <Card padding="sm" aria-label="Terakhir dipindai">
+      <div className="flex items-center justify-between gap-2 mb-2">
+        <h3 className="text-xs font-bold text-ink">Terakhir dipindai</h3>
+        <span className="text-[10px] font-semibold text-ink-muted">Sesi ini · WIB</span>
+      </div>
+      <ul className="space-y-2">
+        {scans.map((scan) => {
+          const meta = RECENT_STATUS_META[scan.status]
+          const Icon = meta.Icon
+          return (
+            <li key={scan.id} className="flex items-center gap-2 text-xs">
+              <span className="flex-1 min-w-0 truncate font-semibold text-ink">{scan.name}</span>
+              <span className="shrink-0 tabular-nums text-[11px] text-ink-secondary">
+                {formatWibTime(scan.at)}
+              </span>
+              <span
+                className={`shrink-0 inline-flex items-center gap-1 text-[11px] font-semibold ${meta.className}`}
+              >
+                <Icon className="w-3.5 h-3.5" strokeWidth={2} aria-hidden="true" />
+                <span>{meta.label}</span>
+              </span>
+            </li>
+          )
+        })}
+      </ul>
+    </Card>
   )
 }
 
@@ -230,6 +385,11 @@ export default function ScanPage() {
   const [canSwitchStall, setCanSwitchStall] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
 
+  // Status buka/tutup stan
+  const [isOpen, setIsOpen] = useState(true)
+  const [openSaving, setOpenSaving] = useState(false)
+  const [openMessage, setOpenMessage] = useState<string | null>(null)
+
   // State profil stan kantin
   const [profile, setProfile] = useState<TenantProfileData | null>(null)
   const [profileLoading, setProfileLoading] = useState(false)
@@ -237,6 +397,7 @@ export default function ScanPage() {
   const [profileMessage, setProfileMessage] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null)
   const [profileForm, setProfileForm] = useState({
     name: '',
+    owner: '',
     description: '',
     menu_category: '',
     open_hours: '10:00 – 16:00 WIB',
@@ -254,7 +415,9 @@ export default function ScanPage() {
   const [manualCode, setManualCode] = useState('')
   const [inputMode, setInputMode] = useState<'camera' | 'manual'>('camera')
   const [scanning, setScanning] = useState(false)
-  const [result, setResult] = useState<ScanResult | null>(null)
+  const [successToast, setSuccessToast] = useState<ScanResult | null>(null)
+  const [scanAlert, setScanAlert] = useState<ScanAlert | null>(null)
+  const [recentScans, setRecentScans] = useState<RecentScanEntry[]>([])
 
   // State riwayat bulanan (WIB)
   const [selectedMonth, setSelectedMonth] = useState<string>(() => getCurrentMonthWib())
@@ -283,12 +446,27 @@ export default function ScanPage() {
   const payoutFetchingRef = useRef(false)
   const countdownExpiredRef = useRef(false)
 
+  // State log pencairan
+  const [payoutLogMode, setPayoutLogMode] = useState<'today' | 'date' | 'month'>('today')
+  const [payoutLogDate, setPayoutLogDate] = useState<string>(() => getTodayDateWib())
+  const [payoutLogMonth, setPayoutLogMonth] = useState<string>(() => getCurrentMonthWib())
+  const [payoutLogData, setPayoutLogData] = useState<PayoutHistoryResponse | null>(null)
+  const [payoutLogLoading, setPayoutLogLoading] = useState(false)
+  const [payoutLogError, setPayoutLogError] = useState<string | null>(null)
+  const payoutLogReqIdRef = useRef(0)
+
   // QR Scanner refs
   const videoRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const rafRef = useRef<number>(0)
   const scannerRef = useRef<boolean>(false)
+  const inFlightRef = useRef<boolean>(false)
+  const scanAlertRef = useRef<ScanAlert | null>(null)
+  const suppressedRef = useRef<{ payload: string; at: number; missingSince: number | null } | null>(null)
+  const successToastTimerRef = useRef<number | null>(null)
+  const audioCtxRef = useRef<AudioContext | null>(null)
+  const recentScanIdRef = useRef(0)
 
   // Prioritaskan Web BarcodeDetector API; fallback dinamis import('jsqr') hanya jika tidak tersedia
   const barcodeDetectorRef = useRef<{
@@ -304,6 +482,18 @@ export default function ScanPage() {
   useEffect(() => {
     checkAuth()
     return () => stopCamera()
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (successToastTimerRef.current !== null) {
+        window.clearTimeout(successToastTimerRef.current)
+      }
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => {})
+        audioCtxRef.current = null
+      }
+    }
   }, [])
 
   // Shortcut global Ctrl+K / Cmd+K
@@ -330,6 +520,7 @@ export default function ScanPage() {
       if (session.authenticated) {
         const name = session.stall || session.displayName || 'Stan Kantin'
         setStallName(name)
+        setIsOpen(session.isOpen !== false)
         setCanSwitchStall(Boolean(session.canSwitchStall || session.masterPaired))
         localStorage.setItem(
           'upitra_kasir_session',
@@ -357,9 +548,11 @@ export default function ScanPage() {
       const res = await api.kasir.getProfile()
       const p = res.profile
       setProfile(p)
+      setIsOpen(p.isOpen)
       setStallName(p.name)
       setProfileForm({
         name: p.name || '',
+        owner: p.owner || '',
         description: p.description || '',
         menu_category: p.menuCategory || '',
         open_hours: p.openHours || '10:00 – 16:00 WIB',
@@ -521,6 +714,36 @@ export default function ScanPage() {
       setPayoutLoaded(true)
     }
   }, [])
+
+  // ── Muat log pencairan sesuai filter (Hari ini / Per Tanggal / Per Bulan) ──
+  const fetchPayoutLog = useCallback(async () => {
+    const reqId = ++payoutLogReqIdRef.current
+    setPayoutLogLoading(true)
+    setPayoutLogError(null)
+    try {
+      const res = await api.kasir.getPayoutHistory({
+        mode: payoutLogMode,
+        ...(payoutLogMode === 'date' ? { date: payoutLogDate } : {}),
+        ...(payoutLogMode === 'month' ? { month: payoutLogMonth } : {}),
+      })
+      if (reqId !== payoutLogReqIdRef.current) return
+      setPayoutLogData(res)
+    } catch (err) {
+      if (reqId !== payoutLogReqIdRef.current) return
+      if (err instanceof ApiError && err.status === 401) {
+        goToKasirLogin()
+        return
+      }
+      setPayoutLogError(err instanceof Error ? err.message : 'Gagal memuat log pencairan.')
+    } finally {
+      if (reqId === payoutLogReqIdRef.current) setPayoutLogLoading(false)
+    }
+  }, [payoutLogMode, payoutLogDate, payoutLogMonth])
+
+  useEffect(() => {
+    if (view !== 'payout' || authLoading) return
+    void fetchPayoutLog()
+  }, [view, authLoading, fetchPayoutLog])
 
   // ── Polling 3 detik hanya saat tab Pencairan aktif & terlihat ────────
   useEffect(() => {
@@ -700,6 +923,7 @@ export default function ScanPage() {
 
   // ── Inisialisasi Kamera & QR Scanner (rear mobile + fallback webcam) ─
   const startCamera = useCallback(async () => {
+    if (!isOpen) return
     try {
       stopCamera()
       setScannerError(null)
@@ -740,7 +964,7 @@ export default function ScanPage() {
           : 'Kamera tidak ditemukan atau sedang dipakai aplikasi lain. Gunakan tab Ketik Kode di bawah.'
       setScannerError(msg)
     }
-  }, [loadScannerLibs])
+  }, [loadScannerLibs, isOpen])
 
   const stopCamera = () => {
     scannerRef.current = false
@@ -752,6 +976,106 @@ export default function ScanPage() {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop())
       streamRef.current = null
+    }
+  }
+
+  const addRecentScan = (name: string, status: RecentScanStatus) => {
+    const entry: RecentScanEntry = {
+      id: ++recentScanIdRef.current,
+      name,
+      at: Date.now(),
+      status,
+    }
+    setRecentScans((prev) => [entry, ...prev].slice(0, 3))
+  }
+
+  const dismissSuccessToast = () => {
+    if (successToastTimerRef.current !== null) {
+      window.clearTimeout(successToastTimerRef.current)
+      successToastTimerRef.current = null
+    }
+    setSuccessToast(null)
+  }
+
+  const showSuccessToast = (res: ScanResult) => {
+    if (successToastTimerRef.current !== null) {
+      window.clearTimeout(successToastTimerRef.current)
+    }
+    setSuccessToast(res)
+    successToastTimerRef.current = window.setTimeout(() => {
+      successToastTimerRef.current = null
+      setSuccessToast(null)
+    }, 3000)
+  }
+
+  const openScanAlert = (alert: ScanAlert) => {
+    scanAlertRef.current = alert
+    setScanAlert(alert)
+    dismissSuccessToast()
+  }
+
+  const closeScanAlert = () => {
+    scanAlertRef.current = null
+    setScanAlert(null)
+    setManualCode('')
+  }
+
+  const notifySuccess = () => {
+    if (typeof window === 'undefined') return
+    const reduceMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    if (!reduceMotion) {
+      try {
+        if (typeof navigator.vibrate === 'function') navigator.vibrate(60)
+      } catch {
+        // Getar tidak didukung browser
+      }
+    }
+    try {
+      const Ctor = window.AudioContext || (window as any).webkitAudioContext
+      if (!Ctor) return
+      if (!audioCtxRef.current) audioCtxRef.current = new Ctor()
+      const ctx = audioCtxRef.current
+      if (ctx.state === 'suspended') void ctx.resume().catch(() => {})
+      const now = ctx.currentTime
+      ;[880, 1175].forEach((freq, idx) => {
+        const osc = ctx.createOscillator()
+        const gain = ctx.createGain()
+        const t0 = now + idx * 0.09
+        osc.type = 'sine'
+        osc.frequency.setValueAtTime(freq, t0)
+        gain.gain.setValueAtTime(0.0001, t0)
+        gain.gain.exponentialRampToValueAtTime(0.12, t0 + 0.015)
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.08)
+        osc.connect(gain)
+        gain.connect(ctx.destination)
+        osc.start(t0)
+        osc.stop(t0 + 0.09)
+      })
+    } catch {
+      // Web Audio tidak tersedia atau diblokir browser
+    }
+  }
+
+  const noteDetectedValue = (val: string | null) => {
+    const sup = suppressedRef.current
+    if (!sup) return
+    const now = Date.now()
+    if (now - sup.at >= 8000) {
+      suppressedRef.current = null
+      return
+    }
+    if (val === sup.payload) {
+      sup.missingSince = null
+      return
+    }
+    if (sup.missingSince === null) {
+      sup.missingSince = now
+      return
+    }
+    if (now - sup.missingSince >= 350) {
+      suppressedRef.current = null
     }
   }
 
@@ -769,11 +1093,9 @@ export default function ScanPage() {
             .then((codes) => {
               detectingRef.current = false
               if (!scannerRef.current) return
-              const val = codes.find((c) => c.rawValue)?.rawValue
-              if (val) {
-                handleScanPayload(val)
-                return
-              }
+              const val = codes.find((c) => c.rawValue)?.rawValue ?? null
+              noteDetectedValue(val)
+              if (val) void handleScanPayload(val, 'camera')
               rafRef.current = requestAnimationFrame(tick)
             })
             .catch(async () => {
@@ -800,8 +1122,10 @@ export default function ScanPage() {
               inversionAttempts: 'dontInvert',
             })
             if (qr && qr.data) {
-              handleScanPayload(qr.data)
-              return
+              noteDetectedValue(qr.data)
+              void handleScanPayload(qr.data, 'camera')
+            } else {
+              noteDetectedValue(null)
             }
           }
         }
@@ -810,14 +1134,30 @@ export default function ScanPage() {
     rafRef.current = requestAnimationFrame(tick)
   }
 
-  // Aktifkan / matikan kamera saat tab/mode berubah
+  // Aktifkan / matikan kamera saat tab/mode/status stan berubah
   useEffect(() => {
-    if (view === 'scan' && inputMode === 'camera' && !authLoading) {
+    if (view === 'scan' && inputMode === 'camera' && !authLoading && isOpen) {
       startCamera()
     } else {
       stopCamera()
     }
-  }, [view, inputMode, authLoading, startCamera])
+  }, [view, inputMode, authLoading, isOpen, startCamera])
+
+  const handleToggleOpen = async () => {
+    if (openSaving) return
+    const next = !isOpen
+    setOpenSaving(true)
+    setOpenMessage(null)
+    try {
+      const res = await api.kasir.setOpenStatus(next)
+      setIsOpen(res.isOpen)
+      setOpenMessage(res.isOpen ? 'Stan dibuka. Kasir dapat memindai voucher.' : 'Stan ditutup. Pemindaian voucher dinonaktifkan.')
+    } catch (err) {
+      setOpenMessage(err instanceof Error ? err.message : 'Gagal mengubah status stan.')
+    } finally {
+      setOpenSaving(false)
+    }
+  }
 
   // Daftarkan service worker hanya dari halaman /scan dengan scope '/scan'.
   // Tidak mendaftarkan untuk rute admin atau finance (halaman lain tidak memuat SW ini).
@@ -839,25 +1179,60 @@ export default function ScanPage() {
   }, [])
 
   // ── Kirim payload scan ke server ────────────────────────────────────
-  const handleScanPayload = async (payload: string) => {
-    if (scanning) return
+  const handleScanPayload = async (
+    payload: string,
+    source: 'camera' | 'manual' = 'camera'
+  ) => {
+    const raw = payload.trim()
+    if (!raw) return
+    if (!isOpen) {
+      setScannerError('Stan sedang ditutup. Buka kembali stan untuk memindai voucher.')
+      return
+    }
+    if (inFlightRef.current || scanAlertRef.current) return
+    const now = Date.now()
+    if (source === 'camera') {
+      const sup = suppressedRef.current
+      if (sup && sup.payload === raw && now - sup.at < 8000) return
+      suppressedRef.current = { payload: raw, at: now, missingSince: null }
+    }
+    inFlightRef.current = true
     setScanning(true)
-    stopCamera()
 
+    const controller = new AbortController()
+    const timeoutId = window.setTimeout(() => controller.abort(), 8000)
     try {
-      const res = await api.kasir.scanVoucher(payload)
-      setResult(res)
-      setView('result')
+      const res = await api.kasir.scanVoucher(raw, undefined, { signal: controller.signal })
       if (res.result === 'ok') {
+        addRecentScan(res.staff || 'Voucher tanpa nama', 'ok')
+        showSuccessToast(res)
+        notifySuccess()
+        if (source === 'manual') setManualCode('')
         void fetchHistory(selectedMonthRef.current)
+      } else {
+        addRecentScan(res.staff || res.tenant || 'Voucher tanpa nama', res.result)
+        openScanAlert({ kind: 'rejected', result: res })
+        if (source === 'manual') setManualCode('')
       }
     } catch (err: any) {
-      setResult({
-        result: 'invalid',
-        message: err.message || 'Gagal memproses voucher',
-      })
-      setView('result')
+      if (err instanceof ApiError) {
+        addRecentScan('Voucher tanpa nama', 'invalid')
+        openScanAlert({
+          kind: 'rejected',
+          result: {
+            result: 'invalid',
+            success: false,
+            message: err.message || 'Gagal memproses voucher',
+          },
+        })
+      } else {
+        addRecentScan('Tidak terhubung', 'network')
+        openScanAlert({ kind: 'network' })
+      }
+      if (source === 'manual') setManualCode('')
     } finally {
+      window.clearTimeout(timeoutId)
+      inFlightRef.current = false
       setScanning(false)
     }
   }
@@ -865,18 +1240,9 @@ export default function ScanPage() {
   // ── Submit input kode manual ────────────────────────────────────────
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault()
-    if (!manualCode.trim()) return
-    handleScanPayload(manualCode.trim())
-  }
-
-  // ── Reset scanner untuk scan berikutnya ─────────────────────────────
-  const resetScan = () => {
-    setResult(null)
-    setManualCode('')
-    setView('scan')
-    if (inputMode === 'camera') {
-      startCamera()
-    }
+    const code = manualCode.trim()
+    if (!code) return
+    void handleScanPayload(code, 'manual')
   }
 
   // ── Simpan profil & rekening stan ───────────────────────────────────
@@ -1032,7 +1398,7 @@ export default function ScanPage() {
         className="min-h-screen bg-frame-bg flex items-center justify-center font-system text-muted"
       >
         <div className="flex items-center gap-3">
-          <Loader2 className="w-5 h-5 animate-spin text-[#4688BD]" strokeWidth={1.75} />
+          <Loader2 className="w-5 h-5 animate-spin text-[#1D4ED8]" strokeWidth={1.75} />
           <span className="text-xs font-semibold">Memuat portal kasir UPITRA...</span>
         </div>
       </div>
@@ -1073,6 +1439,25 @@ export default function ScanPage() {
             </button>
             <button
               type="button"
+              onClick={handleToggleOpen}
+              disabled={openSaving}
+              aria-pressed={isOpen}
+              title={isOpen ? 'Tutup stan' : 'Buka stan'}
+              className={`min-h-[40px] flex items-center gap-1.5 text-xs border px-2.5 py-1.5 rounded-[12px] transition-colors font-semibold cursor-pointer disabled:opacity-60 ${
+                isOpen
+                  ? 'text-good-text bg-good-soft border-good/30 hover:bg-good-soft/70'
+                  : 'text-warn-text bg-warn-soft border-warn/30 hover:bg-warn-soft/70'
+              }`}
+            >
+              {openSaving ? (
+                <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} aria-hidden="true" />
+              ) : (
+                <Power className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+              )}
+              <span>{isOpen ? 'Tutup' : 'Buka'}</span>
+            </button>
+            <button
+              type="button"
               onClick={handleLogout}
               className="min-h-[40px] flex items-center gap-1.5 text-xs text-muted hover:text-bad-text bg-surface hover:bg-bad-soft border border-line hover:border-bad/30 px-3 py-1.5 rounded-[12px] transition-colors font-semibold cursor-pointer"
             >
@@ -1096,11 +1481,24 @@ export default function ScanPage() {
           <Badge tone="emerald">HMAC-SHA256</Badge>
         </Card>
 
+        {!isOpen && (
+          <div className="bg-amber-50 border border-amber-200 text-amber-800 text-[11px] p-3 rounded-xl flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" strokeWidth={1.5} />
+            <span>
+              Stan sedang <b>ditutup</b>. Pemindaian voucher dinonaktifkan sampai Anda menekan
+              tombol <b>Buka</b> di pojok kanan atas.
+            </span>
+          </div>
+        )}
+        {openMessage && (
+          <div className="bg-surface border border-line text-ink-secondary text-[11px] p-3 rounded-xl">
+            {openMessage}
+          </div>
+        )}
+
         {/* ======= VIEW: SCAN ======= */}
-        {(view === 'scan' || view === 'result') && (
+        {view === 'scan' && (
           <>
-            {view === 'scan' && (
-              <>
                 {window.location.protocol !== 'https:' &&
                   window.location.hostname !== 'localhost' &&
                   window.location.hostname !== '127.0.0.1' && (
@@ -1243,11 +1641,8 @@ export default function ScanPage() {
                     </form>
                   </Card>
                 )}
-              </>
-            )}
 
-            {/* Hasil scan */}
-            {view === 'result' && result && <ResultCard result={result} onReset={resetScan} />}
+                <RecentScansStrip scans={recentScans} />
           </>
         )}
 
@@ -1682,6 +2077,149 @@ export default function ScanPage() {
                 </div>
               </Card>
             )}
+
+            <Card padding="sm" className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-ink">Log Pencairan</div>
+                  <div className="text-[11px] text-ink-secondary">
+                    Riwayat pengajuan, persetujuan, dan penolakan dana stan.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void fetchPayoutLog()}
+                  disabled={payoutLogLoading}
+                  className="text-[11px] font-semibold text-brand-blue hover:text-brand-blue-hover disabled:opacity-50 cursor-pointer"
+                >
+                  Muat ulang
+                </button>
+              </div>
+
+              <div className="flex gap-1.5">
+                {(
+                  [
+                    { key: 'today', label: 'Hari ini' },
+                    { key: 'date', label: 'Per Tanggal' },
+                    { key: 'month', label: 'Per Bulan' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => setPayoutLogMode(opt.key)}
+                    className={`flex-1 min-h-[36px] px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                      payoutLogMode === opt.key
+                        ? 'bg-brand-blue border-brand-blue text-white'
+                        : 'bg-surface border-line text-ink-secondary hover:bg-slate-50'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              {payoutLogMode === 'date' && (
+                <input
+                  type="date"
+                  value={payoutLogDate}
+                  max={todayDateWib}
+                  onChange={(e) => setPayoutLogDate(e.target.value || todayDateWib)}
+                  className="w-full min-h-[40px] bg-subtle border border-line text-ink rounded-xl px-3 py-2 text-xs focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                />
+              )}
+              {payoutLogMode === 'month' && (
+                <select
+                  value={payoutLogMonth}
+                  onChange={(e) => setPayoutLogMonth(e.target.value)}
+                  className="w-full min-h-[40px] bg-subtle border border-line text-ink rounded-xl px-3 py-2 text-xs focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                >
+                  {monthOptions.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {payoutLogError && (
+                <div className="bg-rose-50 border border-rose-200 text-rose-700 text-[11px] p-2.5 rounded-lg">
+                  {payoutLogError}
+                </div>
+              )}
+
+              {payoutLogLoading && !payoutLogData ? (
+                <div className="flex items-center justify-center gap-2 py-6">
+                  <Loader2 className="w-4 h-4 animate-spin text-brand-blue" />
+                  <span className="text-[11px] text-ink-secondary">Memuat log pencairan...</span>
+                </div>
+              ) : payoutLogData && payoutLogData.items.length > 0 ? (
+                <div className="space-y-2">
+                  {payoutLogData.items.map((item) => {
+                    const statusLabel =
+                      item.status === 'confirmed' || item.status === 'transferred'
+                        ? 'Disetujui'
+                        : item.status === 'disputed'
+                        ? 'Disanggah'
+                        : item.status === 'cancelled'
+                        ? 'Ditolak'
+                        : 'Menunggu'
+                    const tone =
+                      item.status === 'confirmed' || item.status === 'transferred'
+                        ? 'emerald'
+                        : item.status === 'pending'
+                        ? 'amber'
+                        : 'rose'
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded-xl border border-line bg-surface p-3 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] font-bold text-ink break-all">
+                            {item.receipt_no || `Payout #${item.id}`}
+                          </span>
+                          <Badge tone={tone}>{statusLabel}</Badge>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="text-ink-secondary">Nominal</span>
+                          <span className="font-mono font-bold text-ink tabular-nums">
+                            Rp{item.amount.toLocaleString('id')}
+                          </span>
+                        </div>
+                        {item.dates.length > 0 && (
+                          <div className="text-[11px] text-ink-secondary">
+                            {item.dates
+                              .map((d) => `${d.date} (${d.voucher_count} voucher)`)
+                              .join(', ')}
+                          </div>
+                        )}
+                        <div className="text-[10px] text-ink-muted">
+                          Diajukan {formatWibDateTime(item.created_at)}
+                          {item.confirmed_at
+                            ? ` · Dikonfirmasi ${formatWibDateTime(item.confirmed_at)}`
+                            : ''}
+                        </div>
+                        {item.cancelled_reason && (
+                          <div className="text-[11px] text-rose-700">
+                            Alasan: {item.cancelled_reason}
+                          </div>
+                        )}
+                        {item.dispute_reason && (
+                          <div className="text-[11px] text-amber-800">
+                            Sanggahan: {item.dispute_reason}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                <div className="text-center text-[11px] text-ink-secondary py-5">
+                  Belum ada log pencairan untuk periode ini.
+                </div>
+              )}
+            </Card>
           </div>
         )}
 
@@ -1722,7 +2260,7 @@ export default function ScanPage() {
                         className="w-full h-full object-cover"
                       />
                     ) : (
-                      <div className="w-full h-full bg-gradient-to-r from-[#4688BD] to-[#316796]" />
+                      <div className="w-full h-full bg-gradient-to-r from-[#1D4ED8] to-[#1E40AF]" />
                     )}
                     <label className="absolute right-2.5 bottom-2.5 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900/75 text-white text-[11px] font-semibold cursor-pointer hover:bg-slate-900">
                       {uploadingKind === 'cover' ? (
@@ -1836,6 +2374,18 @@ export default function ScanPage() {
                         required
                         value={profileForm.name}
                         onChange={(e) => setProfileForm((f) => ({ ...f, name: e.target.value }))}
+                        className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-ink mb-1">
+                        Nama Pemilik
+                      </label>
+                      <input
+                        type="text"
+                        value={profileForm.owner}
+                        onChange={(e) => setProfileForm((f) => ({ ...f, owner: e.target.value }))}
+                        placeholder="Nama pemilik / penanggung jawab stan"
                         className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20"
                       />
                     </div>
@@ -1986,7 +2536,7 @@ export default function ScanPage() {
             { id: 'payout', label: 'Pencairan', icon: Wallet },
             { id: 'profile', label: 'Profil', icon: Store },
           ].map(({ id, label, icon: Icon }) => {
-            const active = view === id || (id === 'scan' && view === 'result')
+            const active = view === id
             return (
               <button
                 key={id}
@@ -1995,7 +2545,7 @@ export default function ScanPage() {
                 onClick={() => setView(id as View)}
                 className={`min-h-[56px] flex flex-col items-center justify-center gap-1 rounded-[14px] text-[11px] font-semibold transition-colors cursor-pointer ${
                   active
-                    ? 'bg-[#4688BD] text-white shadow-xs'
+                    ? 'bg-[#1D4ED8] text-white shadow-sm'
                     : 'text-muted hover:text-ink hover:bg-frame-bg'
                 }`}
               >
@@ -2006,6 +2556,28 @@ export default function ScanPage() {
           })}
         </div>
       </nav>
+
+      {successToast && (
+        <SuccessNotification result={successToast} onDismiss={dismissSuccessToast} />
+      )}
+      {scanAlert &&
+        (scanAlert.kind === 'network' ? (
+          <FullScreenAlert
+            tone="network"
+            title="Tidak ada koneksi, coba lagi."
+            reason="Jangan beri potongan dulu; cek tab Riwayat sebelum memindai ulang."
+            onClose={closeScanAlert}
+          />
+        ) : (
+          <FullScreenAlert
+            tone="rejected"
+            title="Jangan beri potongan"
+            subtitle={getRejectMeta(scanAlert.result).label}
+            reason={scanAlert.result.message || getRejectMeta(scanAlert.result).fallback}
+            details={getAlertDetails(scanAlert.result)}
+            onClose={closeScanAlert}
+          />
+        ))}
     </div>
   )
 }

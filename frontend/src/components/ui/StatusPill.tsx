@@ -27,46 +27,46 @@ const variantStyles: Record<
   { container: string; icon: LucideIcon }
 > = {
   good: {
-    container: 'bg-good-soft text-good-text',
+    container: 'bg-good-soft text-good-text border border-good-border font-bold',
     icon: CheckCircle2,
   },
   bad: {
-    container: 'bg-bad-soft text-bad-text',
+    container: 'bg-bad-soft text-bad-text border border-bad-border',
     icon: XCircle,
   },
   cyan: {
-    container: 'bg-cyan-soft text-cyan-text',
+    container: 'bg-cyan-soft text-cyan-text border border-cyan/30',
     icon: Info,
   },
   warning: {
-    container: 'bg-warn-soft text-warn-text',
+    container: 'bg-warn-soft text-warn-text border border-warn-border',
     icon: Clock,
   },
   accent: {
-    container: 'bg-accent-soft text-accent-text',
+    container: 'bg-accent-soft text-accent-text border border-accent/30',
     icon: Clock,
   },
   blue: {
-    container: 'bg-[#EAF2F8] text-[#2B6291]',
+    container: 'bg-accent-soft text-accent-text border border-accent/30',
     icon: Wifi,
   },
   neutral: {
-    container: 'bg-slate-100 text-slate-700',
+    container: 'bg-slate-100 text-slate-600 border border-slate-200',
     icon: AlertTriangle,
   },
   'solid-orange': {
-    // Wajib teks gelap di atas #FFA500 (kontras ~7.86:1)
-    container: 'bg-[#FFA500] text-[#1F2430]',
+    // Teks putih tebal di atas oranye solid
+    container: 'bg-warn text-white border border-[#EA580C]',
     icon: Clock,
   },
   'solid-cyan': {
-    // Wajib teks gelap di atas #83D7EA (kontras ~9.51:1)
-    container: 'bg-[#83D7EA] text-[#1F2430]',
+    // Teks cyan gelap di atas cyan lembut (kontras tinggi)
+    container: 'bg-cyan-soft text-cyan-text border border-cyan/30',
     icon: WifiOff,
   },
   'solid-blue': {
-    // Teks putih di atas #4688BD sesuai aturan tema admin
-    container: 'bg-[#4688BD] text-white',
+    // Teks putih di atas warna aksen tema
+    container: 'bg-accent text-white border border-accent-hover',
     icon: CheckCircle2,
   },
 }

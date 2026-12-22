@@ -160,6 +160,7 @@ export interface Tenant {
   bank_name: string
   bank_account: string
   active: boolean
+  is_open?: boolean
   has_device: boolean
   device_time?: string
   bank_change_pending?: boolean
@@ -216,6 +217,7 @@ export interface TenantProfileData {
   bankChangePending: boolean
   bankChangedAt: string | null
   active: boolean
+  isOpen: boolean
   hasDevice: boolean
   hasLogo: boolean
   hasCover: boolean
@@ -237,6 +239,7 @@ export interface FinanceTenantBreakdownRow {
   name: string
   stall: string
   active: boolean
+  isOpen: boolean
   bankChangePending: boolean
   voucherCount: number
   grossAmount: number
@@ -506,6 +509,7 @@ export interface FinanceTenantDetailData {
     bankChangePending: boolean
     bankChangedAt: string | null
     active: boolean
+    isOpen: boolean
   }
   today: { count: number; amount: number }
   arrears: Array<{ date: string; count: number; amount: number }>
@@ -534,6 +538,7 @@ export interface AuthSession {
   masterPaired?: boolean
   canSwitchStall?: boolean
   deviceId?: number
+  isOpen?: boolean
 }
 
 // Kasir / Scan types
@@ -551,6 +556,7 @@ export interface ScanResult {
   unit?: string
   at?: string
   usedAt?: string
+  tenant?: string
   voucherId?: number
   message?: string
   todayCount?: number
@@ -631,4 +637,29 @@ export interface PayoutDisputeResult {
   payoutId: number
   settlementId?: number | null
   status: string
+}
+
+export interface PayoutHistoryItem {
+  id: number
+  receipt_no: string | null
+  amount: number
+  adjustment_amount: number
+  status: string
+  created_at: string
+  confirmed_at: string | null
+  dispute_reason: string | null
+  cancelled_reason: string | null
+  dates: Array<{
+    date: string
+    voucher_count: number
+    total_amount: number
+    status: string
+  }>
+}
+
+export interface PayoutHistoryResponse {
+  mode: 'today' | 'date' | 'month' | string
+  from: string
+  to: string
+  items: PayoutHistoryItem[]
 }

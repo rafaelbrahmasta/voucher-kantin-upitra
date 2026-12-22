@@ -206,7 +206,7 @@ export default function AdminDashboard() {
     name: t.name,
     count: t.period_count,
   }))
-  const topBarColors = ['#4688BD', '#83D7EA', '#FFA500']
+  const topBarColors = ['var(--series-1)', 'var(--series-2)', 'var(--series-3)']
   const totalTop3 = Math.max(
     topThreeStalls.reduce((s, x) => s + x.count, 0),
     1
@@ -229,8 +229,8 @@ export default function AdminDashboard() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="min-h-[40px] flex items-center gap-2 bg-surface border border-line px-3 rounded-[12px] shadow-xs">
-            <Calendar className="w-4 h-4 text-[#4688BD] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+          <div className="min-h-[40px] flex items-center gap-2 bg-surface border border-line px-3 rounded-[12px] shadow-sm">
+            <Calendar className="w-4 h-4 text-accent shrink-0" strokeWidth={1.75} aria-hidden="true" />
             <input
               type="date"
               value={date}
@@ -243,7 +243,7 @@ export default function AdminDashboard() {
           <button
             type="button"
             onClick={handleOpenPreview}
-            className="min-h-[40px] px-3.5 rounded-[12px] bg-surface hover:bg-accent-soft border border-line text-ink text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+            className="min-h-[40px] px-3.5 rounded-[12px] bg-surface hover:bg-accent-soft border border-line text-ink text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
           >
             <Eye className="w-4 h-4 text-muted" strokeWidth={1.75} aria-hidden="true" />
             <span>Preview voucher</span>
@@ -253,7 +253,7 @@ export default function AdminDashboard() {
             type="button"
             onClick={handleIssueVouchers}
             disabled={issuing}
-            className="min-h-[40px] px-4 rounded-[12px] bg-[#4688BD] hover:bg-[#366E9B] text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60 cursor-pointer"
+            className="min-h-[40px] px-4 rounded-[12px] bg-accent hover:bg-accent-hover text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm transition-colors disabled:opacity-60 cursor-pointer"
           >
             {issuing ? (
               <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
@@ -272,7 +272,7 @@ export default function AdminDashboard() {
           value={issuedTotal.toLocaleString('id-ID')}
           unit="lembar"
           icon={Ticket}
-          iconClassName="bg-[#EAF2F8] text-[#4688BD]"
+          iconClassName="bg-accent-soft text-accent"
           changePercent={stats?.deltas.issued ?? undefined}
           comparisonText={
             stats?.deltas.issued !== null && stats?.deltas.issued !== undefined
@@ -336,12 +336,12 @@ export default function AdminDashboard() {
       {/* Baris 2: Kiri Lebar (col-span-2) + Kanan Lebih Sempit */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-start">
         {/* Kiri: Penukaran voucher + kartu bersarang Stan teratas */}
-        <section className="xl:col-span-2 bg-surface rounded-[16px] border border-line shadow-xs p-5 space-y-5">
+        <section className="xl:col-span-2 bg-surface rounded-[16px] border border-line shadow-sm p-5 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <h3 className="text-base font-bold text-ink">Penukaran voucher</h3>
-                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#EAF2F8] text-[#2B6291]">
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-accent-soft text-accent-text">
                   Data 30 hari terakhir
                 </span>
               </div>
@@ -363,11 +363,11 @@ export default function AdminDashboard() {
             </div>
             <div className="flex items-center gap-3 text-[11px] text-muted shrink-0 pt-1">
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-0.5 bg-[#4688BD] rounded-full" aria-hidden="true" />
+                <span className="w-2.5 h-0.5 bg-accent rounded-full" aria-hidden="true" />
                 30 hari ini
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-3 border-t border-dashed border-slate-400" aria-hidden="true" />
+                <span className="w-3 border-t border-dashed border-muted" aria-hidden="true" />
                 30 hari sebelumnya
               </span>
             </div>
@@ -377,8 +377,8 @@ export default function AdminDashboard() {
             data={trend30d}
             currentLabel="30 hari ini"
             previousLabel="30 hari sebelumnya"
-            accentColor="#4688BD"
-            previousColor="#CBD5E1"
+            accentColor="var(--accent)"
+            previousColor="var(--muted)"
             formatValue={(v) => `${v} voucher`}
             ariaLabel="Tren penukaran voucher 30 hari terakhir"
           />
@@ -415,7 +415,7 @@ export default function AdminDashboard() {
                           <span className="text-[11px] font-medium text-muted ml-1">scan</span>
                         </div>
                       </div>
-                      <div className="w-full h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                      <div className="w-full h-1.5 rounded-full bg-frame-bg overflow-hidden">
                         <div
                           className="h-full rounded-full"
                           style={{
@@ -439,17 +439,17 @@ export default function AdminDashboard() {
         {/* Kanan: Hari paling ramai, Realisasi voucher, Perlu perhatian */}
         <div className="space-y-4">
           {/* Hari paling ramai */}
-          <section className="bg-surface rounded-[16px] border border-line shadow-xs p-5">
+          <section className="bg-surface rounded-[16px] border border-line shadow-sm p-5">
             <div className="flex items-center justify-between gap-2 mb-3">
               <h3 className="text-sm font-bold text-ink">Hari paling ramai</h3>
-              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#EAF2F8] text-[#2B6291]">
+              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-accent-soft text-accent-text">
                 Top 5 · 30 hari
               </span>
             </div>
             <WeekdayBars
               data={busiestDays}
-              accentColor="#4688BD"
-              mutedColor="#EAEEF2"
+              accentColor="var(--accent)"
+              mutedColor="var(--line)"
               formatValue={(v) => `${v}`}
               ariaLabel="5 hari paling ramai dalam 30 hari terakhir"
               emptyText="Belum ada data penukaran dalam 30 hari terakhir."
@@ -457,15 +457,15 @@ export default function AdminDashboard() {
           </section>
 
           {/* Realisasi voucher */}
-          <section className="bg-surface rounded-[16px] border border-line shadow-xs p-5 flex flex-col items-center">
+          <section className="bg-surface rounded-[16px] border border-line shadow-sm p-5 flex flex-col items-center">
             <div className="w-full flex items-center justify-between mb-1">
               <h3 className="text-sm font-bold text-ink">Realisasi voucher</h3>
             </div>
             <GaugeSegmented
               percent={usedPct}
               caption={`${usedTotal} dari ${issuedTotal} voucher terpakai`}
-              filledColor="#1F9D6B"
-              emptyColor="#E5E7EB"
+              filledColor="var(--good)"
+              emptyColor="var(--line)"
               ariaLabel={`Realisasi voucher ${usedPct} persen`}
             />
             <Link
@@ -478,7 +478,7 @@ export default function AdminDashboard() {
 
           {/* Perlu perhatian (hanya tampil bila ada item > 0) */}
           {attentionItems.length > 0 && (
-            <section className="bg-surface rounded-[16px] border border-line shadow-xs p-5">
+            <section className="bg-surface rounded-[16px] border border-line shadow-sm p-5">
               <h3 className="text-sm font-bold text-ink mb-3">Perlu perhatian</h3>
               <ul className="space-y-2.5">
                 {attentionItems.map((item) => {
@@ -511,7 +511,7 @@ export default function AdminDashboard() {
       </div>
 
       {/* Baris 3: Tabel lebar Stan paling aktif */}
-      <section className="bg-surface rounded-[16px] border border-line shadow-xs overflow-hidden">
+      <section className="bg-surface rounded-[16px] border border-line shadow-sm overflow-hidden">
         <div className="px-5 py-4 flex items-center justify-between gap-3 border-b border-line/70">
           <div>
             <h3 className="text-base font-bold text-ink">Stan paling aktif</h3>
@@ -543,7 +543,7 @@ export default function AdminDashboard() {
               {loading && activityRows.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-10 text-center text-xs text-muted">
-                    <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-[#4688BD]" />
+                    <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-accent" />
                     Memuat daftar stan aktif...
                   </td>
                 </tr>
@@ -614,7 +614,7 @@ export default function AdminDashboard() {
       {issueResult && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-[1px]">
           <div className="bg-surface rounded-[20px] max-w-lg w-full shadow-2xl border border-line overflow-hidden p-6">
-            <div className="w-12 h-12 rounded-2xl bg-accent-soft flex items-center justify-center text-[#4688BD] mb-4 mx-auto">
+            <div className="w-12 h-12 rounded-2xl bg-accent-soft flex items-center justify-center text-accent mb-4 mx-auto">
               <Ticket className="w-6 h-6" strokeWidth={1.75} />
             </div>
             <h3 className="text-base font-bold text-ink text-center mb-1">
@@ -638,7 +638,7 @@ export default function AdminDashboard() {
             <button
               type="button"
               onClick={() => setIssueResult(null)}
-              className="w-full min-h-[42px] rounded-[12px] text-xs font-semibold text-white bg-[#4688BD] hover:bg-[#366E9B] transition-colors cursor-pointer"
+              className="w-full min-h-[42px] rounded-[12px] text-xs font-semibold text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer"
             >
               Tutup & perbarui ringkasan
             </button>
@@ -659,7 +659,7 @@ export default function AdminDashboard() {
               #printable-preview-card {
                 position: fixed !important; left: 50% !important; top: 50% !important;
                 transform: translate(-50%, -50%) !important; width: 340px !important;
-                border: 2px dashed #4688BD !important; padding: 16px !important;
+                border: 2px dashed var(--accent) !important; padding: 16px !important;
                 background: white !important; box-shadow: none !important;
               }
             }
@@ -672,12 +672,12 @@ export default function AdminDashboard() {
               type="button"
               onClick={() => setPreviewModalOpen(false)}
               aria-label="Tutup preview voucher"
-              className="absolute top-2.5 right-2.5 w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition-colors z-50 cursor-pointer"
+              className="absolute top-2.5 right-2.5 w-9 h-9 rounded-full bg-surface/15 hover:bg-surface/25 text-white flex items-center justify-center transition-colors z-50 cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
-            <div className="bg-[#4688BD] px-5 py-3.5 pr-12 text-white flex items-center gap-2.5 shrink-0">
-              <div className="w-8 h-8 rounded-lg bg-white/20 flex items-center justify-center font-bold text-xs">
+            <div className="bg-accent px-5 py-3.5 pr-12 text-white flex items-center gap-2.5 shrink-0">
+              <div className="w-8 h-8 rounded-lg bg-surface/20 flex items-center justify-center font-bold text-xs">
                 UP
               </div>
               <div>
@@ -688,21 +688,21 @@ export default function AdminDashboard() {
             <div className="p-4 overflow-y-auto space-y-3 bg-frame-bg">
               {previewLoading ? (
                 <div className="py-12 text-center text-muted">
-                  <Loader2 className="w-7 h-7 animate-spin mx-auto text-[#4688BD] mb-2" />
+                  <Loader2 className="w-7 h-7 animate-spin mx-auto text-accent mb-2" />
                   <p className="text-xs font-medium">Membuat preview voucher...</p>
                 </div>
               ) : previewData ? (
                 <div className="space-y-3">
                   <div
                     id="printable-preview-card"
-                    className="bg-surface border-2 border-dashed border-[#4688BD]/60 rounded-[16px] p-4 text-center shadow-xs"
+                    className="bg-surface border-2 border-dashed border-accent/60 rounded-[16px] p-4 text-center shadow-sm"
                   >
                     <div className="flex items-center justify-between border-b border-line pb-2.5 mb-2.5 text-xs">
                       <div className="text-left">
                         <span className="text-[10px] text-muted font-medium block">
                           Subsidi kampus
                         </span>
-                        <span className="font-bold text-[#2B6291] text-sm tabular-nums">
+                        <span className="font-bold text-accent-text text-sm tabular-nums">
                           {formatRupiah(previewData.amount)}
                         </span>
                       </div>
@@ -743,7 +743,7 @@ export default function AdminDashboard() {
                           type="button"
                           onClick={() => copyShortCode(previewData.short_code)}
                           aria-label="Salin kode voucher"
-                          className="w-8 h-8 flex items-center justify-center hover:bg-white/60 rounded-lg text-good-text cursor-pointer"
+                          className="w-8 h-8 flex items-center justify-center hover:bg-surface/60 rounded-lg text-good-text cursor-pointer"
                         >
                           <Copy className="w-3.5 h-3.5" />
                         </button>
@@ -766,7 +766,7 @@ export default function AdminDashboard() {
               <button
                 type="button"
                 onClick={() => window.print()}
-                className="flex-1 min-h-[40px] px-3 rounded-[10px] text-xs font-semibold text-accent-text bg-accent-soft hover:bg-[#DCEAF5] transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                className="flex-1 min-h-[40px] px-3 rounded-[10px] text-xs font-semibold text-accent-text bg-accent-soft hover:bg-accent-soft transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <Printer className="w-4 h-4" />
                 <span>Cetak</span>
@@ -774,7 +774,7 @@ export default function AdminDashboard() {
               <button
                 type="button"
                 onClick={() => setPreviewModalOpen(false)}
-                className="flex-1 min-h-[40px] px-3 rounded-[10px] text-xs font-semibold text-white bg-ink hover:bg-slate-800 transition-colors cursor-pointer"
+                className="flex-1 min-h-[40px] px-3 rounded-[10px] text-xs font-semibold text-white bg-ink hover:bg-ink/85 transition-colors cursor-pointer"
               >
                 Tutup
               </button>

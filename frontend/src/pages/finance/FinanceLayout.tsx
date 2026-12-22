@@ -139,7 +139,7 @@ export default function FinanceLayout() {
         className="min-h-screen app-bg-canvas flex items-center justify-center text-ink"
       >
         <div className="bg-surface rounded-[16px] px-6 py-5 shadow-frame flex flex-col items-center gap-3">
-          <div className="w-9 h-9 border-4 border-[#FFA500] border-t-transparent rounded-full animate-spin" />
+          <div className="w-9 h-9 border-4 border-accent border-t-transparent rounded-full animate-spin" />
           <p className="text-sm font-medium text-muted">Memuat portal Biro Keuangan...</p>
         </div>
       </div>
@@ -168,6 +168,13 @@ export default function FinanceLayout() {
         { to: '/finance/transaksi', label: 'Audit transaksi', icon: ReceiptText },
       ],
     },
+    {
+      id: 'pengaturan',
+      title: 'Pengaturan',
+      items: [
+        { to: '/finance/akun', label: 'Kelola Akun Finance', icon: UserCog },
+      ],
+    },
   ]
 
   const topbarTitle = location.pathname.includes('/pencairan') || location.pathname.includes('/payouts')
@@ -191,7 +198,6 @@ export default function FinanceLayout() {
       systemSubtitle="Portal Biro Keuangan"
       topbarTitle={topbarTitle}
       navGroups={navGroups}
-      bottomAccountItem={{ to: '/finance/akun', label: 'Kelola Akun Finance', icon: UserCog }}
       userName={session?.displayName || 'Biro Keuangan'}
       userRole="Biro Keuangan"
       userInitials={initials}

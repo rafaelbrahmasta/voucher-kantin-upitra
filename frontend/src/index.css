@@ -17,15 +17,17 @@
     -webkit-font-smoothing: antialiased;
   }
 
-  /* Visible keyboard focus ring for accessibility */
+  /* Visible keyboard focus ring for accessibility (kontras tinggi) */
   a:focus-visible,
   button:focus-visible,
   input:focus-visible,
   select:focus-visible,
   textarea:focus-visible,
-  [role='button']:focus-visible {
-    outline: 2px solid var(--accent);
+  [role='button']:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--accent) !important;
     outline-offset: 2px;
+    box-shadow: 0 0 0 4px var(--accent-ring);
   }
 }
 

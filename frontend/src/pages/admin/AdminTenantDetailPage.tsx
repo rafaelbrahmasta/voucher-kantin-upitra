@@ -304,7 +304,7 @@ export default function AdminTenantDetailPage() {
       <div className="space-y-4">
         <Card padding="lg" className="text-center py-12">
           <p className="text-sm font-semibold text-ink">Stan kantin tidak ditemukan.</p>
-          <Link to="/admin/tenant" className="text-xs text-brand-blue font-semibold mt-2 inline-block">
+          <Link to="/admin/tenant" className="text-xs text-accent-text font-semibold mt-2 inline-block">
             Kembali ke daftar stan
           </Link>
         </Card>
@@ -333,7 +333,7 @@ export default function AdminTenantDetailPage() {
           <>
             <Link
               to="/admin/tenant"
-              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface hover:bg-slate-50 text-ink-secondary border border-line text-xs font-semibold transition-colors"
+              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface hover:bg-frame-bg text-ink-secondary border border-line text-xs font-semibold transition-colors"
             >
               <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
               <span>Kembali</span>
@@ -355,7 +355,7 @@ export default function AdminTenantDetailPage() {
               type="button"
               onClick={handleRefresh}
               aria-label="Muat ulang detail stan"
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-slate-50 text-ink-secondary hover:text-brand-blue rounded-xl border border-line transition-colors cursor-pointer"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-frame-bg text-ink-secondary hover:text-accent-text rounded-xl border border-line transition-colors cursor-pointer"
             >
               <RefreshCw
                 className={`w-4 h-4 ${loadingOverview ? 'animate-spin' : ''}`}
@@ -374,8 +374,8 @@ export default function AdminTenantDetailPage() {
             onClick={() => setTab(t.key)}
             className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
               tab === t.key
-                ? 'bg-brand-blue text-white border-brand-blue shadow-card'
-                : 'bg-surface text-ink-secondary border-line hover:border-blue-200 hover:text-brand-blue'
+                ? 'bg-accent text-white border-accent shadow-card'
+                : 'bg-surface text-ink-secondary border-line hover:border-accent/30 hover:text-accent-text'
             }`}
           >
             {t.label}
@@ -392,7 +392,7 @@ export default function AdminTenantDetailPage() {
 
       {loadingOverview && !overview ? (
         <Card padding="lg" className="py-16 text-center text-ink-secondary">
-          <div className="inline-block w-8 h-8 border-2 border-brand-blue border-t-transparent rounded-full animate-spin mb-3"></div>
+          <div className="inline-block w-8 h-8 border-2 border-accent border-t-transparent rounded-full animate-spin mb-3"></div>
           <p className="text-xs">Memuat ringkasan stan kantin...</p>
         </Card>
       ) : overview && tab === 'ringkasan' ? (
@@ -440,7 +440,7 @@ export default function AdminTenantDetailPage() {
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <Card padding="lg" className="space-y-4">
               <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-lg bg-blue-50 text-brand-blue flex items-center justify-center">
+                <div className="w-8 h-8 rounded-lg bg-accent-soft text-accent-text flex items-center justify-center">
                   <Store className="w-4 h-4" strokeWidth={1.5} />
                 </div>
                 <div>
@@ -472,7 +472,7 @@ export default function AdminTenantDetailPage() {
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+                <div className="flex items-center justify-between pt-2 border-t border-line">
                   <span className="text-ink-secondary">Status Operasional</span>
                   <Badge tone={overview.tenant.active ? 'emerald' : 'slate'} dot>
                     {overview.tenant.active ? 'Aktif' : 'Nonaktif'}
@@ -517,7 +517,7 @@ export default function AdminTenantDetailPage() {
                   </span>
                 </div>
                 {device?.devices && device.devices.length > 0 && (
-                  <div className="pt-2 border-t border-slate-100 space-y-2">
+                  <div className="pt-2 border-t border-line space-y-2">
                     {device.devices.slice(0, 3).map((d) => (
                       <div key={d.id} className="flex items-center justify-between gap-2">
                         <span className="font-medium text-ink truncate">{d.label}</span>
@@ -560,7 +560,7 @@ export default function AdminTenantDetailPage() {
                     {finance?.arrears.length || 0} tanggal
                   </p>
                 </div>
-                <div className="pt-2 border-t border-slate-100">
+                <div className="pt-2 border-t border-line">
                   <div className="flex items-center justify-between">
                     <span className="text-ink-secondary">Payout Pending</span>
                     {finance?.pending_payout ? (
@@ -572,7 +572,7 @@ export default function AdminTenantDetailPage() {
                     )}
                   </div>
                 </div>
-                <div className="pt-2 border-t border-slate-100">
+                <div className="pt-2 border-t border-line">
                   <div className="flex items-center justify-between">
                     <span className="text-ink-secondary">Payout Terakhir</span>
                     {finance?.last_payout ? (
@@ -616,7 +616,7 @@ export default function AdminTenantDetailPage() {
         </div>
       ) : overview && tab === 'harian' ? (
         <Card padding="lg">
-          <div className="flex items-center justify-between gap-3 mb-4 pb-3 border-b border-slate-100">
+          <div className="flex items-center justify-between gap-3 mb-4 pb-3 border-b border-line">
             <div>
               <h3 className="font-bold text-sm text-ink">Log Harian {overview.month}</h3>
               <p className="text-xs text-ink-secondary">
@@ -628,7 +628,7 @@ export default function AdminTenantDetailPage() {
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="text-[11px] uppercase tracking-wider text-ink-muted border-b border-slate-100">
+                <tr className="text-[11px] uppercase tracking-wider text-ink-muted border-b border-line">
                   <th className="py-3 px-3 font-semibold">Tanggal</th>
                   <th className="py-3 px-3 font-semibold text-right">Scan</th>
                   <th className="py-3 px-3 font-semibold text-right">Nominal</th>
@@ -638,7 +638,7 @@ export default function AdminTenantDetailPage() {
                   <th className="py-3 px-3"></th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-line">
                 {dailyLog.map((row) => {
                   const expanded = expandedDate === row.date
                   const sLabel = settlementLabel(row.settlement_status)
@@ -646,7 +646,7 @@ export default function AdminTenantDetailPage() {
                     <React.Fragment key={row.date}>
                       <tr
                         onClick={() => setExpandedDate(expanded ? null : row.date)}
-                        className="hover:bg-blue-50/40 transition-colors cursor-pointer"
+                        className="hover:bg-accent-soft/40 transition-colors cursor-pointer"
                       >
                         <td className="py-3 px-3 text-xs font-semibold text-ink">
                           {formatDate(row.date)}
@@ -677,7 +677,7 @@ export default function AdminTenantDetailPage() {
                         </td>
                       </tr>
                       {expanded && (
-                        <tr className="bg-slate-50/60">
+                        <tr className="bg-frame-bg/60">
                           <td colSpan={7} className="px-4 py-4">
                             {row.items && row.items.length > 0 ? (
                               <div className="space-y-2">
@@ -721,7 +721,7 @@ export default function AdminTenantDetailPage() {
         </Card>
       ) : overview && tab === 'scan' ? (
         <Card padding="lg">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4 pb-3 border-b border-slate-100">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4 pb-3 border-b border-line">
             <div>
               <h3 className="font-bold text-sm text-ink">Riwayat Scan {month}</h3>
               <p className="text-xs text-ink-secondary">
@@ -735,19 +735,19 @@ export default function AdminTenantDetailPage() {
                 value={txSearch}
                 onChange={(e) => setTxSearch(e.target.value)}
                 placeholder="Cari nama penerima..."
-                className="w-full min-h-[40px] bg-subtle border border-line rounded-xl pl-9 pr-3 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                className="w-full min-h-[40px] bg-subtle border border-line rounded-xl pl-9 pr-3 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
               />
             </div>
           </div>
 
           {txLoading ? (
             <div className="py-12 text-center text-xs text-ink-secondary">
-              <div className="inline-block w-6 h-6 border-2 border-brand-blue border-t-transparent rounded-full animate-spin mb-2"></div>
+              <div className="inline-block w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin mb-2"></div>
               <p>Memuat riwayat scan...</p>
             </div>
           ) : !txData || txData.transactions.length === 0 ? (
             <div className="py-12 text-center text-xs text-ink-secondary">
-              <ReceiptText className="w-8 h-8 mx-auto text-slate-300 mb-2" strokeWidth={1.5} />
+              <ReceiptText className="w-8 h-8 mx-auto text-muted/50 mb-2" strokeWidth={1.5} />
               <p>Tidak ada transaksi scan pada bulan ini.</p>
             </div>
           ) : (
@@ -755,7 +755,7 @@ export default function AdminTenantDetailPage() {
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
-                    <tr className="text-[11px] uppercase tracking-wider text-ink-muted border-b border-slate-100">
+                    <tr className="text-[11px] uppercase tracking-wider text-ink-muted border-b border-line">
                       <th className="py-3 px-3 font-semibold">Waktu (WIB)</th>
                       <th className="py-3 px-3 font-semibold">Penerima</th>
                       <th className="py-3 px-3 font-semibold">Unit</th>
@@ -765,7 +765,7 @@ export default function AdminTenantDetailPage() {
                       <th className="py-3 px-3 font-semibold">Kuitansi</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className="divide-y divide-line">
                     {txData.transactions.map((t) => (
                       <tr key={t.id} className={t.voided ? 'bg-rose-50/30' : ''}>
                         <td className="py-3 px-3 text-xs whitespace-nowrap">
@@ -805,7 +805,7 @@ export default function AdminTenantDetailPage() {
                   </tbody>
                 </table>
               </div>
-              <div className="flex items-center justify-between gap-3 pt-4 mt-4 border-t border-slate-100">
+              <div className="flex items-center justify-between gap-3 pt-4 mt-4 border-t border-line">
                 <p className="text-xs text-ink-secondary">
                   Halaman {txData.page} dari {txData.pages} · {txData.total} transaksi
                 </p>
@@ -814,7 +814,7 @@ export default function AdminTenantDetailPage() {
                     type="button"
                     disabled={txData.page <= 1}
                     onClick={() => setTxPage((p) => Math.max(1, p - 1))}
-                    className="min-h-[36px] px-3 rounded-xl bg-surface border border-line text-xs font-semibold text-ink-secondary hover:text-brand-blue disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    className="min-h-[36px] px-3 rounded-xl bg-surface border border-line text-xs font-semibold text-ink-secondary hover:text-accent-text disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                   >
                     Sebelumnya
                   </button>
@@ -822,7 +822,7 @@ export default function AdminTenantDetailPage() {
                     type="button"
                     disabled={txData.page >= txData.pages}
                     onClick={() => setTxPage((p) => p + 1)}
-                    className="min-h-[36px] px-3 rounded-xl bg-surface border border-line text-xs font-semibold text-ink-secondary hover:text-brand-blue disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    className="min-h-[36px] px-3 rounded-xl bg-surface border border-line text-xs font-semibold text-ink-secondary hover:text-accent-text disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                   >
                     Berikutnya
                   </button>
@@ -833,7 +833,7 @@ export default function AdminTenantDetailPage() {
         </Card>
       ) : overview && tab === 'payout' ? (
         <Card padding="lg">
-          <div className="flex items-center justify-between gap-3 mb-4 pb-3 border-b border-slate-100">
+          <div className="flex items-center justify-between gap-3 mb-4 pb-3 border-b border-line">
             <div>
               <h3 className="font-bold text-sm text-ink">Riwayat Pencairan {month}</h3>
               <p className="text-xs text-ink-secondary">
@@ -846,14 +846,14 @@ export default function AdminTenantDetailPage() {
             <div className="py-12 text-center text-xs text-ink-secondary">Memuat pencairan...</div>
           ) : !payoutsData || payoutsData.payouts.length === 0 ? (
             <div className="py-12 text-center text-xs text-ink-secondary">
-              <Wallet className="w-8 h-8 mx-auto text-slate-300 mb-2" strokeWidth={1.5} />
+              <Wallet className="w-8 h-8 mx-auto text-muted/50 mb-2" strokeWidth={1.5} />
               <p>Belum ada riwayat pencairan pada bulan ini.</p>
             </div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
-                  <tr className="text-[11px] uppercase tracking-wider text-ink-muted border-b border-slate-100">
+                  <tr className="text-[11px] uppercase tracking-wider text-ink-muted border-b border-line">
                     <th className="py-3 px-3 font-semibold">Tanggal Dicakup</th>
                     <th className="py-3 px-3 font-semibold text-right">Jumlah</th>
                     <th className="py-3 px-3 font-semibold">Status</th>
@@ -863,7 +863,7 @@ export default function AdminTenantDetailPage() {
                     <th className="py-3 px-3 font-semibold">Alasan Sanggahan</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-line">
                   {payoutsData.payouts.map((p) => {
                     const st = payoutStatusLabel(p.status)
                     return (
@@ -920,7 +920,7 @@ export default function AdminTenantDetailPage() {
           <Card padding="lg" className="space-y-4">
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-lg bg-blue-50 text-brand-blue flex items-center justify-center">
+                <div className="w-8 h-8 rounded-lg bg-accent-soft text-accent-text flex items-center justify-center">
                   <Store className="w-4 h-4" strokeWidth={1.5} />
                 </div>
                 <div>
@@ -932,7 +932,7 @@ export default function AdminTenantDetailPage() {
                 <button
                   type="button"
                   onClick={openEditModal}
-                  className="min-h-[36px] inline-flex items-center gap-1.5 px-3 rounded-xl bg-blue-50 hover:bg-blue-100 text-brand-blue border border-blue-200 text-xs font-semibold cursor-pointer"
+                  className="min-h-[36px] inline-flex items-center gap-1.5 px-3 rounded-xl bg-white text-slate-700 border border-slate-300 hover:bg-blue-50 hover:text-[#1D4ED8] hover:border-[#1D4ED8] text-xs font-semibold transition-colors cursor-pointer portal-focus"
                 >
                   <Edit2 className="w-3.5 h-3.5" strokeWidth={1.5} />
                   <span>Ubah</span>
@@ -940,7 +940,7 @@ export default function AdminTenantDetailPage() {
                 <button
                   type="button"
                   onClick={handleDeleteTenant}
-                  className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 cursor-pointer"
+                  className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-xl bg-[#FEF2F2] hover:bg-[#DC2626] text-[#DC2626] hover:text-white border border-[#FCA5A5] hover:border-[#DC2626] transition-colors cursor-pointer portal-focus"
                   aria-label="Hapus stan"
                   title="Hapus stan"
                 >
@@ -972,7 +972,7 @@ export default function AdminTenantDetailPage() {
                   </p>
                 </div>
               </div>
-              <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+              <div className="flex items-center justify-between pt-2 border-t border-line">
                 <span className="text-ink-secondary">Status Stan</span>
                 <Badge tone={overview.tenant.active ? 'emerald' : 'slate'} dot>
                   {overview.tenant.active ? 'Aktif' : 'Nonaktif'}
@@ -1005,7 +1005,7 @@ export default function AdminTenantDetailPage() {
               <button
                 type="button"
                 onClick={handleIssueCode}
-                className="min-h-[40px] flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-blue-50 hover:bg-blue-100 text-brand-blue border border-blue-200 text-xs font-semibold transition-colors cursor-pointer"
+                className="min-h-[40px] flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white border border-[#1D4ED8] shadow-sm text-xs font-semibold transition-colors cursor-pointer portal-focus"
               >
                 <KeyRound className="w-3.5 h-3.5" strokeWidth={1.5} />
                 <span>Kode Pairing</span>
@@ -1014,7 +1014,11 @@ export default function AdminTenantDetailPage() {
                 type="button"
                 onClick={handleRevokeDevice}
                 disabled={!overview.device.has_device}
-                className="min-h-[40px] flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-subtle hover:bg-slate-100 text-ink-secondary border border-line text-xs font-semibold transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                className={`min-h-[40px] flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border text-xs font-semibold transition-colors cursor-pointer portal-focus ${
+                  overview.device.has_device
+                    ? 'bg-slate-800 hover:bg-slate-700 text-white border-slate-800'
+                    : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                }`}
               >
                 <Unplug className="w-3.5 h-3.5" strokeWidth={1.5} />
                 <span>Putus HP</span>
@@ -1058,13 +1062,13 @@ export default function AdminTenantDetailPage() {
       {pairingModal.open && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-surface border border-line rounded-2xl max-w-sm w-full p-6 text-center shadow-2xl">
-            <div className="w-12 h-12 rounded-2xl bg-blue-50 text-brand-blue mx-auto flex items-center justify-center mb-4 border border-blue-100">
+            <div className="w-12 h-12 rounded-2xl bg-accent-soft text-accent-text mx-auto flex items-center justify-center mb-4 border border-accent/20">
               <KeyRound className="w-6 h-6" strokeWidth={1.5} />
             </div>
             <h3 className="font-bold text-lg text-ink">Kode Pairing HP Kasir</h3>
-            <p className="text-xs text-brand-blue font-semibold mt-1">{pairingModal.tenantName}</p>
-            <div className="my-5 p-5 rounded-2xl bg-blue-50/70 border border-blue-200">
-              <div className="font-mono text-3xl font-extrabold text-brand-blue tracking-widest select-all">
+            <p className="text-xs text-accent-text font-semibold mt-1">{pairingModal.tenantName}</p>
+            <div className="my-5 p-5 rounded-2xl bg-accent-soft/70 border border-accent/30">
+              <div className="font-mono text-3xl font-extrabold text-accent-text tracking-widest select-all">
                 {pairingModal.code}
               </div>
               <p className="text-xs text-ink-secondary mt-2.5 leading-relaxed">
@@ -1074,7 +1078,7 @@ export default function AdminTenantDetailPage() {
             <button
               type="button"
               onClick={() => setPairingModal({ open: false, tenantName: '', code: '' })}
-              className="w-full min-h-[42px] py-2.5 rounded-xl bg-brand-blue hover:bg-brand-blue-hover text-white text-xs font-semibold transition-colors cursor-pointer"
+              className="w-full min-h-[42px] py-2.5 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-semibold transition-colors cursor-pointer"
             >
               Selesai & Tutup
             </button>
@@ -1087,14 +1091,14 @@ export default function AdminTenantDetailPage() {
           <div className="bg-surface border border-line rounded-2xl max-w-md w-full shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-6 py-4 border-b border-line bg-subtle">
               <h3 className="font-bold text-sm text-ink flex items-center gap-2">
-                <Store className="w-4 h-4 text-brand-blue" strokeWidth={1.5} />
+                <Store className="w-4 h-4 text-accent-text" strokeWidth={1.5} />
                 <span>Ubah Stan: {overview?.tenant.name}</span>
               </h3>
               <button
                 type="button"
                 onClick={() => setEditModalOpen(false)}
                 aria-label="Tutup modal"
-                className="min-w-[40px] min-h-[40px] flex items-center justify-center text-ink-muted hover:text-ink rounded-xl hover:bg-slate-100 transition-colors cursor-pointer"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center text-ink-muted hover:text-ink rounded-xl hover: bg-frame-bg transition-colors cursor-pointer"
               >
                 <X className="w-4 h-4" strokeWidth={1.5} />
               </button>
@@ -1115,7 +1119,7 @@ export default function AdminTenantDetailPage() {
                   required
                   value={formData.name}
                   onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                  className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-medium"
+                  className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent font-medium"
                 />
               </div>
               <div className="grid grid-cols-2 gap-3">
@@ -1125,7 +1129,7 @@ export default function AdminTenantDetailPage() {
                     type="text"
                     value={formData.stall}
                     onChange={(e) => setFormData({ ...formData, stall: e.target.value })}
-                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-medium"
+                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent font-medium"
                   />
                 </div>
                 <div>
@@ -1134,7 +1138,7 @@ export default function AdminTenantDetailPage() {
                     type="text"
                     value={formData.owner}
                     onChange={(e) => setFormData({ ...formData, owner: e.target.value })}
-                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-medium"
+                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent font-medium"
                   />
                 </div>
               </div>
@@ -1145,7 +1149,7 @@ export default function AdminTenantDetailPage() {
                     type="text"
                     value={formData.bank_name}
                     onChange={(e) => setFormData({ ...formData, bank_name: e.target.value })}
-                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-medium"
+                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent font-medium"
                   />
                 </div>
                 <div>
@@ -1154,7 +1158,7 @@ export default function AdminTenantDetailPage() {
                     type="text"
                     value={formData.bank_account}
                     onChange={(e) => setFormData({ ...formData, bank_account: e.target.value })}
-                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue font-mono font-bold"
+                    className="w-full min-h-[42px] bg-subtle border border-line rounded-xl px-3.5 py-2 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent font-mono font-bold"
                   />
                 </div>
               </div>
@@ -1163,22 +1167,22 @@ export default function AdminTenantDetailPage() {
                   type="checkbox"
                   checked={formData.active}
                   onChange={(e) => setFormData({ ...formData, active: e.target.checked })}
-                  className="rounded border-slate-300 text-brand-blue focus:ring-brand-blue w-4 h-4 cursor-pointer"
+                  className="rounded border-line text-accent-text focus:ring-accent w-4 h-4 cursor-pointer"
                 />
                 <span className="text-xs font-semibold text-ink">Stan Beroperasi Aktif</span>
               </label>
-              <div className="flex items-center justify-end gap-2.5 pt-4 border-t border-slate-100">
+              <div className="flex items-center justify-end gap-2.5 pt-4 border-t border-line">
                 <button
                   type="button"
                   onClick={() => setEditModalOpen(false)}
-                  className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold text-ink-secondary hover:text-ink bg-subtle hover:bg-slate-200/70 border border-line transition-colors cursor-pointer"
+                  className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold text-ink-secondary hover:text-ink bg-subtle hover:bg-line/70 border border-line transition-colors cursor-pointer"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={editSubmitting}
-                  className="min-h-[40px] px-5 py-2 rounded-xl text-xs font-semibold text-white bg-brand-blue hover:bg-brand-blue-hover transition-colors disabled:opacity-50 cursor-pointer"
+                  className="min-h-[40px] px-5 py-2 rounded-xl text-xs font-semibold text-white bg-accent hover:bg-accent-hover transition-colors disabled:opacity-50 cursor-pointer"
                 >
                   {editSubmitting ? 'Menyimpan...' : 'Simpan Perubahan'}
                 </button>

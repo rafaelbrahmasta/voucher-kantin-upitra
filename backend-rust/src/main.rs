@@ -359,6 +359,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             post(routes::finance::handle_finance_payout_cancel),
         )
         .route(
+            "/payouts/:id/reset-timer",
+            post(routes::finance::handle_finance_payout_reset_timer),
+        )
+        .route(
             "/payouts/:id/receipt.pdf",
             get(routes::finance::handle_finance_payout_receipt_pdf),
         )
@@ -469,6 +473,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             post(routes::scan::handle_scan_profile_image_upload)
                 .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
+        .route(
+            "/api/scan/profile/open",
+            axum::routing::put(routes::scan::handle_scan_profile_open),
+        )
         .route("/api/today", get(routes::scan::handle_today))
         .route("/api/history", get(routes::scan::handle_history))
         .route("/api/menu", get(routes::scan::handle_menu))
@@ -479,6 +487,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/api/payout/pending",
             get(routes::finance::handle_payout_pending),
+        )
+        .route(
+            "/api/payout/history",
+            get(routes::scan::handle_payout_history),
         )
         .route(
             "/api/payout/:id/confirm",

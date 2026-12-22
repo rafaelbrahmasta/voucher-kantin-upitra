@@ -163,13 +163,13 @@ export default function FinanceDashboard() {
 
   // Donut 1: Status tagihan
   const statusDonutData = [
-    { label: 'Lunas', value: paidAmount, color: '#1F9D6B' },
-    { label: 'Menunggu konfirmasi', value: pendingAmount, color: '#FFA500' },
-    { label: 'Belum diambil', value: unclaimedAmount, color: '#4688BD' },
+    { label: 'Lunas', value: paidAmount, color: 'var(--series-4)' },
+    { label: 'Menunggu konfirmasi', value: pendingAmount, color: 'var(--series-1)' },
+    { label: 'Belum diambil', value: unclaimedAmount, color: 'var(--series-2)' },
   ]
 
   // Donut 2: Porsi per stan
-  const palette = ['#FFA500', '#4688BD', '#83D7EA', '#1F9D6B']
+  const palette = ['var(--series-1)', 'var(--series-2)', 'var(--series-3)', 'var(--series-4)']
   const tenantsLive: Array<{ Name: string; Amount: number }> = summary?.tenants || []
   const shareDonutData = tenantsLive
     .filter((t) => t.Amount > 0)
@@ -194,8 +194,8 @@ export default function FinanceDashboard() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="min-h-[40px] flex items-center gap-2 bg-surface border border-line px-3 rounded-[12px] shadow-xs">
-            <Calendar className="w-4 h-4 text-[#B86E00] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+          <div className="min-h-[40px] flex items-center gap-2 bg-surface border border-line px-3 rounded-[12px] shadow-sm">
+            <Calendar className="w-4 h-4 text-accent shrink-0" strokeWidth={1.75} aria-hidden="true" />
             <input
               type="date"
               value={date}
@@ -218,7 +218,7 @@ export default function FinanceDashboard() {
             type="button"
             onClick={handleExport}
             disabled={exporting}
-            className="min-h-[40px] px-4 rounded-[12px] bg-[#FFA500] hover:bg-[#E69500] text-[#1F2430] text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-60 cursor-pointer"
+            className="min-h-[40px] px-4 rounded-[12px] bg-accent hover:bg-accent-hover text-accent-ink text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm transition-colors disabled:opacity-60 cursor-pointer"
           >
             <FileDown className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
             <span>{exporting ? 'Mengunduh...' : 'Ekspor CSV'}</span>
@@ -248,7 +248,7 @@ export default function FinanceDashboard() {
           label="Uang keluar hari ini"
           value={formatRupiah(paidAmount)}
           icon={Wallet}
-          iconClassName="bg-[#FFF4E0] text-[#B86E00]"
+          iconClassName="bg-accent-soft text-accent"
           changePercent={stats?.deltas.outToday ?? undefined}
           comparisonText="7 hari terakhir"
           to="/finance/pencairan"
@@ -269,7 +269,7 @@ export default function FinanceDashboard() {
           label="Belum diambil"
           value={formatRupiah(unclaimedAmount)}
           icon={HandCoins}
-          iconClassName="bg-[#EAF2F8] text-[#4688BD]"
+          iconClassName="bg-accent-soft text-accent"
           changePercent={stats?.deltas.unclaimed ?? undefined}
           comparisonText="7 hari terakhir"
           invertChangeColor
@@ -290,12 +290,12 @@ export default function FinanceDashboard() {
 
       {/* Baris 2: Kiri Lebar (GroupedBarChart) + Kanan (Tagihan terbesar) */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-start">
-        <section className="xl:col-span-2 bg-surface rounded-[16px] border border-line shadow-xs p-5 space-y-4">
+        <section className="xl:col-span-2 bg-surface rounded-[16px] border border-line shadow-sm p-5 space-y-4">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div>
               <div className="flex items-center gap-2">
                 <h3 className="text-base font-bold text-ink">Pencairan per hari</h3>
-                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#FFF4E0] text-[#8F5600]">
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-accent-soft text-accent-text">
                   7 hari kerja terakhir
                 </span>
               </div>
@@ -316,15 +316,15 @@ export default function FinanceDashboard() {
             data={payouts7d}
             labelA="Sudah dicairkan"
             labelB="Belum diambil"
-            colorA="#FFA500"
-            colorB="#4688BD"
+            colorA="var(--series-1)"
+            colorB="var(--series-2)"
             formatValue={(v) => formatRupiah(v)}
             formatYTick={(v) => (v === 0 ? '0' : `${Math.round(v / 1000)}rb`)}
             ariaLabel="Perbandingan pencairan sudah dicairkan dan belum diambil 7 hari kerja terakhir"
           />
         </section>
 
-        <section className="bg-surface rounded-[16px] border border-line shadow-xs p-5 space-y-3">
+        <section className="bg-surface rounded-[16px] border border-line shadow-sm p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-bold text-ink">Tagihan terbesar</h3>
             <Link
@@ -370,7 +370,7 @@ export default function FinanceDashboard() {
       {/* Baris 3: Kiri (2 DonutChart) + Kanan (Tabel Pencairan terbaru) */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-start">
         <div className="space-y-4">
-          <section className="bg-surface rounded-[16px] border border-line shadow-xs p-5 space-y-3">
+          <section className="bg-surface rounded-[16px] border border-line shadow-sm p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-bold text-ink">Status tagihan</h3>
             </div>
@@ -385,7 +385,7 @@ export default function FinanceDashboard() {
             />
           </section>
 
-          <section className="bg-surface rounded-[16px] border border-line shadow-xs p-5 space-y-3">
+          <section className="bg-surface rounded-[16px] border border-line shadow-sm p-5 space-y-3">
             <h3 className="text-sm font-bold text-ink">Porsi per stan</h3>
             <DonutChart
               data={shareDonutData}
@@ -401,7 +401,7 @@ export default function FinanceDashboard() {
           </section>
         </div>
 
-        <section className="xl:col-span-2 bg-surface rounded-[16px] border border-line shadow-xs overflow-hidden">
+        <section className="xl:col-span-2 bg-surface rounded-[16px] border border-line shadow-sm overflow-hidden">
           <div className="px-5 py-4 flex items-center justify-between gap-2 border-b border-line/70 flex-wrap">
             <div>
               <div className="flex items-center gap-2">

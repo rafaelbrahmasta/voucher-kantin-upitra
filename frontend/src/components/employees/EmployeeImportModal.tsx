@@ -82,7 +82,7 @@ export function EmployeeImportModal({ onClose, onImported }: EmployeeImportModal
         {/* Header */}
         <div className="px-6 py-4 border-b border-line flex items-center justify-between gap-3 bg-subtle/60 shrink-0">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-blue-50 border border-blue-100 text-brand-blue flex items-center justify-center shrink-0">
+            <div className="w-9 h-9 rounded-xl bg-accent-soft border border-accent/20 text-accent-text flex items-center justify-center shrink-0">
               <FileSpreadsheet className="w-5 h-5" />
             </div>
             <div>
@@ -96,7 +96,7 @@ export function EmployeeImportModal({ onClose, onImported }: EmployeeImportModal
             type="button"
             onClick={onClose}
             aria-label="Tutup modal"
-            className="w-9 h-9 rounded-xl flex items-center justify-center text-ink-secondary hover:bg-slate-100 cursor-pointer"
+            className="w-9 h-9 rounded-xl flex items-center justify-center text-ink-secondary hover:bg-frame-bg cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -105,7 +105,7 @@ export function EmployeeImportModal({ onClose, onImported }: EmployeeImportModal
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
           {/* File upload + download template */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl border border-dashed border-blue-200 bg-blue-50/40">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl border border-dashed border-accent/30 bg-accent-soft/40">
             <div className="flex-1 min-w-0">
               <label className="block text-xs font-bold text-ink mb-1">
                 Pilih File Pegawai (.xlsx atau .csv)
@@ -114,7 +114,7 @@ export function EmployeeImportModal({ onClose, onImported }: EmployeeImportModal
                 type="file"
                 accept=".xlsx,.csv"
                 onChange={(e) => handleFileChange(e.target.files?.[0] || null)}
-                className="block w-full text-xs text-ink-secondary file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-brand-blue file:text-white hover:file:bg-brand-blue-hover file:cursor-pointer"
+                className="block w-full text-xs text-ink-secondary file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-accent file:text-white hover:file:bg-accent-hover file:cursor-pointer"
               />
               <p className="text-[11px] text-ink-muted mt-1.5">
                 Isi data di sheet <span className="font-mono font-semibold">Data Tendik</span> (baris ke-2 dst). Sheet <span className="font-mono">Contoh</span> diabaikan &amp; baris contoh lama ditolak otomatis.
@@ -124,7 +124,7 @@ export function EmployeeImportModal({ onClose, onImported }: EmployeeImportModal
             <a
               href={employeesApi.getTemplateUrl()}
               download="template_tendik.xlsx"
-              className="min-h-[40px] shrink-0 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-surface hover:bg-slate-50 border border-line text-xs font-semibold text-brand-blue shadow-card transition-colors"
+              className="min-h-[40px] shrink-0 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-surface hover:bg-frame-bg border border-line text-xs font-semibold text-accent-text shadow-card transition-colors"
             >
               <FileDown className="w-4 h-4" />
               <span>Unduh Template Tendik</span>
@@ -140,7 +140,7 @@ export function EmployeeImportModal({ onClose, onImported }: EmployeeImportModal
 
           {loadingPreview && (
             <div className="py-10 text-center space-y-2">
-              <Loader2 className="w-7 h-7 animate-spin text-brand-blue mx-auto" />
+              <Loader2 className="w-7 h-7 animate-spin text-accent-text mx-auto" />
               <p className="text-xs font-medium text-ink-secondary">
                 Memvalidasi dan menganalisis berkas...
               </p>
@@ -157,9 +157,9 @@ export function EmployeeImportModal({ onClose, onImported }: EmployeeImportModal
                     {summary?.total_read ?? 0}
                   </div>
                 </div>
-                <div className="p-3 rounded-xl border border-blue-200 bg-blue-50/50">
-                  <div className="text-[11px] text-blue-700">Tambah Baru</div>
-                  <div className="text-lg font-extrabold text-blue-700 tabular-nums">
+                <div className="p-3 rounded-xl border border-accent/30 bg-accent-soft/50">
+                  <div className="text-[11px] text-accent-text">Tambah Baru</div>
+                  <div className="text-lg font-extrabold text-accent-text tabular-nums">
                     {summary?.will_insert ?? 0}
                   </div>
                 </div>
@@ -205,7 +205,7 @@ export function EmployeeImportModal({ onClose, onImported }: EmployeeImportModal
                         <th className="py-2.5 px-3">Validasi / Peringatan</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-100">
+                    <tbody className="divide-y divide-line">
                       {previewData.preview.rows.map((r, i) => (
                         <tr key={i} className={r.action === 'error' ? 'bg-rose-50/40' : ''}>
                           <td className="py-2.5 px-3 font-mono text-ink-muted">#{r.row_no}</td>
@@ -329,7 +329,7 @@ export function EmployeeImportModal({ onClose, onImported }: EmployeeImportModal
             <button
               type="button"
               onClick={onClose}
-              className="min-h-[40px] px-4 py-2 rounded-xl border border-line bg-surface hover:bg-slate-50 text-xs font-semibold text-ink-secondary cursor-pointer"
+              className="min-h-[40px] px-4 py-2 rounded-xl border border-line bg-surface hover:bg-frame-bg text-xs font-semibold text-ink-secondary cursor-pointer"
             >
               {reportData ? 'Tutup' : 'Batal'}
             </button>
@@ -338,7 +338,7 @@ export function EmployeeImportModal({ onClose, onImported }: EmployeeImportModal
                 type="button"
                 disabled={!canConfirm}
                 onClick={handleConfirmImport}
-                className="min-h-[40px] inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-brand-blue hover:bg-brand-blue-hover text-white text-xs font-semibold shadow-card disabled:opacity-50 cursor-pointer"
+                className="min-h-[40px] inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-semibold shadow-card disabled:opacity-50 cursor-pointer"
               >
                 {confirming ? (
                   <Loader2 className="w-4 h-4 animate-spin" />

@@ -34,6 +34,8 @@ pub struct ScanMeResponse {
     pub stall: Option<String>,
     #[serde(rename = "stallLocation", skip_serializing_if = "Option::is_none")]
     pub stall_location: Option<String>,
+    #[serde(rename = "isOpen")]
+    pub is_open: bool,
 }
 
 async fn extract_valid_master_device(
@@ -86,6 +88,7 @@ pub async fn handle_scan_me(
                             display_name: Some(tenant.name.clone()),
                             stall: Some(tenant.name),
                             stall_location: tenant.stall_location,
+                            is_open: tenant.is_open,
                         });
                     }
                 }
@@ -103,6 +106,7 @@ pub async fn handle_scan_me(
         display_name: None,
         stall: None,
         stall_location: None,
+        is_open: false,
     })
 }
 
@@ -686,7 +690,6 @@ async fn resolve_cashier_user_id(
         }
     }
 }
-
 async fn run_token_scan(
     state: &Arc<AppState>,
     tenant_id: i64,
@@ -780,6 +783,14 @@ pub async fn handle_scan_qr(
         ));
     }
 
+    if let Ok(Some(tenant)) = crate::db::get_tenant(&state.pool, tenant_id).await {
+        if !tenant.is_open {
+            return Ok(Json(invalid_scan_result(
+                "Stan sedang ditutup. Buka kembali stan untuk memindai voucher.",
+            )));
+        }
+    }
+
     let client_ip =
         crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
     let rate_keys = vec![
@@ -841,6 +852,14 @@ pub async fn handle_scan_code(
                 "Kasir belum terhubung ke stan kantin. Silakan hubungkan lewat kode pairing terlebih dahulu.",
             )),
         ));
+    }
+
+    if let Ok(Some(tenant)) = crate::db::get_tenant(&state.pool, tenant_id).await {
+        if !tenant.is_open {
+            return Ok(Json(invalid_scan_result(
+                "Stan sedang ditutup. Buka kembali stan untuk memindai voucher.",
+            )));
+        }
     }
 
     let client_ip =
@@ -1088,6 +1107,7 @@ fn tenant_profile_json(t: &crate::models::Tenant) -> serde_json::Value {
         "bankChangePending": t.bank_change_pending,
         "bankChangedAt": t.bank_changed_at.map(|d| d.to_rfc3339()),
         "active": t.is_active,
+        "isOpen": t.is_open,
         "hasDevice": t.has_device,
         "hasLogo": t.has_logo,
         "hasCover": t.has_cover,
@@ -1152,6 +1172,12 @@ pub async fn handle_scan_profile_update(
             Json(serde_json::json!({ "error": "Nama stan wajib diisi (1–100 karakter)." })),
         ));
     }
+    if payload.owner.as_deref().unwrap_or("").trim().chars().count() > 100 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Nama pemilik terlalu panjang (maksimal 100 karakter)." })),
+        ));
+    }
     if payload.description.chars().count() > 500
         || payload.menu_category.chars().count() > 80
         || payload.open_hours.chars().count() > 60
@@ -1202,6 +1228,150 @@ pub async fn handle_scan_profile_update(
         "ok": true,
         "bankChangePending": diff.bank_changed || updated.bank_change_pending,
         "profile": tenant_profile_json(&updated),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct TenantOpenStatusInput {
+    #[serde(rename = "isOpen", alias = "is_open")]
+    pub is_open: bool,
+}
+
+/// PUT /api/scan/profile/open — buka/tutup stan sementara (menonaktifkan pemindaian saat tutup).
+pub async fn handle_scan_profile_open(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    jar: CookieJar,
+    Json(payload): Json<TenantOpenStatusInput>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let now_unix = Utc::now().timestamp();
+    let tenant_id = extract_tenant_id(&state, &jar, now_unix).await;
+    if tenant_id <= 0 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Sesi kasir tidak sah atau kedaluwarsa." })),
+        ));
+    }
+
+    let actor_user_id = crate::db::get_tenant_user_id(&state.pool, tenant_id)
+        .await
+        .ok()
+        .flatten();
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+
+    let updated = crate::db::set_tenant_open_status(
+        &state.pool,
+        tenant_id,
+        payload.is_open,
+        actor_user_id,
+        Some(&client_ip),
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!("Gagal mengubah status buka/tutup stan {}: {}", tenant_id, e);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Gagal menyimpan status operasi stan." })),
+        )
+    })?;
+
+    let Some(is_open) = updated else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Stan kantin tidak ditemukan." })),
+        ));
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "isOpen": is_open,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct PayoutHistoryQuery {
+    pub mode: Option<String>,
+    pub date: Option<String>,
+    pub month: Option<String>,
+}
+
+/// GET /api/payout/history?mode=today|date|month — log pencairan stan untuk kasir.
+pub async fn handle_payout_history(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    Query(query): Query<PayoutHistoryQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let now_unix = Utc::now().timestamp();
+    let tenant_id = extract_tenant_id(&state, &jar, now_unix).await;
+    if tenant_id <= 0 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Sesi kasir tidak sah atau kedaluwarsa." })),
+        ));
+    }
+
+    let wib = FixedOffset::east_opt(7 * 3600).expect("offset WIB selalu valid");
+    let today = Utc::now().with_timezone(&wib).date_naive();
+    let mode = query.mode.as_deref().unwrap_or("today");
+
+    let (from_date, to_date) = match mode {
+        "today" => (today, today),
+        "date" => {
+            let parsed = query
+                .date
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .unwrap_or(today);
+            (parsed, parsed)
+        }
+        "month" => {
+            let month_start = match query.month.as_deref() {
+                Some(raw) => crate::routes::finance::parse_strict_month(raw)
+                    .map_err(|e| e.to_status_and_json())?,
+                None => NaiveDate::from_ymd_opt(today.year(), today.month(), 1)
+                    .expect("tanggal awal bulan selalu valid"),
+            };
+            let next_month = if month_start.month() == 12 {
+                NaiveDate::from_ymd_opt(month_start.year() + 1, 1, 1)
+            } else {
+                NaiveDate::from_ymd_opt(month_start.year(), month_start.month() + 1, 1)
+            }
+            .expect("tanggal bulan berikutnya selalu valid");
+            let month_end = next_month.pred_opt().expect("tanggal akhir bulan selalu valid");
+            (month_start, month_end)
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Parameter mode harus 'today', 'date', atau 'month'."
+                })),
+            ));
+        }
+    };
+
+    let items = crate::db::get_tenant_payout_history(
+        &state.pool,
+        tenant_id,
+        Some(from_date),
+        Some(to_date),
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!("Gagal memuat log pencairan stan {}: {}", tenant_id, e);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Gagal memuat log pencairan." })),
+        )
+    })?;
+
+    Ok(Json(serde_json::json!({
+        "mode": mode,
+        "from": from_date.format("%Y-%m-%d").to_string(),
+        "to": to_date.format("%Y-%m-%d").to_string(),
+        "items": items,
     })))
 }
 

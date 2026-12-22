@@ -82,7 +82,7 @@ export function DonutChart({
           cy={center}
           r={radius}
           fill="none"
-          stroke="#F1F3F5"
+          stroke="var(--line)"
           strokeWidth={thickness}
         />
         <g transform={`rotate(-90 ${center} ${center})`}>

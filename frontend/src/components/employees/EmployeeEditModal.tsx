@@ -178,7 +178,7 @@ export function EmployeeEditModal({
             type="button"
             onClick={onClose}
             aria-label="Tutup modal"
-            className="w-9 h-9 rounded-xl flex items-center justify-center text-ink-secondary hover:bg-slate-100 transition-colors cursor-pointer"
+            className="w-9 h-9 rounded-xl flex items-center justify-center text-ink-secondary hover:bg-frame-bg transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -211,7 +211,7 @@ export function EmployeeEditModal({
                 onChange={(e) => setNamaLengkap(e.target.value)}
                 required
                 placeholder="mis. Dr. Budi Santoso, M.Kom."
-                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
               />
             </div>
 
@@ -222,7 +222,7 @@ export function EmployeeEditModal({
               <select
                 value={kategori}
                 onChange={(e) => setKategori(e.target.value as EmployeeCategory)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
               >
                 <option value="dosen_tetap">Dosen Tetap</option>
                 <option value="dosen_tidak_tetap">Dosen Tidak Tetap</option>
@@ -237,7 +237,7 @@ export function EmployeeEditModal({
                 value={nidn}
                 onChange={(e) => setNidn(e.target.value)}
                 placeholder="Kosongkan jika belum punya"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink font-mono focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink font-mono focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
               />
             </div>
 
@@ -248,7 +248,7 @@ export function EmployeeEditModal({
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="nama@upitra.ac.id"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
               />
             </div>
 
@@ -262,7 +262,7 @@ export function EmployeeEditModal({
                 value={unitKerja}
                 onChange={(e) => setUnitKerja(e.target.value)}
                 placeholder="mis. BAUK, Biro Akademik, Perpustakaan"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
               />
               <datalist id="unit-kerja-suggestions">
                 {(filters?.unit_kerja || []).map((uk) => (
@@ -279,7 +279,7 @@ export function EmployeeEditModal({
                 value={fakultas}
                 onChange={(e) => setFakultas(e.target.value)}
                 placeholder="Kosongkan untuk tendik non-fakultas"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
               />
               <datalist id="fakultas-suggestions">
                 {(filters?.fakultas || []).map((f) => (
@@ -296,7 +296,7 @@ export function EmployeeEditModal({
                 value={prodi}
                 onChange={(e) => setProdi(e.target.value)}
                 placeholder="mis. S1 Informatika"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
               />
               <datalist id="prodi-suggestions">
                 {prodiOptions.map((p) => (
@@ -315,7 +315,7 @@ export function EmployeeEditModal({
                 value={jabFung}
                 onChange={(e) => setJabFung(e.target.value)}
                 placeholder="Lektor / Asisten Ahli / Tenaga Pengajar"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
               />
               <datalist id="jabfung-suggestions">
                 {(filters?.jabatan_fungsional || [])
@@ -335,7 +335,7 @@ export function EmployeeEditModal({
                 value={jabStruk}
                 onChange={(e) => setJabStruk(e.target.value)}
                 placeholder="mis. Kaprodi, Staf Administrasi"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
               />
             </div>
           </div>
@@ -347,7 +347,7 @@ export function EmployeeEditModal({
                 type="checkbox"
                 checked={isActive}
                 onChange={(e) => setIsActive(e.target.checked)}
-                className="mt-0.5 rounded border-slate-300 text-brand-blue focus:ring-brand-blue"
+                className="mt-0.5 rounded border-line text-accent-text focus:ring-accent"
               />
               <div>
                 <div className="text-xs font-bold text-ink">Status Aktif</div>
@@ -360,7 +360,7 @@ export function EmployeeEditModal({
                 type="checkbox"
                 checked={nidnPinjam}
                 onChange={(e) => setNidnPinjam(e.target.checked)}
-                className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                className="mt-0.5 rounded border-line text-indigo-600 focus:ring-indigo-500"
               />
               <div>
                 <div className="text-xs font-bold text-ink">Pinjam NIDN</div>
@@ -373,7 +373,7 @@ export function EmployeeEditModal({
                 type="checkbox"
                 checked={perluTinjauan}
                 onChange={(e) => setPerluTinjauan(e.target.checked)}
-                className="mt-0.5 rounded border-slate-300 text-amber-500 focus:ring-amber-500"
+                className="mt-0.5 rounded border-line text-amber-500 focus:ring-amber-500"
               />
               <div>
                 <div className="text-xs font-bold text-ink">Perlu Tinjauan</div>
@@ -389,12 +389,12 @@ export function EmployeeEditModal({
               value={catatanStatus}
               onChange={(e) => setCatatanStatus(e.target.value)}
               placeholder="Catatan kepegawaian atau hasil konfirmasi"
-              className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+              className="w-full px-3.5 py-2.5 rounded-xl border border-line bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
             />
           </div>
 
           {mode === 'edit' && (
-            <div className="p-4 rounded-xl bg-blue-50/60 border border-blue-200/80">
+            <div className="p-4 rounded-xl bg-accent-soft/60 border border-accent/30">
               <label className="block text-xs font-bold text-ink mb-1.5">
                 Alasan Perubahan <span className="text-rose-500">*</span>
               </label>
@@ -404,7 +404,7 @@ export function EmployeeEditModal({
                 onChange={(e) => setReason(e.target.value)}
                 required
                 placeholder="mis. Konfirmasi kepegawaian 27 Nov — aktif di prodi S1 Fisioterapi"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-blue-200 bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-accent/30 bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
               />
               <p className="text-[11px] text-ink-secondary mt-1">
                 Dicatat otomatis beserta identitas Admin &amp; waktu ke tabel <span className="font-mono">audit_log</span>.
@@ -417,14 +417,14 @@ export function EmployeeEditModal({
             <button
               type="button"
               onClick={onClose}
-              className="min-h-[40px] px-4 py-2 rounded-xl border border-line bg-surface hover:bg-slate-50 text-xs font-semibold text-ink-secondary cursor-pointer"
+              className="min-h-[40px] px-4 py-2 rounded-xl border border-line bg-surface hover:bg-frame-bg text-xs font-semibold text-ink-secondary cursor-pointer"
             >
               Batal
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="min-h-[40px] inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-brand-blue hover:bg-brand-blue-hover text-white text-xs font-semibold shadow-card disabled:opacity-50 cursor-pointer"
+              className="min-h-[40px] inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-semibold shadow-card disabled:opacity-50 cursor-pointer"
             >
               {saving ? (
                 <Loader2 className="w-4 h-4 animate-spin" />

@@ -87,6 +87,7 @@ export default function AdminTransactionsPage() {
   const [voidReason, setVoidReason] = useState('')
   const [voidSubmitting, setVoidSubmitting] = useState(false)
   const [voidError, setVoidError] = useState<string | null>(null)
+  const [claimingKey, setClaimingKey] = useState<string | null>(null)
 
   // Filter options
   const [units, setUnits] = useState<string[]>([])
@@ -220,6 +221,35 @@ export default function AdminTransactionsPage() {
     }
   }
 
+  const handleClaimTx = async (tx: Transaction) => {
+    if (!isFinance || claimingKey) return
+    const tenantId = tx.TenantId
+    const txDate = tx.DateWib || getWibDateFromIso(tx.At)
+    if (!tenantId || !txDate) {
+      alert('Data stan atau tanggal transaksi tidak tersedia untuk pencairan.')
+      return
+    }
+    const key = `${tenantId}-${txDate}`
+    if (
+      !window.confirm(
+        `Ajukan pencairan dana stan "${tx.Tenant}" untuk tanggal ${txDate}? Payout akan menunggu konfirmasi tenant.`
+      )
+    )
+      return
+    try {
+      setClaimingKey(key)
+      const res = await api.finance.claimPayout(tenantId, txDate)
+      await loadTransactions(page)
+      alert(
+        `Pengajuan pencairan ${res.receiptNo ? `(${res.receiptNo}) ` : ''}dibuat. Menunggu konfirmasi tenant.`
+      )
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Gagal mencairkan dana stan.')
+    } finally {
+      setClaimingKey(null)
+    }
+  }
+
   const colCount = isFinance ? 9 : 10
 
   return (
@@ -246,7 +276,7 @@ export default function AdminTransactionsPage() {
               type="button"
               onClick={() => loadTransactions(page)}
               aria-label="Muat ulang transaksi"
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-slate-50 text-ink-secondary hover:text-brand-blue rounded-xl border border-line transition-colors cursor-pointer"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-frame-bg text-ink-secondary hover:text-accent-text rounded-xl border border-line transition-colors cursor-pointer"
             >
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.5} />
             </button>
@@ -264,7 +294,7 @@ export default function AdminTransactionsPage() {
             type="date"
             value={dari}
             onChange={(e) => setDari(e.target.value)}
-            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
           />
         </div>
 
@@ -276,7 +306,7 @@ export default function AdminTransactionsPage() {
             type="date"
             value={sampai}
             onChange={(e) => setSampai(e.target.value)}
-            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
           />
         </div>
 
@@ -287,7 +317,7 @@ export default function AdminTransactionsPage() {
           <select
             value={selectedTenant}
             onChange={(e) => setSelectedTenant(Number(e.target.value))}
-            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
           >
             <option value={0}>Semua Stan Kantin</option>
             {tenants.map((t) => (
@@ -305,7 +335,7 @@ export default function AdminTransactionsPage() {
           <select
             value={selectedUnit}
             onChange={(e) => setSelectedUnit(e.target.value)}
-            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
           >
             <option value="">Semua Unit / Fakultas</option>
             {units.map((u) => (
@@ -323,7 +353,7 @@ export default function AdminTransactionsPage() {
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
-            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
           >
             <option value="">Semua Status</option>
             <option value="used">Terpakai</option>
@@ -338,7 +368,7 @@ export default function AdminTransactionsPage() {
           <select
             value={payoutFilter}
             onChange={(e) => setPayoutFilter(e.target.value)}
-            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
           >
             <option value="">Semua Pencairan</option>
             <option value="unpaid">Belum diambil</option>
@@ -356,7 +386,7 @@ export default function AdminTransactionsPage() {
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Ketik nama dosen / staf..."
-            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
           />
         </div>
       </Card>
@@ -436,18 +466,18 @@ export default function AdminTransactionsPage() {
                 {!isFinance && <th className="py-3.5 px-4 text-right">Aksi</th>}
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-line">
               {loading ? (
                 <tr>
                   <td colSpan={colCount} className="py-12 text-center text-ink-secondary">
-                    <div className="inline-block w-6 h-6 border-2 border-brand-blue border-t-transparent rounded-full animate-spin mb-2"></div>
+                    <div className="inline-block w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin mb-2"></div>
                     <p>Memuat riwayat transaksi...</p>
                   </td>
                 </tr>
               ) : transactions.length === 0 ? (
                 <tr>
                   <td colSpan={colCount} className="py-12 text-center text-ink-secondary">
-                    <ReceiptText className="w-8 h-8 mx-auto text-slate-300 mb-2" strokeWidth={1.5} />
+                    <ReceiptText className="w-8 h-8 mx-auto text-muted/50 mb-2" strokeWidth={1.5} />
                     <p className="font-semibold text-ink">
                       Tidak ada transaksi ditemukan pada rentang ini.
                     </p>
@@ -537,7 +567,22 @@ export default function AdminTransactionsPage() {
                         ) : payoutState === 'pending' ? (
                           <StatusPill label="Menunggu konfirmasi" variant="cyan" icon={Clock} />
                         ) : (
-                          <StatusPill label="Belum diambil" variant="warning" icon={Clock} />
+                          <div className="flex flex-col gap-1.5 items-start">
+                            <StatusPill label="Belum diambil" variant="warning" icon={Clock} />
+                            {isFinance && !tx.Voided && tx.TenantId && (
+                              <button
+                                type="button"
+                                onClick={() => handleClaimTx(tx)}
+                                disabled={claimingKey !== null}
+                                className="min-h-[32px] inline-flex items-center px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                              >
+                                {claimingKey ===
+                                `${tx.TenantId}-${tx.DateWib || getWibDateFromIso(tx.At)}`
+                                  ? 'Memproses...'
+                                  : 'Cairkan Dana'}
+                              </button>
+                            )}
+                          </div>
                         )}
                       </td>
 
@@ -576,7 +621,7 @@ export default function AdminTransactionsPage() {
                 disabled={page <= 1}
                 onClick={() => loadTransactions(page - 1)}
                 aria-label="Halaman sebelumnya"
-                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-surface border border-line hover:bg-slate-50 disabled:opacity-30 text-ink cursor-pointer disabled:cursor-not-allowed"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-surface border border-line hover:bg-frame-bg disabled:opacity-30 text-ink cursor-pointer disabled:cursor-not-allowed"
               >
                 <ChevronLeft className="w-4 h-4" strokeWidth={1.5} />
               </button>
@@ -588,7 +633,7 @@ export default function AdminTransactionsPage() {
                 disabled={page >= pages}
                 onClick={() => loadTransactions(page + 1)}
                 aria-label="Halaman berikutnya"
-                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-surface border border-line hover:bg-slate-50 disabled:opacity-30 text-ink cursor-pointer disabled:cursor-not-allowed"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-surface border border-line hover:bg-frame-bg disabled:opacity-30 text-ink cursor-pointer disabled:cursor-not-allowed"
               >
                 <ChevronRight className="w-4 h-4" strokeWidth={1.5} />
               </button>
@@ -624,7 +669,7 @@ export default function AdminTransactionsPage() {
                   rows={4}
                   maxLength={500}
                   placeholder="Tuliskan alasan void (minimal 5 karakter)..."
-                  className="w-full bg-subtle border border-line rounded-xl px-3 py-2.5 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                  className="w-full bg-subtle border border-line rounded-xl px-3 py-2.5 text-xs text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
                 />
                 <div className="text-[10px] text-ink-muted mt-1 text-right">
                   {voidReason.trim().length}/500
@@ -640,7 +685,7 @@ export default function AdminTransactionsPage() {
                   type="button"
                   onClick={closeVoidModal}
                   disabled={voidSubmitting}
-                  className="min-h-[40px] px-4 py-2 rounded-xl border border-line bg-surface hover:bg-slate-50 text-ink text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                  className="min-h-[40px] px-4 py-2 rounded-xl border border-line bg-surface hover:bg-frame-bg text-ink text-xs font-semibold disabled:opacity-50 cursor-pointer"
                 >
                   Batal
                 </button>

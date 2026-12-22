@@ -208,7 +208,7 @@ export default function FinanceAccountsPage() {
             <button
               type="button"
               onClick={openCreateModal}
-              className="min-h-[40px] px-4 rounded-xl bg-[#FFA500] hover:bg-[#E69500] text-[#1F2430] text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs cursor-pointer"
+              className="min-h-[40px] px-4 rounded-xl bg-accent hover:bg-accent-hover text-accent-ink text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs cursor-pointer"
             >
               <Plus className="w-4 h-4" />
               <span>Tambah Akun Finance</span>
@@ -243,18 +243,18 @@ export default function FinanceAccountsPage() {
                 <th className="py-3.5 px-4 text-right">Aksi</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-line">
               {loading ? (
                 <tr>
                   <td colSpan={5} className="py-12 text-center text-muted">
-                    <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-[#B86E00]" />
+                    <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-accent" />
                     Memuat daftar akun finance...
                   </td>
                 </tr>
               ) : accounts.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-12 text-center text-muted">
-                    <Users className="w-8 h-8 mx-auto text-slate-300 mb-2" />
+                    <Users className="w-8 h-8 mx-auto text-muted/50 mb-2" />
                     Belum ada akun Biro Keuangan terdaftar.
                   </td>
                 </tr>
@@ -308,7 +308,7 @@ export default function FinanceAccountsPage() {
                             }
                             className={`min-h-[34px] px-2.5 rounded-lg border font-semibold inline-flex items-center gap-1 ${
                               isSelf && acc.is_active
-                                ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                                ? 'border-line bg-frame-bg text-muted cursor-not-allowed'
                                 : acc.is_active
                                   ? 'border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 cursor-pointer'
                                   : 'border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 cursor-pointer'
@@ -340,7 +340,7 @@ export default function FinanceAccountsPage() {
           >
             <div className="px-5 py-4 border-b border-line flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <KeyRound className="w-4 h-4 text-[#B86E00]" />
+                <KeyRound className="w-4 h-4 text-accent" />
                 <h3 className="text-sm font-bold text-ink">
                   {editing ? `Edit Akun: ${editing.username}` : 'Tambah Akun Finance'}
                 </h3>
@@ -430,7 +430,7 @@ export default function FinanceAccountsPage() {
                 <button
                   type="submit"
                   disabled={saving}
-                  className="flex-1 min-h-[42px] rounded-xl bg-[#FFA500] hover:bg-[#E69500] text-[#1F2430] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="flex-1 min-h-[42px] rounded-xl bg-accent hover:bg-accent-hover text-accent-ink font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   {saving && <Loader2 className="w-4 h-4 animate-spin" />}
                   <span>{saving ? 'Menyimpan...' : 'Simpan Akun'}</span>

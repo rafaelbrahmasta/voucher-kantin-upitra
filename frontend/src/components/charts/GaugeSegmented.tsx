@@ -19,8 +19,8 @@ export function GaugeSegmented({
   percent,
   caption,
   segments = 24,
-  filledColor = '#1F9D6B',
-  emptyColor = '#D9E0E6',
+  filledColor = 'var(--good)',
+  emptyColor = 'var(--line)',
   ariaLabel,
 }: GaugeSegmentedProps) {
   const clamped = Math.max(0, Math.min(100, percent))
@@ -67,7 +67,7 @@ export function GaugeSegmented({
           x={cx}
           y={cy - 18}
           textAnchor="middle"
-          fill="#151B2D"
+          fill="var(--ink)"
           fontSize="30"
           fontWeight="800"
           style={{ fontVariantNumeric: 'tabular-nums' }}
@@ -79,7 +79,7 @@ export function GaugeSegmented({
             x={cx}
             y={cy + 4}
             textAnchor="middle"
-            fill="#5F6775"
+            fill="var(--muted)"
             fontSize="11.5"
             fontWeight="500"
           >

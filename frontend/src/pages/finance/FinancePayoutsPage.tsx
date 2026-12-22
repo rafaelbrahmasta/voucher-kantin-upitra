@@ -141,6 +141,7 @@ export default function FinancePayoutsPage() {
   const [detailError, setDetailError] = useState<string | null>(null)
   const [selectedDates, setSelectedDates] = useState<string[]>([])
   const [claimingMulti, setClaimingMulti] = useState(false)
+  const [pendingAction, setPendingAction] = useState<'reset' | 'cancel' | null>(null)
   const [nowTick, setNowTick] = useState(() => Date.now())
   const [detailFetchedAt, setDetailFetchedAt] = useState(() => Date.now())
 
@@ -483,6 +484,53 @@ export default function FinancePayoutsPage() {
     }
   }
 
+  const handleResetPendingTimer = async () => {
+    if (!detail?.pending || !selectedTenantId || pendingAction) return
+    if (
+      !window.confirm(
+        `Atur ulang waktu konfirmasi 15 menit untuk payout "${detail.tenant.name}"?`
+      )
+    )
+      return
+    try {
+      setPendingAction('reset')
+      await api.finance.resetPayoutTimer(detail.pending.id)
+      await loadPayouts(date, true)
+      await loadDetail(selectedTenantId, date, { silent: true })
+      setSuccessToast('Waktu konfirmasi payout diatur ulang menjadi 15 menit.')
+      setTimeout(() => setSuccessToast(''), 4000)
+    } catch (err: any) {
+      alert(err?.message || 'Gagal mengatur ulang waktu payout.')
+    } finally {
+      setPendingAction(null)
+    }
+  }
+
+  const handleCancelPending = async () => {
+    if (!detail?.pending || !selectedTenantId || pendingAction) return
+    const reason = window.prompt(
+      `Tandai payout "${detail.tenant.name}" kedaluwarsa / batalkan. Tulis alasan:`,
+      'Payout kedaluwarsa (lewat batas waktu konfirmasi).'
+    )
+    if (reason === null) return
+    if (!reason.trim()) {
+      alert('Alasan pembatalan wajib diisi.')
+      return
+    }
+    try {
+      setPendingAction('cancel')
+      await api.finance.cancelPayout(detail.pending.id, reason.trim())
+      await loadPayouts(date, true)
+      await loadDetail(selectedTenantId, date, { silent: true })
+      setSuccessToast('Payout pending ditandai kedaluwarsa / dibatalkan.')
+      setTimeout(() => setSuccessToast(''), 4000)
+    } catch (err: any) {
+      alert(err?.message || 'Gagal membatalkan payout pending.')
+    } finally {
+      setPendingAction(null)
+    }
+  }
+
   const handleDownloadReceipt = async (payoutId: number, receiptNo?: string | null) => {
     if (!payoutId) {
       alert('Kuitansi belum tersedia karena data payout tidak ditemukan.')
@@ -531,7 +579,7 @@ export default function FinancePayoutsPage() {
 
       {/* Info Pemisahan Tugas: Admin hanya dapat melihat laporan */}
       {isAdmin && (
-        <div className="bg-slate-50 border border-line text-ink-secondary px-4 py-3.5 rounded-2xl text-xs shadow-card">
+        <div className="bg-frame-bg border border-line text-ink-secondary px-4 py-3.5 rounded-2xl text-xs shadow-card">
           <span className="font-semibold text-ink">Hanya Biro Keuangan yang dapat mencairkan</span>
         </div>
       )}
@@ -562,7 +610,7 @@ export default function FinancePayoutsPage() {
             onClick={() => setActiveTab(t.id as 'payouts' | 'breakdown' | 'ledger')}
             className={`min-h-[40px] px-4 rounded-[12px] text-xs font-semibold border transition-colors cursor-pointer ${
               activeTab === t.id
-                ? 'bg-[#FFA500] border-[#FFA500] text-[#1F2430]'
+                ? 'bg-accent border-accent text-accent-ink'
                 : 'bg-surface border-line text-muted hover:text-ink hover:bg-accent-soft'
             }`}
           >
@@ -639,7 +687,7 @@ export default function FinancePayoutsPage() {
                   type="button"
                   onClick={handleExportBreakdownCsv}
                   disabled={!breakdownData}
-                  className="min-h-[36px] px-3 rounded-[10px] bg-[#FFA500] hover:bg-[#E69500] text-[#1F2430] font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                  className="min-h-[36px] px-3 rounded-[10px] bg-accent hover:bg-accent-hover text-accent-ink font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
                 >
                   <FileDown className="w-3.5 h-3.5" />
                   <span>Export CSV</span>
@@ -651,7 +699,7 @@ export default function FinancePayoutsPage() {
                 type="button"
                 onClick={handleExportLedgerCsv}
                 disabled={!ledgerData}
-                className="min-h-[36px] px-3 rounded-[10px] bg-[#FFA500] hover:bg-[#E69500] text-[#1F2430] font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                className="min-h-[36px] px-3 rounded-[10px] bg-accent hover:bg-accent-hover text-accent-ink font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
               >
                 <FileDown className="w-3.5 h-3.5" />
                 <span>Export CSV</span>
@@ -669,7 +717,7 @@ export default function FinancePayoutsPage() {
                 label="Nominal kotor"
                 value={formatRupiah(breakdownData.totals.grossAmount)}
                 icon={Ticket}
-                iconClassName="bg-[#FFF4E0] text-[#B86E00]"
+                iconClassName="bg-accent-soft text-accent"
                 comparisonText={`${breakdownData.totals.voucherCount} voucher masuk`}
               />
               <KpiCard
@@ -732,6 +780,9 @@ export default function FinancePayoutsPage() {
                       >
                         <td className="py-3 px-4">
                           <div className="font-semibold text-ink">{t.name}</div>
+                          {t.isOpen === false && (
+                            <StatusPill label="Tutup Sementara" variant="warning" />
+                          )}
                           <div className="text-[11px] text-muted">{t.stall || '-'}</div>
                         </td>
                         <td className="py-3 px-3 text-right tabular-nums font-semibold text-ink">
@@ -851,7 +902,7 @@ export default function FinancePayoutsPage() {
         actions={
           <>
             <div className="min-h-[40px] flex items-center gap-2 bg-subtle border border-line px-3 py-2 rounded-xl">
-              <Calendar className="w-4 h-4 text-brand-blue shrink-0" strokeWidth={1.5} />
+              <Calendar className="w-4 h-4 text-accent shrink-0" strokeWidth={1.5} />
               <input
                 type="date"
                 value={date}
@@ -865,7 +916,7 @@ export default function FinancePayoutsPage() {
               type="button"
               onClick={() => loadPayouts(date)}
               aria-label="Muat ulang rekap pencairan"
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-slate-50 text-ink-secondary hover:text-brand-blue rounded-xl border border-line transition-colors cursor-pointer"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-frame-bg text-ink-secondary hover:text-accent rounded-xl border border-line transition-colors cursor-pointer"
             >
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.5} />
             </button>
@@ -880,7 +931,7 @@ export default function FinancePayoutsPage() {
           value={(data?.totalCount || 0).toLocaleString('id-ID')}
           unit="lembar"
           icon={Ticket}
-          iconClassName="bg-[#EAF2F8] text-[#4688BD]"
+          iconClassName="bg-accent-soft text-accent"
           comparisonText="Voucher tervalidasi kasir"
         />
 
@@ -888,7 +939,7 @@ export default function FinancePayoutsPage() {
           label="Total dana subsidi"
           value={formatRupiah(data?.totalAmount || 0)}
           icon={Coins}
-          iconClassName="bg-[#FFF4E0] text-[#B86E00]"
+          iconClassName="bg-accent-soft text-accent"
           comparisonText="Nominal pencairan ke mitra"
         />
 
@@ -912,21 +963,21 @@ export default function FinancePayoutsPage() {
                 <th className="py-3.5 px-4">Rekening Tujuan Pencairan</th>
                 <th className="py-3.5 px-4 text-center">Voucher Sah</th>
                 <th className="py-3.5 px-4 text-right">Nominal Pencairan</th>
-                <th className="py-3.5 px-4 text-right">Status Kas</th>
+                <th className="py-3.5 px-4 text-right min-w-[210px] whitespace-nowrap">Status Kas</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-line">
               {loading ? (
                 <tr>
                   <td colSpan={6} className="py-12 text-center text-ink-secondary">
-                    <div className="inline-block w-6 h-6 border-2 border-brand-blue border-t-transparent rounded-full animate-spin mb-2"></div>
+                    <div className="inline-block w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin mb-2"></div>
                     <p>Memuat rekapitulasi pencairan kas...</p>
                   </td>
                 </tr>
               ) : !data?.payouts || data.payouts.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-12 text-center text-ink-secondary">
-                    <HandCoins className="w-8 h-8 mx-auto text-slate-300 mb-2" strokeWidth={1.5} />
+                    <HandCoins className="w-8 h-8 mx-auto text-muted/50 mb-2" strokeWidth={1.5} />
                     <p className="font-semibold text-ink">
                       Belum ada klaim stan kantin pada tanggal ini.
                     </p>
@@ -950,6 +1001,11 @@ export default function FinancePayoutsPage() {
                     >
                       <td className="py-3.5 px-4">
                         <div className="font-bold text-ink text-sm">{item.name}</div>
+                        {item.isOpen === false && (
+                          <div className="mt-1">
+                            <StatusPill label="Tutup Sementara" variant="warning" />
+                          </div>
+                        )}
                         <div className="text-[11px] text-ink-muted mt-0.5">
                           {item.stall || 'Pujasera'}
                         </div>
@@ -965,7 +1021,7 @@ export default function FinancePayoutsPage() {
                       <td className="py-3.5 px-4 text-ink-secondary">
                         <div className="space-y-1">
                           <div className="flex items-center gap-1.5 font-mono text-[11px]">
-                            <CreditCard className="w-3.5 h-3.5 text-brand-blue shrink-0" strokeWidth={1.5} />
+                            <CreditCard className="w-3.5 h-3.5 text-accent shrink-0" strokeWidth={1.5} />
                             <span>
                               <strong className="text-ink">{item.bankName}</strong>{' '}
                               {item.bankAccount || '-'}
@@ -982,7 +1038,7 @@ export default function FinancePayoutsPage() {
                                     handleVerifyBank(item.id, item.name)
                                   }}
                                   disabled={verifyingBankId === item.id}
-                                  className="min-h-[28px] px-2 rounded-lg bg-good-soft hover:bg-[#CDEEDB] text-good-text text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  className="min-h-[28px] px-2 rounded-lg bg-good-soft hover:bg-good/20 text-good-text text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                                 >
                                   <ShieldCheck className="w-3 h-3" />
                                   <span>
@@ -1009,17 +1065,19 @@ export default function FinancePayoutsPage() {
                         </span>
                       </td>
 
-                      <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                      <td className="py-4 px-4 text-right align-top min-w-[210px] whitespace-nowrap">
                         {item.amount === 0 ? (
                           <span className="text-ink-muted italic text-[11px]">Nihil</span>
                         ) : payoutStatus === 'transferred' ? (
-                          <div className="inline-flex flex-col items-end gap-1">
-                            <StatusPill label="Kas dicairkan" variant="good" icon={CheckCircle2} />
-                            {item.receiptNo && (
-                              <span className="text-[10px] font-mono text-ink-muted">
-                                {item.receiptNo}
-                              </span>
-                            )}
+                          <div className="flex flex-col items-end gap-2">
+                            <div className="flex items-center justify-end gap-2.5">
+                              <StatusPill label="Kas dicairkan" variant="good" icon={CheckCircle2} />
+                              {item.receiptNo && (
+                                <span className="text-[11px] font-mono text-ink-muted">
+                                  {item.receiptNo}
+                                </span>
+                              )}
+                            </div>
                             {item.payoutId && (
                               <button
                                 type="button"
@@ -1029,7 +1087,7 @@ export default function FinancePayoutsPage() {
                                 }}
                                 disabled={downloadingId === item.payoutId}
                                 title="Unduh kuitansi PDF pencairan"
-                                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#4688BD] hover:bg-[#366E9B] text-white font-semibold text-[11px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-accent hover:bg-accent-hover text-white font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                               >
                                 <Download className="w-3.5 h-3.5" strokeWidth={1.5} />
                                 <span>
@@ -1041,13 +1099,15 @@ export default function FinancePayoutsPage() {
                             )}
                           </div>
                         ) : payoutStatus === 'pending' ? (
-                          <div className="inline-flex flex-col items-end gap-1">
-                            <StatusPill label="Menunggu konfirmasi" variant="cyan" icon={Clock} />
-                            {item.receiptNo && (
-                              <span className="text-[10px] font-mono text-ink-muted">
-                                {item.receiptNo}
-                              </span>
-                            )}
+                          <div className="flex flex-col items-end gap-2">
+                            <div className="flex items-center justify-end gap-2.5">
+                              <StatusPill label="Menunggu konfirmasi" variant="cyan" icon={Clock} />
+                              {item.receiptNo && (
+                                <span className="text-[11px] font-mono text-ink-muted">
+                                  {item.receiptNo}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         ) : (
                           <div className="inline-flex flex-col items-end gap-1.5">
@@ -1088,7 +1148,7 @@ export default function FinancePayoutsPage() {
                                     ? 'Pencairan hari ini baru dibuka setelah pukul 16:00 WIB'
                                     : 'Cairkan kas stan'
                                 }
-                                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#FFA500] hover:bg-[#E69500] text-[#1F2430] font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-accent hover:bg-accent-hover text-accent-ink font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                               >
                                 {claimingId === item.id
                                   ? 'Memproses...'
@@ -1116,7 +1176,7 @@ export default function FinancePayoutsPage() {
         <Card padding="sm" className="space-y-5">
           {detailLoading && !detail ? (
             <div className="py-10 text-center text-xs text-ink-secondary">
-              <div className="inline-block w-6 h-6 border-2 border-brand-blue border-t-transparent rounded-full animate-spin mb-2"></div>
+              <div className="inline-block w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin mb-2"></div>
               <p>Memuat rincian stan...</p>
             </div>
           ) : detailError && !detail ? (
@@ -1141,6 +1201,9 @@ export default function FinancePayoutsPage() {
                     ) : (
                       <Badge tone="slate">Nonaktif</Badge>
                     )}
+                    {detail.tenant.isOpen === false && (
+                      <Badge tone="amber">Tutup Sementara</Badge>
+                    )}
                     {detail.tenant.bankChangePending && (
                       <Badge tone="amber">
                         <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
@@ -1156,7 +1219,7 @@ export default function FinancePayoutsPage() {
                   type="button"
                   onClick={closeDetail}
                   aria-label="Tutup rincian stan"
-                  className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-slate-50 text-ink-secondary cursor-pointer"
+                  className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-frame-bg text-ink-secondary cursor-pointer"
                 >
                   <X className="w-4 h-4" strokeWidth={1.5} />
                 </button>
@@ -1164,7 +1227,7 @@ export default function FinancePayoutsPage() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div className="bg-subtle rounded-xl px-4 py-3 flex items-start gap-2">
-                  <Landmark className="w-4 h-4 text-brand-blue shrink-0 mt-0.5" strokeWidth={1.5} />
+                  <Landmark className="w-4 h-4 text-accent shrink-0 mt-0.5" strokeWidth={1.5} />
                   <div>
                     <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
                       Rekening Tujuan
@@ -1222,6 +1285,26 @@ export default function FinancePayoutsPage() {
                       </span>
                     )}
                   </div>
+                  {!isAdmin && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleResetPendingTimer}
+                        disabled={pendingAction !== null}
+                        className="min-h-[36px] px-3 py-1.5 rounded-xl bg-surface hover:bg-frame-bg border border-amber-300 text-amber-900 font-semibold text-[11px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        {pendingAction === 'reset' ? 'Memproses...' : 'Reset waktu 15 menit'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCancelPending}
+                        disabled={pendingAction !== null}
+                        className="min-h-[36px] px-3 py-1.5 rounded-xl bg-surface hover:bg-rose-50 border border-rose-300 text-rose-700 font-semibold text-[11px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        {pendingAction === 'cancel' ? 'Memproses...' : 'Tandai kedaluwarsa'}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1242,7 +1325,7 @@ export default function FinancePayoutsPage() {
                     Tidak ada tunggakan maupun transaksi pada tanggal ini.
                   </div>
                 ) : (
-                  <div className="rounded-2xl border border-line overflow-hidden divide-y divide-slate-100">
+                  <div className="rounded-2xl border border-line overflow-hidden divide-y divide-line">
                     {detailCandidates.map((d) => {
                       const ar = detail.arrears.find((a) => a.date === d)
                       const isTodayRow = !ar && d === detail.date
@@ -1255,7 +1338,7 @@ export default function FinancePayoutsPage() {
                           key={d}
                           className={`flex items-center justify-between gap-3 px-4 py-2.5 text-xs ${
                             disabled
-                              ? 'bg-slate-50 opacity-70 cursor-not-allowed'
+                              ? 'bg-frame-bg opacity-70 cursor-not-allowed'
                               : 'hover:bg-subtle/70 cursor-pointer'
                           }`}
                         >
@@ -1265,7 +1348,7 @@ export default function FinancePayoutsPage() {
                               checked={checked}
                               disabled={disabled}
                               onChange={() => toggleDate(d)}
-                              className="w-4 h-4 accent-brand-blue cursor-pointer disabled:cursor-not-allowed"
+                              className="w-4 h-4 accent-accent cursor-pointer disabled:cursor-not-allowed"
                             />
                             <span>
                               <span className="font-semibold text-ink block">
@@ -1313,7 +1396,7 @@ export default function FinancePayoutsPage() {
                         selectedDates.length > 31 ||
                         !!detail.pending
                       }
-                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#FFA500] hover:bg-[#E69500] text-[#1F2430] font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-accent-ink font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                     >
                       {claimingMulti
                         ? 'Memproses...'
@@ -1359,7 +1442,7 @@ export default function FinancePayoutsPage() {
                               type="button"
                               onClick={() => handleDownloadReceipt(h.id, h.receipt_no)}
                               disabled={downloadingId === h.id}
-                              className="min-h-[32px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-brand-blue hover:opacity-90 text-white font-semibold text-[10px] disabled:opacity-50 cursor-pointer"
+                              className="min-h-[32px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent hover:opacity-90 text-white font-semibold text-[10px] disabled:opacity-50 cursor-pointer"
                             >
                               <Download className="w-3 h-3" strokeWidth={1.5} />
                               {downloadingId === h.id ? 'Mengunduh...' : 'Kuitansi'}

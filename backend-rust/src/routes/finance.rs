@@ -248,6 +248,7 @@ pub async fn handle_finance_payouts(
                COALESCE(t.bank_name, '-') AS bank_name,
                COALESCE(t.bank_account, '-') AS bank_account,
                t.is_active AS active,
+               t.is_open,
                count(v.id) AS count,
                COALESCE(sum(v.amount), 0)::bigint AS amount,
                COALESCE(s.status = 'paid', false) AS transferred,
@@ -290,7 +291,7 @@ pub async fn handle_finance_payouts(
         ) lp ON true
         WHERE t.is_active
         GROUP BY t.id, t.name, t.stall_location, t.owner_name, t.bank_name, t.bank_account,
-                 t.is_active, t.bank_change_pending, t.bank_changed_at,
+                 t.is_active, t.is_open, t.bank_change_pending, t.bank_changed_at,
                  s.status, lp.id, lp.status, lp.receipt_no, lp.dispute_reason, lp.cancelled_reason
         ORDER BY t.name ASC
     "#;
@@ -380,6 +381,7 @@ pub async fn handle_finance_payouts(
                 "count": count,
                 "amount": amount,
                 "active": r.get::<bool, _>("active"),
+                "isOpen": r.get::<bool, _>("is_open"),
                 "transferred": transferred,
                 "payoutStatus": payout_status,
                 "payoutId": payout_id,
@@ -629,6 +631,7 @@ pub async fn handle_finance_tenant_detail(
             "bankChangePending": tenant.bank_change_pending,
             "bankChangedAt": tenant.bank_changed_at.map(|t| t.with_timezone(&wib).to_rfc3339()),
             "active": tenant.is_active,
+            "isOpen": tenant.is_open,
         },
         "today": { "count": today_count, "amount": today_amount },
         "arrears": arrears,
@@ -2786,6 +2789,98 @@ pub async fn handle_finance_payout_cancel(
     })))
 }
 
+pub async fn handle_finance_payout_reset_timer(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(payout_id): Path<i64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use sqlx::Row;
+
+    let Some((user_id, _, role)) = finance_session_identity(&state, &jar) else {
+        return Err(unauthorized(
+            "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali.",
+        ));
+    };
+    if role != "finance" {
+        return Err(forbidden(
+            "Akses ditolak: hanya Biro Keuangan yang dapat mengatur ulang waktu payout.",
+        ));
+    }
+
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+
+    let mut tx = state.pool.begin().await.map_err(internal_error)?;
+    let row = sqlx::query(
+        r#"
+        SELECT id, tenant_id, amount, status::text AS status, COALESCE(receipt_no, '') AS receipt_no
+        FROM payouts
+        WHERE id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(payout_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+
+    let Some(row) = row else {
+        return Err(not_found("Payout tidak ditemukan."));
+    };
+    let status: String = row.get("status");
+    if status != "pending" {
+        return Err(conflict(&format!(
+            "Hanya payout berstatus 'pending' yang dapat diatur ulang waktunya. Status: '{}'.",
+            status
+        )));
+    }
+    let tenant_id: i64 = row.get("tenant_id");
+    let amount: i32 = row.get("amount");
+    let receipt_no: String = row.get("receipt_no");
+
+    let updated = sqlx::query(
+        r#"
+        UPDATE payouts
+        SET created_at = now()
+        WHERE id = $1 AND status = 'pending'
+        "#,
+    )
+    .bind(payout_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+    if updated.rows_affected() != 1 {
+        return Err(conflict("Payout tidak dapat diatur ulang karena statusnya sudah berubah."));
+    }
+
+    crate::db::write_audit_log_tx(
+        &mut tx,
+        Some(user_id),
+        "PAYOUT_TIMER_RESET",
+        None,
+        serde_json::json!({
+            "payout_id": payout_id,
+            "tenant_id": tenant_id,
+            "receipt_no": receipt_no,
+            "amount": amount,
+        }),
+        Some("Waktu konfirmasi payout pending diatur ulang 15 menit"),
+        Some(&client_ip),
+    )
+    .await
+    .map_err(internal_error)?;
+
+    tx.commit().await.map_err(internal_error)?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "payoutId": payout_id,
+        "remainingSeconds": 900,
+    })))
+}
+
 // ── Rincian Transaksi per Stan & Buku Besar Keuangan ──────────────
 
 #[derive(serde::Deserialize)]
@@ -2925,6 +3020,7 @@ pub async fn handle_finance_tenant_breakdown(
                t.name,
                COALESCE(t.stall_location, '') AS stall,
                t.is_active,
+               t.is_open,
                t.bank_change_pending,
                COALESCE(va.voucher_count, 0)::bigint AS voucher_count,
                COALESCE(va.gross_amount, 0)::bigint AS gross_amount,
@@ -2978,6 +3074,7 @@ pub async fn handle_finance_tenant_breakdown(
                 "name": r.get::<String, _>("name"),
                 "stall": r.get::<String, _>("stall"),
                 "active": r.get::<bool, _>("is_active"),
+                "isOpen": r.get::<bool, _>("is_open"),
                 "bankChangePending": r.get::<bool, _>("bank_change_pending"),
                 "voucherCount": voucher_count,
                 "grossAmount": gross_amount,

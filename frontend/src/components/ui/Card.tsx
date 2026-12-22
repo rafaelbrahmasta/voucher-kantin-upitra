@@ -29,9 +29,9 @@ export function Card({
 }: CardProps) {
   return (
     <div
-      className={`bg-surface rounded-[16px] border shadow-xs transition-all duration-200 ${
+      className={`bg-surface rounded-[16px] border shadow-sm transition-all duration-200 ${
         highlighted ? 'border-accent/60' : 'border-line'
-      } ${hoverable ? 'hover:shadow-card-hover hover:border-line' : ''} ${
+      } ${hoverable ? 'hover:shadow-card-hover hover:border-accent/50' : ''} ${
         paddingMap[padding]
       } ${className}`}
       {...rest}

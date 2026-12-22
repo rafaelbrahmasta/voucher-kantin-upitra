@@ -25,8 +25,8 @@ export function AreaLineChart({
   data,
   currentLabel = 'Periode ini',
   previousLabel = 'Periode sebelumnya',
-  accentColor = '#4688BD',
-  previousColor = '#CBD5E1',
+  accentColor = 'var(--accent)',
+  previousColor = 'var(--muted)',
   height = 200,
   formatValue = (v) => v.toLocaleString('id-ID'),
   ariaLabel = 'Grafik tren penukaran voucher',
@@ -108,7 +108,7 @@ export function AreaLineChart({
               y1={yAt(t)}
               x2={width - pad.right}
               y2={yAt(t)}
-              stroke="#E5E7EB"
+              stroke="var(--line)"
               strokeWidth="1"
               strokeDasharray={t === 0 ? undefined : '3 3'}
             />
@@ -116,7 +116,7 @@ export function AreaLineChart({
               x={pad.left - 8}
               y={yAt(t) + 4}
               textAnchor="end"
-              fill="#6B7280"
+              fill="var(--muted)"
               fontSize="11"
             >
               {t >= 1000 ? `${(t / 1000).toFixed(t % 1000 === 0 ? 0 : 1)}k` : t}
@@ -158,7 +158,7 @@ export function AreaLineChart({
               x={xAt(i)}
               y={height - 8}
               textAnchor={i === 0 ? 'start' : i === data.length - 1 ? 'end' : 'middle'}
-              fill="#6B7280"
+              fill="var(--muted)"
               fontSize="11"
             >
               {d.label}
@@ -184,8 +184,8 @@ export function AreaLineChart({
                 cx={xAt(hoverIdx)}
                 cy={yAt(hovered.previous)}
                 r="3.5"
-                fill="#FFFFFF"
-                stroke="#94A3B8"
+                fill="var(--surface)"
+                stroke="var(--muted)"
                 strokeWidth="2"
               />
             )}
@@ -194,7 +194,7 @@ export function AreaLineChart({
               cy={yAt(hovered.current)}
               r="4.5"
               fill={accentColor}
-              stroke="#FFFFFF"
+              stroke="var(--accent-ink)"
               strokeWidth="2"
             />
           </g>
@@ -237,7 +237,7 @@ export function AreaLineChart({
           </div>
           {hovered.previous !== undefined && (
             <div className="flex items-center gap-1.5 tabular-nums text-white/80">
-              <span className="w-2 h-2 rounded-full bg-slate-400 shrink-0" />
+              <span className="w-2 h-2 rounded-full bg-muted shrink-0" />
               <span>{previousLabel}:</span>
               <span>{formatValue(hovered.previous)}</span>
             </div>

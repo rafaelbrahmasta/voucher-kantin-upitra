@@ -142,7 +142,7 @@ export default function AdminVoucherPage() {
             type="button"
             onClick={loadVouchers}
             aria-label="Muat ulang riwayat voucher"
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-slate-50 text-ink-secondary hover:text-brand-blue rounded-xl border border-line transition-colors cursor-pointer"
+            className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-frame-bg text-ink-secondary hover:text-accent-text rounded-xl border border-line transition-colors cursor-pointer"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.5} />
           </button>
@@ -164,7 +164,7 @@ export default function AdminVoucherPage() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Nama staf..."
-              className="w-full min-h-[40px] bg-subtle border border-line rounded-xl pl-9 pr-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+              className="w-full min-h-[40px] bg-subtle border border-line rounded-xl pl-9 pr-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
             />
           </div>
         </div>
@@ -176,7 +176,7 @@ export default function AdminVoucherPage() {
           <select
             value={status}
             onChange={(e) => setStatus(e.target.value)}
-            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
           >
             <option value="">Semua Status</option>
             <option value="issued">Terbit</option>
@@ -194,7 +194,7 @@ export default function AdminVoucherPage() {
             type="date"
             value={tanggal}
             onChange={(e) => setTanggal(e.target.value)}
-            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
           />
         </div>
       </Card>
@@ -212,18 +212,18 @@ export default function AdminVoucherPage() {
                 <th className="py-3.5 px-4 text-right">Aksi</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-line">
               {loading ? (
                 <tr>
                   <td colSpan={6} className="py-12 text-center text-ink-secondary">
-                    <div className="inline-block w-6 h-6 border-2 border-brand-blue border-t-transparent rounded-full animate-spin mb-2"></div>
+                    <div className="inline-block w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin mb-2"></div>
                     <p>Memuat riwayat voucher...</p>
                   </td>
                 </tr>
               ) : vouchers.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-12 text-center text-ink-secondary">
-                    <Ticket className="w-8 h-8 mx-auto text-slate-300 mb-2" strokeWidth={1.5} />
+                    <Ticket className="w-8 h-8 mx-auto text-muted/50 mb-2" strokeWidth={1.5} />
                     <p className="font-semibold text-ink">Belum ada voucher ditemukan.</p>
                   </td>
                 </tr>
@@ -272,8 +272,8 @@ export default function AdminVoucherPage() {
                           onClick={() => void openRevealModal(v)}
                           className={`min-h-[34px] px-3 rounded-xl text-[11px] font-semibold inline-flex items-center gap-1.5 border transition-colors ${
                             canReveal
-                              ? 'bg-surface border-line text-brand-blue hover:bg-blue-50 hover:border-brand-blue/40 cursor-pointer'
-                              : 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                              ? 'bg-surface border-line text-accent-text hover:bg-accent-soft hover:border-accent/40 cursor-pointer'
+                              : 'bg-frame-bg border-line text-muted cursor-not-allowed'
                           }`}
                         >
                           <Eye className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -302,7 +302,7 @@ export default function AdminVoucherPage() {
               #printable-voucher-qr-card {
                 position: fixed !important; left: 50% !important; top: 50% !important;
                 transform: translate(-50%, -50%) !important; width: 340px !important;
-                border: 2px dashed #4688BD !important; padding: 18px !important;
+                border: 2px dashed var(--accent) !important; padding: 18px !important;
                 background: white !important; box-shadow: none !important;
               }
             }
@@ -312,7 +312,7 @@ export default function AdminVoucherPage() {
             onClick={(e) => e.stopPropagation()}
           >
             {/* Header */}
-            <div className="bg-[#4688BD] px-5 py-4 text-white flex items-center justify-between gap-3 shrink-0">
+            <div className="bg-accent px-5 py-4 text-white flex items-center justify-between gap-3 shrink-0">
               <div className="min-w-0">
                 <h3 className="text-sm font-bold truncate">
                   Voucher #{selectedVoucher?.id} - {revealed?.staffName || selectedVoucher?.staff_name}
@@ -325,7 +325,7 @@ export default function AdminVoucherPage() {
                 type="button"
                 onClick={closeQrModal}
                 aria-label="Tutup modal QR"
-                className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center shrink-0 cursor-pointer"
+                className="w-8 h-8 rounded-full bg-surface/15 hover:bg-surface/25 flex items-center justify-center shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -342,7 +342,7 @@ export default function AdminVoucherPage() {
 
               {qrLoading ? (
                 <div className="py-12 text-center text-muted">
-                  <Loader2 className="w-7 h-7 animate-spin mx-auto text-[#4688BD] mb-2" />
+                  <Loader2 className="w-7 h-7 animate-spin mx-auto text-accent mb-2" />
                   <p className="text-xs font-medium">
                     Membuat ulang token & QR aman (tanpa menyimpan plaintext di DB)...
                   </p>
@@ -354,11 +354,11 @@ export default function AdminVoucherPage() {
               ) : revealed ? (
                 <div
                   id="printable-voucher-qr-card"
-                  className="bg-surface rounded-[16px] border-2 border-dashed border-[#4688BD]/60 p-5 text-center shadow-xs space-y-4"
+                  className="bg-surface rounded-[16px] border-2 border-dashed border-accent/60 p-5 text-center shadow-xs space-y-4"
                 >
                   {/* QR Besar di Tengah */}
                   <div className="flex flex-col items-center gap-2">
-                    <div className="bg-white p-3 rounded-2xl border border-line inline-block">
+                    <div className="bg-surface p-3 rounded-2xl border border-line inline-block">
                       <QRCodeSVG
                         value={revealed.qrPayload}
                         size={200}
@@ -383,7 +383,7 @@ export default function AdminVoucherPage() {
                       <button
                         type="button"
                         onClick={() => void handleCopyCode(revealed.shortCode)}
-                        className="min-h-[34px] px-2.5 rounded-lg bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        className="min-h-[34px] px-2.5 rounded-lg bg-surface border border-emerald-300 text-emerald-800 hover:bg-emerald-100 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                       >
                         {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                         <span>{copied ? 'Disalin' : 'Salin'}</span>
@@ -418,7 +418,7 @@ export default function AdminVoucherPage() {
                   </div>
 
                   <div className="text-[11px] text-muted flex items-center justify-center gap-1.5 pt-1 border-t border-line/60">
-                    <Mail className="w-3.5 h-3.5 text-brand-blue shrink-0" />
+                    <Mail className="w-3.5 h-3.5 text-accent-text shrink-0" />
                     <span className="truncate">
                       {revealed.emailQueued
                         ? `Email baru masuk antrean ke ${revealed.staffEmail}`
@@ -435,7 +435,7 @@ export default function AdminVoucherPage() {
                 type="button"
                 disabled={!revealed}
                 onClick={() => window.print()}
-                className="flex-1 min-h-[42px] px-3 rounded-[12px] text-xs font-semibold text-accent-text bg-accent-soft hover:bg-[#DCEAF5] disabled:opacity-40 inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                className="flex-1 min-h-[42px] px-3 rounded-[12px] text-xs font-semibold text-accent-text bg-accent-soft hover:bg-accent-soft disabled:opacity-40 inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
               >
                 <Printer className="w-4 h-4" />
                 <span>Cetak / Print Kartu</span>
@@ -443,7 +443,7 @@ export default function AdminVoucherPage() {
               <button
                 type="button"
                 onClick={closeQrModal}
-                className="flex-1 min-h-[42px] px-3 rounded-[12px] text-xs font-semibold text-white bg-ink hover:bg-slate-800 transition-colors cursor-pointer"
+                className="flex-1 min-h-[42px] px-3 rounded-[12px] text-xs font-semibold text-white bg-ink hover:bg-ink/85 transition-colors cursor-pointer"
               >
                 Tutup
               </button>

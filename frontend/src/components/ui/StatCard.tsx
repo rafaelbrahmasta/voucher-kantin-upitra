@@ -19,10 +19,10 @@ export interface StatCardProps {
 }
 
 const iconToneClasses: Record<NonNullable<StatCardProps['iconTone']>, string> = {
-  blue: 'bg-blue-50 text-blue-600 border-blue-100',
-  emerald: 'bg-emerald-50 text-emerald-600 border-emerald-100',
-  amber: 'bg-amber-50 text-amber-600 border-amber-100',
-  indigo: 'bg-indigo-50 text-indigo-600 border-indigo-100',
+  blue: 'bg-accent-soft text-accent-icon border-accent/30',
+  emerald: 'bg-good-soft text-good-text border-good-border',
+  amber: 'bg-warn-soft text-warn-text border-warn-border',
+  indigo: 'bg-cyan-soft text-cyan-text border-cyan/30',
   slate: 'bg-slate-100 text-slate-600 border-slate-200',
 }
 
@@ -43,7 +43,7 @@ export function StatCard({
   valueClassName = 'text-ink',
 }: StatCardProps) {
   const footerContent = (
-    <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
+    <div className="mt-4 pt-3 border-t border-line flex items-center justify-between gap-2 text-xs">
       <div className="text-ink-secondary font-medium truncate">{footerText}</div>
       {footerIcon ?? <ArrowRight className="w-3.5 h-3.5 text-ink-muted shrink-0" strokeWidth={1.5} />}
     </div>
@@ -79,7 +79,7 @@ export function StatCard({
       {footerTo ? (
         <Link
           to={footerTo}
-          className="block rounded-lg -mx-1 px-1 hover:bg-slate-50/80 transition-colors"
+          className="block rounded-lg -mx-1 px-1 hover:bg-frame-bg/80 transition-colors"
         >
           {footerContent}
         </Link>

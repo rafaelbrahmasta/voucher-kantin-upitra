@@ -25,7 +25,7 @@ export function ChangeBadge({
   const isGood = invertColor ? !isUp : isUp
 
   const pillClasses = isZero
-    ? 'bg-slate-100 text-slate-700'
+    ? 'bg-frame-bg text-ink-secondary'
     : isGood
       ? 'bg-good-soft text-good-text'
       : 'bg-bad-soft text-bad-text'

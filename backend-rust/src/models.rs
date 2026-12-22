@@ -80,6 +80,7 @@ pub struct Tenant {
     #[serde(default)]
     pub has_device: bool,
     pub menu_count: Option<i64>,
+    pub is_open: bool,
     #[serde(default)]
     pub bank_change_pending: bool,
     #[serde(default)]
@@ -123,6 +124,8 @@ pub struct TenantInput {
 #[derive(Clone, Debug, Deserialize)]
 pub struct TenantCashierProfileInput {
     pub name: String,
+    #[serde(default)]
+    pub owner: Option<String>,
     #[serde(default)]
     pub description: String,
     #[serde(default)]

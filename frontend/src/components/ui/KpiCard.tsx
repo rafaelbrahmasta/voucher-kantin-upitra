@@ -35,8 +35,8 @@ export function KpiCard({
 }: KpiCardProps) {
   const content = (
     <div
-      className={`bg-surface rounded-[16px] border border-line shadow-xs p-5 h-full flex flex-col justify-between transition-all duration-150 ${
-        to ? 'hover:shadow-card-hover hover:border-accent/40' : ''
+      className={`bg-surface rounded-[16px] border border-line shadow-sm p-5 h-full flex flex-col justify-between transition-all duration-150 ${
+        to ? 'hover:shadow-card-hover hover:border-accent/50' : ''
       } ${className}`}
     >
       <div className="flex items-start justify-between gap-3">

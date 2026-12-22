@@ -1,46 +1,79 @@
 /* Sistem Tema & Token Desain — Canteen UPITRA
  * Mendukung:
- * - data-theme="admin"   (Admin IT — Biru #4688BD)
- * - data-theme="finance" (Biro Keuangan — Oranye #FFA500)
- * - data-theme="kasir"   (Kasir Mobile-First — Biru #4688BD, font system-ui saja)
+ * - data-theme="admin"   (Admin IT — Biru #1D4ED8)
+ * - data-theme="finance" (Biro Keuangan — Oranye #F97316)
+ * - data-theme="kasir"   (Kasir Mobile-First — Biru #1D4ED8, font system-ui saja)
  */
 
 :root {
   /* Palet netral & semantik bersama */
   --surface: #FFFFFF;
-  --surface-alt: #F9FAFB;
-  --frame-bg: #F3F6F4;
+  --surface-alt: #F8FAFC;
+  --frame-bg: #F1F5F9;
 
-  --good: #1F9D6B;
-  --good-soft: #E3F6EC;
-  --good-text: #146C49;
+  --good: #059669;
+  --good-soft: #D1FAE5;
+  --good-text: #065F46;
+  --good-border: #6EE7B7;
 
-  --bad: #E5484D;
-  --bad-soft: #FDECEC;
-  --bad-text: #B42329;
+  --bad: #DC2626;
+  --bad-soft: #FEE2E2;
+  --bad-text: #B91C1C;
+  --bad-border: #FCA5A5;
 
-  --cyan: #83D7EA;
-  --cyan-soft: #E6F7FB;
-  --cyan-ink: #1F2430;
-  --cyan-text: #0E5B6E;
+  --cyan: #06B6D4;
+  --cyan-soft: #CFFAFE;
+  --cyan-ink: #155E75;
+  --cyan-text: #155E75;
 
-  --warn: #FFA500;
-  --warn-soft: #FFF4E0;
-  --warn-text: #8F5600;
+  --warn: #F97316;
+  --warn-soft: #FFEDD5;
+  --warn-text: #C2410C;
+  --warn-border: #FDBA74;
 
   /* Default fallback (admin biru) */
-  --accent: #4688BD;
-  --accent-hover: #366E9B;
-  --accent-soft: #EAF2F8;
+  --accent: #1D4ED8;
+  --accent-hover: #1E40AF;
+  --accent-soft: #DBEAFE;
   --accent-ink: #FFFFFF;
-  --accent-text: #2B6291;
-  --accent-icon: #4688BD;
-  --accent-ring: rgba(70, 136, 189, 0.35);
+  --accent-text: #1E40AF;
+  --accent-icon: #1D4ED8;
+  --accent-ring: rgba(29, 78, 216, 0.35);
+  --brand-gold: #F97316;
 
-  --app-bg: #EEF0F6;
-  --ink: #151B2D;
-  --muted: #6B7280;
-  --line: #E5E7EB;
+  --app-bg: #F1F5F9;
+  --ink: #0F172A;
+  --muted: #475569;
+  --line: #CBD5E1;
+
+  /* Kanal RGB untuk utilitas opasitas Tailwind (mis. bg-accent/20) */
+  --surface-rgb: 255 255 255;
+  --surface-alt-rgb: 248 250 252;
+  --frame-bg-rgb: 241 245 249;
+  --subtle-rgb: 248 250 252;
+  --line-rgb: 203 213 225;
+  --ink-rgb: 15 23 42;
+  --muted-rgb: 71 85 105;
+  --text-muted-rgb: 100 116 139;
+  --accent-rgb: 29 78 216;
+  --accent-hover-rgb: 30 64 175;
+  --accent-soft-rgb: 219 234 254;
+  --good-rgb: 5 150 105;
+  --good-soft-rgb: 209 250 229;
+  --good-text-rgb: 6 95 70;
+  --good-border-rgb: 110 231 183;
+  --bad-rgb: 220 38 38;
+  --bad-soft-rgb: 254 226 226;
+  --bad-text-rgb: 185 28 28;
+  --bad-border-rgb: 252 165 165;
+  --cyan-rgb: 6 182 212;
+  --cyan-soft-rgb: 207 250 254;
+  --cyan-ink-rgb: 21 94 117;
+  --cyan-text-rgb: 21 94 117;
+  --warn-rgb: 249 115 22;
+  --warn-soft-rgb: 255 237 213;
+  --warn-text-rgb: 194 65 12;
+  --warn-border-rgb: 253 186 116;
 
   /* Font default sistem (aman untuk /scan dan fallback sebelum font variabel dimuat) */
   --font-portal: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
@@ -49,44 +82,57 @@
   /* Alias variabel lama agar halaman sekunder yang belum direfactor otomatis selaras */
   --bg-page: var(--frame-bg);
   --bg-surface: var(--surface);
-  --bg-subtle: #F7F9F8;
+  --bg-subtle: #F8FAFC;
   --border-subtle: var(--line);
   --text-primary: var(--ink);
   --text-secondary: var(--muted);
-  --text-muted: #767E8A;
+  --text-muted: #64748B;
   --color-primary: var(--accent);
   --color-primary-hover: var(--accent-hover);
   --color-primary-soft: var(--accent-soft);
-  --color-accent: #FFA500;
-  --color-accent-hover: #E69500;
-  --color-accent-soft: #FFF4E0;
+  --color-accent: #F97316;
+  --color-accent-hover: #EA580C;
+  --color-accent-soft: #FFEDD5;
   --color-success: var(--good);
   --color-success-soft: var(--good-soft);
   --color-danger: var(--bad);
   --color-danger-soft: var(--bad-soft);
-  --color-indigo: #4688BD;
+  --color-indigo: var(--accent);
 }
 
 [data-theme='admin'] {
-  --accent: #4688BD;
-  --accent-hover: #366E9B;
-  --accent-soft: #EAF2F8;
+  --accent: #1D4ED8;
+  --accent-hover: #1E40AF;
+  --accent-soft: #DBEAFE;
   --accent-ink: #FFFFFF;
-  --accent-text: #2B6291;
-  --accent-icon: #4688BD;
-  --accent-ring: rgba(70, 136, 189, 0.35);
+  --accent-text: #1E40AF;
+  --accent-icon: #1D4ED8;
+  --accent-ring: rgba(29, 78, 216, 0.35);
 
-  --app-bg: #EEF0F6;
-  --frame-bg: #F3F6F4;
+  --app-bg: #F1F5F9;
+  --frame-bg: #F1F5F9;
   --surface: #FFFFFF;
-  --ink: #151B2D;
-  --muted: #5F6775;
-  --line: #E5E7EB;
+  --surface-alt: #F8FAFC;
+  --ink: #0F172A;
+  --muted: #475569;
+  --line: #CBD5E1;
+  --bg-subtle: #F8FAFC;
 
-  --series-1: #4688BD;
-  --series-2: #83D7EA;
-  --series-3: #FFA500;
-  --series-4: #1F9D6B;
+  --frame-bg-rgb: 241 245 249;
+  --surface-rgb: 255 255 255;
+  --surface-alt-rgb: 248 250 252;
+  --subtle-rgb: 248 250 252;
+  --line-rgb: 203 213 225;
+  --ink-rgb: 15 23 42;
+  --muted-rgb: 71 85 105;
+  --accent-rgb: 29 78 216;
+  --accent-hover-rgb: 30 64 175;
+  --accent-soft-rgb: 219 234 254;
+
+  --series-1: #1D4ED8;
+  --series-2: #06B6D4;
+  --series-3: #F97316;
+  --series-4: #059669;
 
   --bg-page: var(--frame-bg);
   --bg-surface: var(--surface);
@@ -97,25 +143,39 @@
 }
 
 [data-theme='finance'] {
-  --accent: #FFA500;
-  --accent-hover: #E69500;
-  --accent-soft: #FFF4E0;
-  --accent-ink: #1F2430;
-  --accent-text: #8F5600;
-  --accent-icon: #B86E00;
-  --accent-ring: rgba(230, 149, 0, 0.45);
+  --accent: #F97316;
+  --accent-hover: #EA580C;
+  --accent-soft: #FFEDD5;
+  --accent-ink: #FFFFFF;
+  --accent-text: #C2410C;
+  --accent-icon: #F97316;
+  --accent-ring: rgba(249, 115, 22, 0.35);
 
-  --app-bg: linear-gradient(135deg, #FFB733 0%, #E69500 100%);
-  --frame-bg: #F3F6F4;
+  --app-bg: #F8FAFC;
+  --frame-bg: #FFFFFF;
+  --frame-border: #E2E8F0;
   --surface: #FFFFFF;
-  --ink: #1F2430;
-  --muted: #5E6470;
-  --line: #EAE5DF;
+  --surface-alt: #F8FAFC;
+  --ink: #0F172A;
+  --muted: #475569;
+  --line: #CBD5E1;
+  --bg-subtle: #F8FAFC;
 
-  --series-1: #FFA500;
-  --series-2: #4688BD;
-  --series-3: #83D7EA;
-  --series-4: #1F9D6B;
+  --frame-bg-rgb: 255 255 255;
+  --surface-rgb: 255 255 255;
+  --surface-alt-rgb: 248 250 252;
+  --subtle-rgb: 248 250 252;
+  --line-rgb: 203 213 225;
+  --ink-rgb: 15 23 42;
+  --muted-rgb: 71 85 105;
+  --accent-rgb: 249 115 22;
+  --accent-hover-rgb: 234 88 12;
+  --accent-soft-rgb: 255 237 213;
+
+  --series-1: #F97316;
+  --series-2: #1D4ED8;
+  --series-3: #06B6D4;
+  --series-4: #059669;
 
   --bg-page: var(--frame-bg);
   --bg-surface: var(--surface);
@@ -126,20 +186,33 @@
 }
 
 [data-theme='kasir'] {
-  --accent: #4688BD;
-  --accent-hover: #366E9B;
-  --accent-soft: #EAF2F8;
+  --accent: #1D4ED8;
+  --accent-hover: #1E40AF;
+  --accent-soft: #DBEAFE;
   --accent-ink: #FFFFFF;
-  --accent-text: #2B6291;
-  --accent-icon: #4688BD;
-  --accent-ring: rgba(70, 136, 189, 0.35);
+  --accent-text: #1E40AF;
+  --accent-icon: #1D4ED8;
+  --accent-ring: rgba(29, 78, 216, 0.35);
 
-  --app-bg: #EEF0F6;
-  --frame-bg: #F3F6F4;
+  --app-bg: #F1F5F9;
+  --frame-bg: #F1F5F9;
   --surface: #FFFFFF;
-  --ink: #151B2D;
-  --muted: #5F6775;
-  --line: #E5E7EB;
+  --surface-alt: #F8FAFC;
+  --ink: #0F172A;
+  --muted: #475569;
+  --line: #CBD5E1;
+  --bg-subtle: #F8FAFC;
+
+  --frame-bg-rgb: 241 245 249;
+  --surface-rgb: 255 255 255;
+  --surface-alt-rgb: 248 250 252;
+  --subtle-rgb: 248 250 252;
+  --line-rgb: 203 213 225;
+  --ink-rgb: 15 23 42;
+  --muted-rgb: 71 85 105;
+  --accent-rgb: 29 78 216;
+  --accent-hover-rgb: 30 64 175;
+  --accent-soft-rgb: 219 234 254;
 
   --bg-page: var(--frame-bg);
   --bg-surface: var(--surface);

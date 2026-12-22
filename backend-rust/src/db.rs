@@ -310,6 +310,12 @@ pub async fn ensure_demo_and_profile_migrations(pool: &PgPool) -> Result<(), sql
     sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS cover_mime varchar(32);")
         .execute(pool)
         .await?;
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS is_open boolean NOT NULL DEFAULT true;")
+        .execute(pool)
+        .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS tenants_is_open_idx ON tenants (is_open)")
+        .execute(pool)
+        .await?;
 
     Ok(())
 }
@@ -677,6 +683,7 @@ pub async fn list_tenants(pool: &PgPool) -> Result<Vec<Tenant>, sqlx::Error> {
         SELECT t.id, t.name, COALESCE(t.stall_location, '') AS stall_location,
                t.owner_name, t.bank_name, t.bank_account,
                t.is_active,
+               t.is_open,
                (
                    (t.access_hash IS NOT NULL)
                    OR EXISTS (
@@ -709,6 +716,7 @@ pub async fn get_tenant(pool: &PgPool, id: i64) -> Result<Option<Tenant>, sqlx::
         SELECT t.id, t.name, COALESCE(t.stall_location, '') AS stall_location,
                t.owner_name, t.bank_name, t.bank_account,
                t.is_active,
+               t.is_open,
                (
                    (t.access_hash IS NOT NULL)
                    OR EXISTS (
@@ -925,6 +933,141 @@ pub async fn toggle_tenant(pool: &PgPool, id: i64) -> Result<Option<(bool, Strin
     Ok(row)
 }
 
+/// Ubah status operasi stan (buka/tutup) oleh kasir, tercatat di audit_log.
+pub async fn set_tenant_open_status(
+    pool: &PgPool,
+    tenant_id: i64,
+    is_open: bool,
+    actor_user_id: Option<i64>,
+    client_ip: Option<&str>,
+) -> Result<Option<bool>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(bool, String)> = sqlx::query_as(
+        r#"
+        UPDATE tenants
+        SET is_open = $2, updated_at = now()
+        WHERE id = $1
+        RETURNING is_open, name
+        "#,
+    )
+    .bind(tenant_id)
+    .bind(is_open)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((new_open, name)) = row else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+
+    write_audit_log_tx(
+        &mut tx,
+        actor_user_id,
+        "TENANT_OPEN_STATUS",
+        None,
+        serde_json::json!({
+            "tenant_id": tenant_id,
+            "tenant_name": name,
+            "is_open": new_open,
+        }),
+        Some(if new_open {
+            "Stan dibuka kembali untuk pemindaian voucher"
+        } else {
+            "Stan ditutup sementara; pemindaian voucher dinonaktifkan"
+        }),
+        client_ip,
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok(Some(new_open))
+}
+
+/// Riwayat pencairan milik satu stan untuk log kasir (filter opsional rentang tanggal WIB).
+pub async fn get_tenant_payout_history(
+    pool: &PgPool,
+    tenant_id: i64,
+    from_date: Option<NaiveDate>,
+    to_date: Option<NaiveDate>,
+) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+    let wib = FixedOffset::east_opt(7 * 3600).expect("offset WIB selalu valid");
+    let rows = sqlx::query(
+        r#"
+        SELECT p.id, p.receipt_no, p.amount, p.adjustment_amount,
+               p.status::text AS status, p.created_at, p.confirmed_at,
+               p.tenant_confirmed_at, p.dispute_reason, p.cancelled_reason
+        FROM payouts p
+        WHERE p.tenant_id = $1
+          AND ($2::date IS NULL OR (COALESCE(p.tenant_confirmed_at, p.confirmed_at, p.created_at) AT TIME ZONE 'Asia/Jakarta')::date >= $2)
+          AND ($3::date IS NULL OR (COALESCE(p.tenant_confirmed_at, p.confirmed_at, p.created_at) AT TIME ZONE 'Asia/Jakarta')::date <= $3)
+        ORDER BY COALESCE(p.tenant_confirmed_at, p.confirmed_at, p.created_at) DESC, p.id DESC
+        LIMIT 200
+        "#,
+    )
+    .bind(tenant_id)
+    .bind(from_date)
+    .bind(to_date)
+    .fetch_all(pool)
+    .await?;
+
+    let payout_ids: Vec<i64> = rows.iter().map(|r| r.get("id")).collect();
+    let settlement_rows = if payout_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query(
+            r#"
+            SELECT payout_id, business_date, voucher_count, total_amount, status::text AS status
+            FROM settlements
+            WHERE payout_id = ANY($1)
+            ORDER BY business_date ASC
+            "#,
+        )
+        .bind(&payout_ids)
+        .fetch_all(pool)
+        .await?
+    };
+    let mut dates_by_payout: std::collections::HashMap<i64, Vec<serde_json::Value>> =
+        std::collections::HashMap::new();
+    for r in &settlement_rows {
+        let payout_id: i64 = r.get("payout_id");
+        let business_date: NaiveDate = r.get("business_date");
+        dates_by_payout
+            .entry(payout_id)
+            .or_default()
+            .push(serde_json::json!({
+                "date": business_date.format("%Y-%m-%d").to_string(),
+                "voucher_count": r.get::<i32, _>("voucher_count"),
+                "total_amount": r.get::<i32, _>("total_amount"),
+                "status": r.get::<String, _>("status"),
+            }));
+    }
+
+    let history = rows
+        .iter()
+        .map(|r| {
+            let payout_id: i64 = r.get("id");
+            let created_at: DateTime<Utc> = r.get("created_at");
+            let confirmed_at: Option<DateTime<Utc>> = r.get("confirmed_at");
+            let tenant_confirmed_at: Option<DateTime<Utc>> = r.get("tenant_confirmed_at");
+            let confirmation_time = tenant_confirmed_at.or(confirmed_at);
+            serde_json::json!({
+                "id": payout_id,
+                "receipt_no": r.get::<Option<String>, _>("receipt_no"),
+                "amount": r.get::<i32, _>("amount"),
+                "adjustment_amount": r.get::<i32, _>("adjustment_amount"),
+                "status": r.get::<String, _>("status"),
+                "created_at": created_at.with_timezone(&wib).to_rfc3339(),
+                "confirmed_at": confirmation_time.map(|t| t.with_timezone(&wib).to_rfc3339()),
+                "dispute_reason": r.get::<Option<String>, _>("dispute_reason"),
+                "cancelled_reason": r.get::<Option<String>, _>("cancelled_reason"),
+                "dates": dates_by_payout.remove(&payout_id).unwrap_or_default(),
+            })
+        })
+        .collect();
+
+    Ok(history)
+}
+
 /// Pembaruan profil stan oleh kasir (termasuk penandaan verifikasi Biro Keuangan bila rekening berubah).
 pub async fn update_tenant_profile_and_bank_by_cashier(
     pool: &PgPool,
@@ -942,6 +1085,11 @@ pub async fn update_tenant_profile_and_bank_by_cashier(
         .as_deref()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let owner_val = in_data
+        .owner
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let open_val = if in_data.open_hours.trim().is_empty() {
         "10:00 – 16:00 WIB".to_string()
     } else {
@@ -949,14 +1097,14 @@ pub async fn update_tenant_profile_and_bank_by_cashier(
     };
 
     let mut tx = pool.begin().await?;
-    let prev: Option<(Option<String>, Option<String>, String)> = sqlx::query_as(
-        "SELECT bank_name, bank_account, name FROM tenants WHERE id = $1 FOR UPDATE",
+    let prev: Option<(Option<String>, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT bank_name, bank_account, name, owner_name FROM tenants WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
 
-    let Some((old_bank_name, old_bank_account, old_name)) = prev else {
+    let Some((old_bank_name, old_bank_account, old_name, old_owner)) = prev else {
         tx.rollback().await?;
         return Ok(None);
     };
@@ -985,7 +1133,8 @@ pub async fn update_tenant_profile_and_bank_by_cashier(
             updated_at = now(),
             bank_change_pending = CASE WHEN $9 THEN true ELSE bank_change_pending END,
             bank_changed_at = CASE WHEN $9 THEN now() ELSE bank_changed_at END,
-            bank_changed_by = CASE WHEN $9 THEN $10 ELSE bank_changed_by END
+            bank_changed_by = CASE WHEN $9 THEN $10 ELSE bank_changed_by END,
+            owner_name = COALESCE($11, owner_name)
         WHERE id = $1
         "#,
     )
@@ -999,6 +1148,7 @@ pub async fn update_tenant_profile_and_bank_by_cashier(
     .bind(bank_account_val.as_deref())
     .bind(bank_changed)
     .bind(tenant_user_id)
+    .bind(owner_val.as_deref())
     .execute(&mut *tx)
     .await?;
 
@@ -1021,6 +1171,8 @@ pub async fn update_tenant_profile_and_bank_by_cashier(
             "tenant_id": id,
             "old_name": old_name,
             "new_name": in_data.name.trim(),
+            "old_owner": old_owner,
+            "new_owner": owner_val.as_deref().unwrap_or(old_owner.as_str()),
             "bank_changed": bank_changed,
             "old_bank_name": old_bank_name,
             "old_bank_account": old_bank_account,

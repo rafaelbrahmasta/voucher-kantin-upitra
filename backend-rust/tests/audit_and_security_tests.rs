@@ -13090,3 +13090,364 @@ async fn test_admin_and_finance_accounts_crud_and_role_guards(
         .await;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_tenant_open_status_toggle_persists_and_audits(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'Stan Open', 'Pemilik Open', 'BRI', '11223344', true) RETURNING id",
+    )
+    .bind(format!("Kantin Open {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let actor_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, tenant_id, username, password_hash, display_name, is_active) VALUES ('tenant'::user_role, $1, $2, 'x', 'Kasir Open', true) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(format!("kasir_open_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    assert!(db::get_tenant(&pool, tenant_id).await?.expect("tenant ada").is_open);
+
+    let closed = db::set_tenant_open_status(&pool, tenant_id, false, Some(actor_id), Some("127.0.0.1")).await?;
+    assert_eq!(closed, Some(false));
+    assert!(!db::get_tenant(&pool, tenant_id).await?.expect("tenant ada").is_open);
+
+    let reopened = db::set_tenant_open_status(&pool, tenant_id, true, Some(actor_id), Some("127.0.0.1")).await?;
+    assert_eq!(reopened, Some(true));
+    assert!(db::get_tenant(&pool, tenant_id).await?.expect("tenant ada").is_open);
+
+    let audit_cnt: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'TENANT_OPEN_STATUS' AND user_id = $1 AND detail->>'tenant_id' = $2",
+    )
+    .bind(actor_id)
+    .bind(tenant_id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audit_cnt, 2);
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        .bind(actor_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(actor_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_tenant_profile_owner_update_persists_and_audits(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use voucher_kantin_backend::models::TenantCashierProfileInput;
+
+    let (pool, _cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'Stan Owner', 'Pemilik Lama', 'BRI', '11223344', true) RETURNING id",
+    )
+    .bind(format!("Kantin Owner {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let actor_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, tenant_id, username, password_hash, display_name, is_active) VALUES ('tenant'::user_role, $1, $2, 'x', 'Kasir Owner', true) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(format!("kasir_owner_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let input = TenantCashierProfileInput {
+        name: format!("Kantin Owner Baru {}", uid),
+        owner: Some("  Pemilik Baru  ".to_string()),
+        description: "Deskripsi".to_string(),
+        menu_category: "Makanan".to_string(),
+        open_hours: "08:00 - 16:00".to_string(),
+        contact_phone: "08123456789".to_string(),
+        bank_name: Some("BRI".to_string()),
+        bank_account: Some("11223344".to_string()),
+    };
+
+    let updated = db::update_tenant_profile_and_bank_by_cashier(
+        &pool,
+        tenant_id,
+        &input,
+        Some("127.0.0.1"),
+    )
+    .await?
+    .expect("tenant ada");
+    assert_eq!(updated.0.owner_name, "Pemilik Baru");
+
+    let audit_detail: Option<String> = sqlx::query_scalar(
+        "SELECT detail::text FROM audit_log WHERE action = 'TENANT_PROFILE_UPDATE' AND user_id = $1 AND detail->>'tenant_id' = $2 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(actor_id)
+    .bind(tenant_id.to_string())
+    .fetch_optional(&pool)
+    .await?;
+    let audit_detail = audit_detail.expect("audit profil tercatat");
+    assert!(audit_detail.contains("Pemilik Lama"));
+    assert!(audit_detail.contains("Pemilik Baru"));
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        .bind(actor_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(actor_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_tenant_profile_blank_owner_preserves_existing(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use voucher_kantin_backend::models::TenantCashierProfileInput;
+
+    let (pool, _cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'Stan Owner Tetap', 'Pemilik Tetap', 'BRI', '55667788', true) RETURNING id",
+    )
+    .bind(format!("Kantin Owner Tetap {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let input = TenantCashierProfileInput {
+        name: format!("Kantin Owner Tetap {}", uid),
+        owner: Some("   ".to_string()),
+        description: String::new(),
+        menu_category: String::new(),
+        open_hours: String::new(),
+        contact_phone: String::new(),
+        bank_name: Some("BRI".to_string()),
+        bank_account: Some("55667788".to_string()),
+    };
+
+    let updated = db::update_tenant_profile_and_bank_by_cashier(
+        &pool,
+        tenant_id,
+        &input,
+        Some("127.0.0.1"),
+    )
+    .await?
+    .expect("tenant ada");
+    assert_eq!(updated.0.owner_name, "Pemilik Tetap");
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE detail->>'tenant_id' = $1")
+        .bind(tenant_id.to_string())
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_finance_payout_reset_timer_rules() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::post;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::{auth, finance};
+    use voucher_kantin_backend::AppState;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'Stan Reset', 'Pemilik Reset', 'BRI', '55667788', true) RETURNING id",
+    )
+    .bind(format!("Kantin Reset {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let finance_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Petugas Reset', true) RETURNING id",
+    )
+    .bind(format!("fin_reset_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let admin_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin Reset', true) RETURNING id",
+    )
+    .bind(format!("adm_reset_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let pending_payout_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at) VALUES ($1, $2, 15000, 'pending'::payout_status, $3, now() - interval '20 minutes') RETURNING id",
+    )
+    .bind(format!("KW-RST-P-{}", uid))
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let confirmed_payout_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, confirmed_at) VALUES ($1, $2, 10000, 'transferred'::payout_status, $3, now()) RETURNING id",
+    )
+    .bind(format!("KW-RST-C-{}", uid))
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(20, 60),
+        rate_limiter_short_code: RateLimiter::new(20, 60),
+        rate_limiter_pair: RateLimiter::new(20, 60),
+        rate_limiter_login: RateLimiter::new(20, 60),
+    });
+
+    let finance_routes = axum::Router::new()
+        .route(
+            "/payouts/:id/reset-timer",
+            post(finance::handle_finance_payout_reset_timer),
+        )
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::finance_auth_middleware,
+        ));
+    let app = axum::Router::new()
+        .nest("/api/finance", finance_routes)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let now_unix = Utc::now().timestamp();
+    let finance_cookie = format!(
+        "finance_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: finance_user_id,
+                display_name: "Petugas Reset".to_string(),
+                role: "finance".to_string(),
+                session_version: 1,
+            },
+            now_unix + 900,
+            now_unix + 3600,
+        )
+    );
+    let admin_cookie = format!(
+        "admin_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: admin_user_id,
+                display_name: "Admin Reset".to_string(),
+                role: "admin".to_string(),
+                session_version: 1,
+            },
+            now_unix + 900,
+            now_unix + 3600,
+        )
+    );
+
+    // Admin ditolak 403, finance diizinkan.
+    let r_admin = client
+        .post(format!("http://{}/api/finance/payouts/{}/reset-timer", addr, pending_payout_id))
+        .header(reqwest::header::COOKIE, &admin_cookie)
+        .send()
+        .await?;
+    assert_eq!(r_admin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let r_ok = client
+        .post(format!("http://{}/api/finance/payouts/{}/reset-timer", addr, pending_payout_id))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .send()
+        .await?;
+    assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
+    let ok_json: serde_json::Value = r_ok.json().await?;
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["remainingSeconds"], 900);
+
+    let (status_after, is_recent): (String, bool) = sqlx::query_as(
+        "SELECT status::text, created_at > now() - interval '1 minute' FROM payouts WHERE id = $1",
+    )
+    .bind(pending_payout_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(status_after, "pending");
+    assert!(is_recent, "created_at harus di-reset ke waktu sekarang");
+
+    let audit_cnt: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'PAYOUT_TIMER_RESET' AND user_id = $1 AND detail->>'payout_id' = $2",
+    )
+    .bind(finance_user_id)
+    .bind(pending_payout_id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audit_cnt, 1);
+
+    // Payout non-pending -> 409; tidak ada -> 404.
+    let r_conflict = client
+        .post(format!("http://{}/api/finance/payouts/{}/reset-timer", addr, confirmed_payout_id))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .send()
+        .await?;
+    assert_eq!(r_conflict.status(), reqwest::StatusCode::CONFLICT);
+
+    let r_missing = client
+        .post(format!("http://{}/api/finance/payouts/999999999/reset-timer", addr))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .send()
+        .await?;
+    assert_eq!(r_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    srv.abort();
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = ANY($1)")
+        .bind([finance_user_id, admin_user_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind([finance_user_id, admin_user_id])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}

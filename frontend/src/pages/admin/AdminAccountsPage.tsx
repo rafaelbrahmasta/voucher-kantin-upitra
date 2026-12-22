@@ -196,14 +196,14 @@ export default function AdminAccountsPage() {
                 type="button"
                 onClick={() => void loadAccounts()}
                 aria-label="Muat ulang daftar akun"
-                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-slate-50 text-ink-secondary cursor-pointer"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-frame-bg text-ink-secondary cursor-pointer"
               >
                 <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
               </button>
               <button
                 type="button"
                 onClick={() => openCreateModal(tab)}
-                className="min-h-[40px] px-4 rounded-xl bg-[#4688BD] hover:bg-[#366E9B] text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs cursor-pointer"
+                className="min-h-[40px] px-4 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
                 <span>Tambah Akun {tab === 'admin' ? 'Admin IT' : 'Finance'}</span>
@@ -242,7 +242,7 @@ export default function AdminAccountsPage() {
               onClick={() => setTab(key)}
               className={`min-h-[42px] px-4 rounded-xl text-xs font-semibold inline-flex items-center gap-2 border transition-colors cursor-pointer ${
                 active
-                  ? 'bg-[#4688BD] border-[#4688BD] text-white shadow-xs'
+                  ? 'bg-accent border-accent text-white shadow-xs'
                   : 'bg-surface border-line text-muted hover:text-ink hover:bg-frame-bg'
               }`}
             >
@@ -251,7 +251,7 @@ export default function AdminAccountsPage() {
               {count !== undefined && (
                 <span
                   className={`px-2 py-0.5 rounded-full text-[11px] tabular-nums ${
-                    active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'
+                    active ? 'bg-surface/20 text-white' : 'bg-frame-bg text-ink-secondary'
                   }`}
                 >
                   {count}
@@ -278,18 +278,18 @@ export default function AdminAccountsPage() {
                   <th className="py-3.5 px-4 text-right">Aksi</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-line">
                 {loading ? (
                   <tr>
                     <td colSpan={5} className="py-12 text-center text-muted">
-                      <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-[#4688BD]" />
+                      <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-accent" />
                       Memuat daftar akun...
                     </td>
                   </tr>
                 ) : visibleAccounts.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="py-12 text-center text-muted">
-                      <UserCog className="w-8 h-8 mx-auto text-slate-300 mb-2" />
+                      <UserCog className="w-8 h-8 mx-auto text-muted/50 mb-2" />
                       Belum ada akun pada kategori ini.
                     </td>
                   </tr>
@@ -301,7 +301,7 @@ export default function AdminAccountsPage() {
                         <td className="py-3.5 px-4 font-mono font-semibold text-ink">
                           {acc.username}
                           {isSelf && (
-                            <span className="ml-2 text-[10px] font-sans font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-brand-blue">
+                            <span className="ml-2 text-[10px] font-sans font-semibold px-2 py-0.5 rounded-full bg-accent-soft text-accent-text">
                               Anda
                             </span>
                           )}
@@ -322,7 +322,7 @@ export default function AdminAccountsPage() {
                             <button
                               type="button"
                               onClick={() => openEditModal(acc)}
-                              className="min-h-[34px] px-2.5 rounded-lg border border-line bg-surface hover:bg-blue-50 text-ink hover:text-brand-blue font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              className="min-h-[34px] px-2.5 rounded-lg border border-line bg-surface hover:bg-accent-soft text-ink hover:text-accent-text font-semibold inline-flex items-center gap-1 cursor-pointer"
                             >
                               <Edit2 className="w-3.5 h-3.5" />
                               <span>Edit / Reset</span>
@@ -345,7 +345,7 @@ export default function AdminAccountsPage() {
                               }
                               className={`min-h-[34px] px-2.5 rounded-lg border font-semibold inline-flex items-center gap-1 ${
                                 isSelf && acc.is_active
-                                  ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                                  ? 'border-line bg-frame-bg text-muted cursor-not-allowed'
                                   : acc.is_active
                                     ? 'border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 cursor-pointer'
                                     : 'border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 cursor-pointer'
@@ -378,7 +378,7 @@ export default function AdminAccountsPage() {
           >
             <div className="px-5 py-4 border-b border-line flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <KeyRound className="w-4 h-4 text-[#4688BD]" />
+                <KeyRound className="w-4 h-4 text-accent" />
                 <h3 className="text-sm font-bold text-ink">
                   {editing ? `Edit Akun: ${editing.username}` : 'Tambah Akun Baru'}
                 </h3>
@@ -408,7 +408,7 @@ export default function AdminAccountsPage() {
                   value={form.username}
                   onChange={(e) => setForm((f) => ({ ...f, username: e.target.value }))}
                   placeholder="mis. admin.baru atau finance.budi"
-                  className="w-full min-h-[40px] px-3 rounded-xl border border-line bg-subtle text-ink disabled:opacity-60 font-mono focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20"
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-line bg-subtle text-ink disabled:opacity-60 font-mono focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20"
                 />
               </div>
 
@@ -420,7 +420,7 @@ export default function AdminAccountsPage() {
                   value={form.display_name}
                   onChange={(e) => setForm((f) => ({ ...f, display_name: e.target.value }))}
                   placeholder="Nama lengkap petugas"
-                  className="w-full min-h-[40px] px-3 rounded-xl border border-line bg-subtle text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20"
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-line bg-subtle text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20"
                 />
               </div>
 
@@ -435,7 +435,7 @@ export default function AdminAccountsPage() {
                   value={form.password}
                   onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))}
                   placeholder={editing ? 'Kosongkan bila tidak ingin mengubah' : 'Minimal 8 karakter'}
-                  className="w-full min-h-[40px] px-3 rounded-xl border border-line bg-subtle text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-brand-blue/20"
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-line bg-subtle text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20"
                 />
                 <p className="text-[11px] text-muted mt-1">
                   Disimpan dengan hash aman Argon2id (tidak pernah disimpan plaintext).
@@ -484,7 +484,7 @@ export default function AdminAccountsPage() {
                 <button
                   type="submit"
                   disabled={saving}
-                  className="flex-1 min-h-[42px] rounded-xl bg-[#4688BD] hover:bg-[#366E9B] text-white font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="flex-1 min-h-[42px] rounded-xl bg-accent hover:bg-accent-hover text-white font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   {saving && <Loader2 className="w-4 h-4 animate-spin" />}
                   <span>{saving ? 'Menyimpan...' : 'Simpan Akun'}</span>

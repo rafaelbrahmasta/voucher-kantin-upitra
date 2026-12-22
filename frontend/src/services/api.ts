@@ -14,6 +14,7 @@ import {
   PayoutPendingResponse,
   PayoutConfirmResult,
   PayoutDisputeResult,
+  PayoutHistoryResponse,
   TenantOverviewData,
   TenantTransactionsData,
   TenantPayoutsData,
@@ -433,6 +434,18 @@ export const api = {
         body: JSON.stringify({ tenantId, date: dates[0] || '', dates }),
       }),
 
+    cancelPayout: (payoutId: number, reason: string) =>
+      request<{ ok: boolean; payoutId: number; status: string; cancelledReason: string }>(
+        `/finance/payouts/${payoutId}/cancel`,
+        { method: 'POST', body: JSON.stringify({ reason }) }
+      ),
+
+    resetPayoutTimer: (payoutId: number) =>
+      request<{ ok: boolean; payoutId: number; remainingSeconds: number }>(
+        `/finance/payouts/${payoutId}/reset-timer`,
+        { method: 'POST' }
+      ),
+
     getTenantDetail: (tenantId: number, tanggal?: string) =>
       request<FinanceTenantDetailData>(
         `/finance/tenants/${tenantId}/detail${tanggal ? `?tanggal=${encodeURIComponent(tanggal)}` : ''}`
@@ -529,18 +542,24 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ code, items: items || [] }),
       }),
-    scanVoucher: (payload: string, items?: Array<{ id: number; qty: number }>) => {
+    scanVoucher: (
+      payload: string,
+      items?: Array<{ id: number; qty: number }>,
+      options?: { signal?: AbortSignal }
+    ) => {
       // Jika format kode pendek 8-9 karakter (xxxx-xxxx atau xxxxxxxx), gunakan endpoint kode
       const clean = payload.trim().replace('-', '')
       if (clean.length === 8 && /^[a-zA-Z0-9]+$/.test(clean)) {
         return request<ScanResult>('/scan/code', {
           method: 'POST',
           body: JSON.stringify({ code: payload.trim(), items: items || [] }),
+          signal: options?.signal,
         })
       }
       return request<ScanResult>('/scan', {
         method: 'POST',
         body: JSON.stringify({ qr: payload.trim(), items: items || [] }),
+        signal: options?.signal,
       })
     },
     today: () => request<TodayData>('/today'),
@@ -584,8 +603,14 @@ export const api = {
         amount: number
       }>('/scan/demo-voucher', { method: 'POST' }),
     getProfile: () => request<{ profile: TenantProfileData }>('/scan/profile'),
+    setOpenStatus: (isOpen: boolean) =>
+      request<{ ok: boolean; isOpen: boolean }>('/scan/profile/open', {
+        method: 'PUT',
+        body: JSON.stringify({ isOpen }),
+      }),
     updateProfile: (payload: {
       name: string
+      owner?: string
       description: string
       menu_category: string
       open_hours: string
@@ -632,6 +657,12 @@ export const api = {
 
     // Pencairan (payout) milik tenant yang sedang login
     getPendingPayout: () => request<PayoutPendingResponse>('/payout/pending'),
+    getPayoutHistory: (params: { mode: 'today' | 'date' | 'month'; date?: string; month?: string }) => {
+      const search = new URLSearchParams({ mode: params.mode })
+      if (params.date) search.set('date', params.date)
+      if (params.month) search.set('month', params.month)
+      return request<PayoutHistoryResponse>(`/payout/history?${search.toString()}`)
+    },
     confirmPayout: (id: number) =>
       request<PayoutConfirmResult>(`/payout/${id}/confirm`, { method: 'POST' }),
     disputePayout: (id: number, reason: string) =>

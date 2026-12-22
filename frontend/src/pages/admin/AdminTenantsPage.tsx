@@ -288,7 +288,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
             <button
               type="button"
               onClick={() => handleOpenModal()}
-              className="min-h-[38px] inline-flex items-center justify-center gap-2 bg-[#4688BD] hover:bg-[#366E9B] text-white text-xs font-semibold px-3.5 py-2 rounded-[12px] shadow-xs transition-colors cursor-pointer"
+              className="min-h-[38px] inline-flex items-center justify-center gap-2 bg-accent hover:bg-accent-hover text-white text-xs font-semibold px-3.5 py-2 rounded-[12px] shadow-xs transition-colors cursor-pointer"
             >
               <Plus className="w-4 h-4" strokeWidth={1.75} />
               <span>Tambah stan kantin</span>
@@ -313,7 +313,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
               <button
                 type="button"
                 onClick={() => handleOpenModal()}
-                className="min-h-[40px] inline-flex items-center justify-center gap-2 bg-[#4688BD] hover:bg-[#366E9B] text-white text-xs font-semibold px-4 py-2 rounded-[12px] shadow-xs transition-colors cursor-pointer"
+                className="min-h-[40px] inline-flex items-center justify-center gap-2 bg-accent hover:bg-accent-hover text-white text-xs font-semibold px-4 py-2 rounded-[12px] shadow-xs transition-colors cursor-pointer"
               >
                 <Plus className="w-4 h-4" strokeWidth={1.75} />
                 <span>Tambah stan kantin</span>
@@ -355,7 +355,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
 
             {masterPairing?.configured && masterPairing.formattedCode ? (
               <div className="p-4 rounded-[14px] bg-accent-soft/70 border border-accent/25 flex flex-col sm:flex-row items-center gap-4">
-                <div className="bg-white p-2 rounded-[12px] border border-line shrink-0">
+                <div className="bg-surface p-2 rounded-[12px] border border-line shrink-0">
                   <QRCodeSVG
                     value={masterPairing.qrPayload || masterPairing.formattedCode}
                     size={96}
@@ -395,7 +395,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
               type="button"
               onClick={handleGenerateMasterPairing}
               disabled={generatingMaster}
-              className="w-full min-h-[40px] px-4 rounded-[12px] bg-[#4688BD] hover:bg-[#366E9B] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              className="w-full min-h-[40px] px-4 rounded-[12px] bg-accent hover:bg-accent-hover disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <RefreshCw className={`w-4 h-4 ${generatingMaster ? 'animate-spin' : ''}`} />
               <span>
@@ -480,7 +480,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                             type="button"
                             onClick={() => handleRevokeMasterDevice(d)}
                             disabled={revokingMasterId === d.id}
-                            className="min-h-[32px] px-2.5 rounded-[8px] bg-bad-soft hover:bg-bad/15 text-bad-text text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                            className="min-h-[32px] px-2.5 rounded-[8px] bg-[#FEF2F2] hover:bg-[#DC2626] text-[#DC2626] hover:text-white border border-[#FCA5A5] hover:border-[#DC2626] text-[11px] font-semibold inline-flex items-center gap-1 transition-colors disabled:opacity-50 cursor-pointer portal-focus"
                           >
                             <Unplug className="w-3 h-3" />
                             <span>Putus paksa</span>
@@ -502,12 +502,12 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
         {loading ? (
           <div className="col-span-full py-16 text-center text-muted">
-            <div className="inline-block w-8 h-8 border-2 border-[#4688BD] border-t-transparent rounded-full animate-spin mb-3" />
+            <div className="inline-block w-8 h-8 border-2 border-accent border-t-transparent rounded-full animate-spin mb-3" />
             <p className="text-xs">Memuat daftar stan kantin...</p>
           </div>
         ) : tenants.length === 0 ? (
           <Card padding="lg" className="col-span-full py-16 text-center text-muted">
-            <Store className="w-10 h-10 mx-auto text-slate-300 mb-2" strokeWidth={1.5} />
+            <Store className="w-10 h-10 mx-auto text-muted/50 mb-2" strokeWidth={1.5} />
             <p className="text-sm font-semibold text-ink">Belum ada stan kantin terdaftar</p>
             <p className="text-xs text-muted mt-1">
               Klik tombol &quot;Tambah stan kantin&quot; untuk mendaftarkan stan baru.
@@ -519,7 +519,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
               key={t.id}
               hoverable
               padding="md"
-              className="flex flex-col justify-between group cursor-pointer"
+              className="flex flex-col justify-between group cursor-pointer border-[#CBD5E1] shadow-sm hover:border-[#1D4ED8]/60 portal-focus"
               role="button"
               tabIndex={0}
               onClick={() => navigate(`/admin/stan/${t.id}`)}
@@ -537,26 +537,35 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                       <img
                         src={`/api/tenants/${t.id}/avatar`}
                         alt={t.name}
-                        className="w-11 h-11 rounded-[12px] object-cover border border-line shrink-0"
+                        className="w-11 h-11 rounded-[12px] object-cover border border-[#CBD5E1] shrink-0"
                       />
                     ) : (
-                      <div className="w-11 h-11 rounded-[12px] bg-accent-soft text-accent-icon flex items-center justify-center shrink-0">
-                        <Store className="w-5 h-5" strokeWidth={1.75} />
+                      <div className="w-11 h-11 rounded-[12px] bg-[#DBEAFE] text-[#1D4ED8] border border-[#BFDBFE] flex items-center justify-center shrink-0">
+                        <Store className="w-5 h-5" strokeWidth={2} />
                       </div>
                     )}
                     <div className="min-w-0">
-                      <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-md bg-accent-soft text-accent-text inline-block">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-md bg-[#DBEAFE] text-[#1E40AF] inline-block">
                         {t.stall || 'Stan Umum'}
                       </span>
-                      <h3 className="font-bold text-base text-ink mt-1 group-hover:text-accent-text transition-colors truncate">
+                      <h3 className="font-bold text-base text-[#0F172A] mt-1 group-hover:text-[#1D4ED8] transition-colors truncate">
                         {t.name}
                       </h3>
                     </div>
                   </div>
-                  <StatusPill
-                    label={t.active ? 'Aktif' : 'Ditangguhkan'}
-                    variant={t.active ? 'good' : 'neutral'}
-                  />
+                  <div className="flex flex-col items-end gap-1.5">
+                    <StatusPill
+                      label={t.active ? 'Aktif' : 'Ditangguhkan'}
+                      variant={t.active ? 'good' : 'neutral'}
+                    />
+                    {t.is_open === false && (
+                      <StatusPill
+                        label="Tutup Sementara"
+                        variant="warning"
+                        title="Stan sedang ditutup sementara oleh kasir"
+                      />
+                    )}
+                  </div>
                 </div>
 
                 {t.bank_change_pending && (
@@ -586,9 +595,14 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                     <span>
                       Perangkat:{' '}
                       {t.has_device ? (
-                        <span className="text-good-text font-semibold">Terhubung</span>
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#D1FAE5] border border-[#6EE7B7] text-[#065F46] text-[11px] font-bold">
+                          <CheckCircle2 className="w-3 h-3" strokeWidth={2} aria-hidden="true" />
+                          Terhubung
+                        </span>
                       ) : (
-                        <span className="text-muted italic">Belum terhubung</span>
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-500 text-[11px] font-medium">
+                          Belum terhubung
+                        </span>
                       )}
                     </span>
                   </div>
@@ -605,9 +619,9 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                   <button
                     type="button"
                     onClick={() => handleIssueCode(t.id, t.name)}
-                    className="min-h-[38px] flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-[10px] bg-accent-soft hover:bg-[#DCEAF5] text-accent-text text-xs font-semibold transition-colors cursor-pointer"
+                    className="min-h-[38px] flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-[10px] bg-[#1D4ED8] hover:bg-[#1E40AF] active:bg-[#1E3A8A] text-white border border-[#1D4ED8] shadow-sm text-xs font-semibold transition-colors cursor-pointer portal-focus"
                   >
-                    <KeyRound className="w-3.5 h-3.5" strokeWidth={1.75} />
+                    <KeyRound className="w-3.5 h-3.5" strokeWidth={2} />
                     <span>Kode stan</span>
                   </button>
 
@@ -615,7 +629,11 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                     type="button"
                     onClick={() => handleRevokeDevice(t.id, t.name)}
                     disabled={!t.has_device}
-                    className="min-h-[38px] flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-[10px] bg-frame-bg hover:bg-slate-200/70 text-ink border border-line text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                    className={`min-h-[38px] flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-[10px] border text-xs font-semibold transition-colors cursor-pointer portal-focus ${
+                      t.has_device
+                        ? 'bg-slate-800 hover:bg-slate-700 text-white border-slate-800'
+                        : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                    }`}
                   >
                     <Unplug className="w-3.5 h-3.5" strokeWidth={1.75} />
                     <span>Putus HP</span>
@@ -626,13 +644,13 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                   <button
                     type="button"
                     onClick={() => handleToggleActive(t)}
-                    className={`min-h-[38px] px-3 rounded-[10px] text-xs font-semibold inline-flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                    className={`min-h-[38px] px-3 rounded-[10px] text-xs font-semibold inline-flex items-center gap-1.5 border shadow-sm transition-colors cursor-pointer portal-focus ${
                       t.active
-                        ? 'bg-warn-soft hover:bg-[#FFE8BE] text-warn-text border-warn/30'
-                        : 'bg-good-soft hover:bg-[#CDEEDB] text-good-text border-good/30'
+                        ? 'bg-[#FFF7ED] hover:bg-[#F97316] text-[#C2410C] hover:text-white border-[#F97316]'
+                        : 'bg-[#D1FAE5] hover:bg-[#059669] text-[#065F46] hover:text-white border-[#059669]'
                     }`}
                   >
-                    <Power className="w-3.5 h-3.5" strokeWidth={1.75} />
+                    <Power className="w-3.5 h-3.5" strokeWidth={2} />
                     <span>{t.active ? 'Tangguhkan' : 'Aktifkan'}</span>
                   </button>
 
@@ -642,7 +660,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                       onClick={() => handleOpenModal(t)}
                       aria-label={`Ubah stan ${t.name}`}
                       title="Ubah profil stan"
-                      className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-[10px] bg-frame-bg hover:bg-accent-soft text-muted hover:text-accent-text border border-line transition-colors cursor-pointer"
+                      className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-[10px] bg-white text-slate-700 border border-slate-300 hover:bg-blue-50 hover:text-[#1D4ED8] hover:border-[#1D4ED8] transition-colors cursor-pointer portal-focus"
                     >
                       <Edit2 className="w-4 h-4" strokeWidth={1.75} />
                     </button>
@@ -651,7 +669,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                       onClick={() => handleDelete(t.id, t.name)}
                       aria-label={`Hapus stan ${t.name}`}
                       title="Hapus stan"
-                      className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-[10px] bg-bad-soft hover:bg-bad/15 text-bad-text border border-bad/25 transition-colors cursor-pointer"
+                      className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-[10px] bg-[#FEF2F2] hover:bg-[#DC2626] text-[#DC2626] hover:text-white border border-[#FCA5A5] hover:border-[#DC2626] transition-colors cursor-pointer portal-focus"
                     >
                       <Trash2 className="w-4 h-4" strokeWidth={1.75} />
                     </button>
@@ -669,7 +687,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
           <div className="bg-surface border border-line rounded-[18px] max-w-lg w-full my-auto shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-6 py-4 border-b border-line bg-surface-alt">
               <h3 className="font-bold text-sm text-ink flex items-center gap-2">
-                <Store className="w-4 h-4 text-[#4688BD]" strokeWidth={1.75} />
+                <Store className="w-4 h-4 text-accent" strokeWidth={1.75} />
                 <span>{editingTenant ? `Ubah stan: ${editingTenant.name}` : 'Tambah stan kantin baru'}</span>
               </h3>
               <button
@@ -700,7 +718,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                   value={formData.name}
                   onChange={(e) => setFormData({ ...formData, name: e.target.value })}
                   placeholder="mis. Ayam Gunting / Bakso Mas Budi"
-                  className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
+                  className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-accent"
                 />
               </div>
 
@@ -712,7 +730,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                     value={formData.stall}
                     onChange={(e) => setFormData({ ...formData, stall: e.target.value })}
                     placeholder="Stan 01 / Pujasera"
-                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-accent"
                   />
                 </div>
                 <div>
@@ -722,7 +740,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                     value={formData.owner}
                     onChange={(e) => setFormData({ ...formData, owner: e.target.value })}
                     placeholder="Siti Rahayu"
-                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-accent"
                   />
                 </div>
               </div>
@@ -735,7 +753,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                     value={formData.menu_category}
                     onChange={(e) => setFormData({ ...formData, menu_category: e.target.value })}
                     placeholder="Makanan Berat / Minuman"
-                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-accent"
                   />
                 </div>
                 <div>
@@ -745,7 +763,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                     value={formData.open_hours}
                     onChange={(e) => setFormData({ ...formData, open_hours: e.target.value })}
                     placeholder="10:00 – 16:00 WIB"
-                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-accent"
                   />
                 </div>
               </div>
@@ -758,7 +776,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                     value={formData.contact_phone}
                     onChange={(e) => setFormData({ ...formData, contact_phone: e.target.value })}
                     placeholder="0812-xxxx-xxxx"
-                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-accent"
                   />
                 </div>
                 <div>
@@ -768,7 +786,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                     value={formData.description}
                     onChange={(e) => setFormData({ ...formData, description: e.target.value })}
                     placeholder="Info menu unggulan stan"
-                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-accent"
                   />
                 </div>
               </div>
@@ -781,7 +799,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                     value={formData.bank_name}
                     onChange={(e) => setFormData({ ...formData, bank_name: e.target.value })}
                     placeholder="BCA / Mandiri / GoPay"
-                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-[#4688BD]"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink focus:bg-surface focus:outline-none focus:border-accent"
                   />
                 </div>
                 <div>
@@ -791,7 +809,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                     value={formData.bank_account}
                     onChange={(e) => setFormData({ ...formData, bank_account: e.target.value })}
                     placeholder="1234567890"
-                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink font-mono font-semibold focus:bg-surface focus:outline-none focus:border-[#4688BD]"
+                    className="w-full min-h-[40px] bg-frame-bg border border-line rounded-xl px-3.5 text-xs text-ink font-mono font-semibold focus:bg-surface focus:outline-none focus:border-accent"
                   />
                 </div>
               </div>
@@ -801,7 +819,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                   type="checkbox"
                   checked={formData.active}
                   onChange={(e) => setFormData({ ...formData, active: e.target.checked })}
-                  className="rounded border-slate-300 text-[#4688BD] w-4 h-4 cursor-pointer"
+                  className="rounded border-line text-accent w-4 h-4 cursor-pointer"
                 />
                 <span className="text-xs font-semibold text-ink">Stan beroperasi aktif</span>
               </label>
@@ -817,7 +835,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="min-h-[40px] px-5 rounded-xl text-xs font-semibold text-white bg-[#4688BD] hover:bg-[#366E9B] disabled:opacity-50 cursor-pointer"
+                  className="min-h-[40px] px-5 rounded-xl text-xs font-semibold text-white bg-accent hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
                 >
                   {submitting
                     ? 'Menyimpan...'
@@ -851,7 +869,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
             <button
               type="button"
               onClick={() => setPairingModal({ open: false, tenantName: '', code: '' })}
-              className="w-full min-h-[42px] rounded-xl bg-[#4688BD] hover:bg-[#366E9B] text-white text-xs font-semibold cursor-pointer"
+              className="w-full min-h-[42px] rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-semibold cursor-pointer"
             >
               Selesai & tutup
             </button>
@@ -876,7 +894,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
             <button
               type="button"
               onClick={() => setInfoModal(null)}
-              className="w-full min-h-[40px] rounded-xl text-xs font-semibold text-white bg-ink hover:bg-slate-800 cursor-pointer"
+              className="w-full min-h-[40px] rounded-xl text-xs font-semibold text-white bg-ink hover:bg-ink/85 cursor-pointer"
             >
               Saya mengerti
             </button>
