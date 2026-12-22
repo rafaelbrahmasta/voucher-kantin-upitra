@@ -188,7 +188,7 @@ export default function KasirLoginPage() {
           </h1>
           <p className="text-xs text-ink-secondary mt-1">
             {step === 'select_stall'
-              ? 'Perangkat sudah terverifikasi Master Pairing Code (HMAC-SHA256)'
+              ? 'Perangkat sudah terverifikasi Master Pairing Code'
               : 'Canteen UPITRA'}
           </p>
         </div>

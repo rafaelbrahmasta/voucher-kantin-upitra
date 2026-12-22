@@ -400,7 +400,7 @@ export default function FinanceAccountsPage() {
                   className="w-full min-h-[40px] px-3 rounded-xl border border-line bg-subtle text-ink focus:bg-surface focus:outline-none"
                 />
                 <p className="text-[11px] text-muted mt-1">
-                  Disimpan dengan hash Argon2id yang sama dengan sistem utama.
+                  Disimpan dengan aman (tidak pernah disimpan plaintext).
                 </p>
               </div>
 

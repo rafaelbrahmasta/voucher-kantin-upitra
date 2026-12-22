@@ -1684,7 +1684,7 @@ async fn test_employee_http_endpoints_and_audit() -> Result<(), Box<dyn std::err
     // 6. GET /api/employees?nidn_pinjam=true&perlu_tinjauan=false&has_email=true & GET /api/employees/summary & /filters
     let list_resp = client
         .get(format!(
-            "{}/api/employees?nidn_pinjam=true&perlu_tinjauan=false&has_email=true&q={}",
+            "{}/api/employees?active_only=false&nidn_pinjam=true&perlu_tinjauan=false&has_email=true&q={}",
             base, uid
         ))
         .header("Cookie", &cookie_hdr)
@@ -1702,7 +1702,10 @@ async fn test_employee_http_endpoints_and_audit() -> Result<(), Box<dyn std::err
         .is_some());
 
     let no_email_resp = client
-        .get(format!("{}/api/employees?has_email=false&q={}", base, uid))
+        .get(format!(
+            "{}/api/employees?active_only=false&has_email=false&q={}",
+            base, uid
+        ))
         .header("Cookie", &cookie_hdr)
         .send()
         .await?;
@@ -1736,7 +1739,7 @@ async fn test_employee_http_endpoints_and_audit() -> Result<(), Box<dyn std::err
     // 6b. Filter ?unit_kerja=BAUK & ?jabatan_fungsional=kosong
     let uk_resp = client
         .get(format!(
-            "{}/api/employees?unit_kerja=BAUK&jabatan_fungsional=kosong&q={}",
+            "{}/api/employees?active_only=false&unit_kerja=BAUK&jabatan_fungsional=kosong&q={}",
             base, uid
         ))
         .header("Cookie", &cookie_hdr)
@@ -1891,6 +1894,192 @@ async fn test_employee_http_endpoints_and_audit() -> Result<(), Box<dyn std::err
         .execute(&pool)
         .await;
 
+    Ok(())
+}
+
+// Filter daftar pegawai: default aktif saja, toggle nonaktif, kategori dosen/tendik/staf, search email.
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_employee_list_active_only_category_and_search() -> Result<(), Box<dyn std::error::Error>>
+{
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::employees::employee_router;
+    use voucher_kantin_backend::AppState;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let admin_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'dummy', 'Admin Filter Test', true) RETURNING id"
+    )
+    .bind(format!("admin_filter_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let base_key = format!("test_emp_filter_{}", uid);
+    let insert_emp = |label: &'static str,
+                      kategori: &'static str,
+                      nidn: String,
+                      email: String,
+                      active: bool| {
+        let pool = pool.clone();
+        let source_key = format!("{}_{}", base_key, label);
+        async move {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO employees (source_key, nama_lengkap, nama_ternormalisasi, kategori, nidn, email, is_active) VALUES ($1, $2, $3, $4::employee_category, $5, $6, $7) RETURNING id"
+            )
+            .bind(&source_key)
+            .bind(format!("Pegawai {} {}", label, uid))
+            .bind(format!("pegawai {} {}", label, uid).to_lowercase())
+            .bind(kategori)
+            .bind(&nidn)
+            .bind(&email)
+            .bind(active)
+            .fetch_one(&pool)
+            .await?;
+            Ok::<i64, sqlx::Error>(id)
+        }
+    };
+
+    let dosen_tetap_id = insert_emp(
+        "dosen_tetap",
+        "dosen_tetap",
+        format!("DSN1{}", uid),
+        format!("dsn1.{}@test.local", uid),
+        true,
+    )
+    .await?;
+    let dosen_dtt_id = insert_emp(
+        "dosen_dtt",
+        "dosen_tidak_tetap",
+        format!("DSN2{}", uid),
+        format!("dsn2.{}@test.local", uid),
+        true,
+    )
+    .await?;
+    let tendik_id = insert_emp(
+        "tendik",
+        "tendik",
+        format!("TDK1{}", uid),
+        format!("tdk1.{}@test.local", uid),
+        true,
+    )
+    .await?;
+    let tendik_inactive_id = insert_emp(
+        "tendik_off",
+        "tendik",
+        format!("TDK2{}", uid),
+        format!("tdk2.{}@test.local", uid),
+        false,
+    )
+    .await?;
+    let ids = vec![
+        dosen_tetap_id,
+        dosen_dtt_id,
+        tendik_id,
+        tendik_inactive_id,
+    ];
+
+    let state = std::sync::Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_short_code: RateLimiter::new(10, 60),
+        rate_limiter_pair: RateLimiter::new(8, 60),
+        rate_limiter_login: RateLimiter::new(5, 60),
+    });
+    let app = employee_router(state.clone()).with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{}", addr);
+    let client = reqwest::Client::new();
+    let exp = Utc::now().timestamp() + 3600;
+    let sess_cookie = crypto::encode_admin_session(
+        &cfg.qr_key,
+        &crypto::AdminSession {
+            user_id: admin_user_id,
+            display_name: "Admin Filter Test".to_string(),
+            role: "admin".to_string(),
+            session_version: 1,
+        },
+        exp,
+    );
+    let cookie_hdr = format!("admin_sess={}", sess_cookie);
+
+    async fn get_employees_json(
+        client: &reqwest::Client,
+        base: &str,
+        cookie_hdr: &str,
+        path: &str,
+    ) -> Result<serde_json::Value, reqwest::Error> {
+        let resp = client
+            .get(format!("{}{}", base, path))
+            .header("Cookie", cookie_hdr)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        resp.json().await
+    }
+
+    let active = get_employees_json(&client, &base, &cookie_hdr, &format!("/api/employees?q={}", uid)).await?;
+    assert_eq!(active["total"], 3);
+    assert!(active["employees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["is_active"] == true));
+
+    let all = get_employees_json(&client, &base, &cookie_hdr, &format!("/api/employees?active_only=false&q={}", uid)).await?;
+    assert_eq!(all["total"], 4);
+
+    let dosen = get_employees_json(&client, &base, &cookie_hdr, &format!("/api/employees?category=dosen&q={}", uid)).await?;
+    assert_eq!(dosen["total"], 2);
+    assert!(dosen["employees"].as_array().unwrap().iter().all(|e| {
+        let k = e["kategori"].as_str().unwrap_or("");
+        k == "dosen_tetap" || k == "dosen_tidak_tetap"
+    }));
+
+    let tendik = get_employees_json(&client, &base, &cookie_hdr, &format!("/api/employees?category=tendik&q={}", uid)).await?;
+    assert_eq!(tendik["total"], 1);
+    assert_eq!(tendik["employees"][0]["id"], tendik_id);
+
+    let staf = get_employees_json(&client, &base, &cookie_hdr, &format!("/api/employees?category=staf&q={}", uid)).await?;
+    assert_eq!(staf["total"], 1);
+    assert_eq!(staf["employees"][0]["id"], tendik_id);
+
+    let by_email = get_employees_json(&client, &base, &cookie_hdr, &format!("/api/employees?q=tdk1.{}%40test.local", uid)).await?;
+    assert_eq!(by_email["total"], 1);
+    assert_eq!(by_email["employees"][0]["id"], tendik_id);
+
+    let by_nidn = get_employees_json(&client, &base, &cookie_hdr, &format!("/api/employees?q=DSN1{}", uid)).await?;
+    assert_eq!(by_nidn["total"], 1);
+    assert_eq!(by_nidn["employees"][0]["id"], dosen_tetap_id);
+
+    let tendik_all = get_employees_json(&client, &base, &cookie_hdr, &format!(
+        "/api/employees?active_only=false&category=tendik&q={}",
+        uid
+    )).await?;
+    assert_eq!(tendik_all["total"], 2);
+
+    let bad_category = client
+        .get(format!("{}/api/employees?category=honorer", base))
+        .header("Cookie", &cookie_hdr)
+        .send()
+        .await?;
+    assert_eq!(bad_category.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    srv.abort();
+    let _ = sqlx::query("DELETE FROM employees WHERE source_key LIKE $1")
+        .bind(format!("{}%", base_key))
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(admin_user_id)
+        .execute(&pool)
+        .await;
+    let _ = ids;
     Ok(())
 }
 

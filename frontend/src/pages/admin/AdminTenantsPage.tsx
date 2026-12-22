@@ -380,7 +380,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                 </div>
                 <div className="min-w-0 text-center sm:text-left space-y-2 flex-1">
                   <div className="text-[10px] font-semibold uppercase tracking-wider text-accent-text">
-                    Kode aktif (HMAC-SHA256)
+                    Kode aktif
                   </div>
                   <div className="font-mono text-xl sm:text-2xl font-extrabold tracking-widest text-ink select-all">
                     {masterPairing.formattedCode}

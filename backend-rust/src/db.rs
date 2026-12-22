@@ -3030,7 +3030,7 @@ pub async fn write_audit_log(
 #[derive(Default, Clone, Debug)]
 pub struct EmployeeFilter {
     pub q: Option<String>,
-    pub kategori: Option<String>,
+    pub kategori_any: Option<Vec<String>>,
     pub fakultas: Option<String>,
     pub prodi: Option<String>,
     pub unit_kerja: Option<String>,
@@ -3056,11 +3056,18 @@ pub async fn list_employees(
         .filter(|s| !s.is_empty())
         .map(|s| format!("%{}%", s));
 
-    let kat = filter
-        .kategori
-        .as_deref()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let kat = filter.kategori_any.as_ref().and_then(|list| {
+        let cleaned: Vec<String> = list
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    });
 
     let fak = filter
         .fakultas
@@ -3093,8 +3100,8 @@ pub async fn list_employees(
     let count_sql = r#"
         SELECT COUNT(*)
         FROM employees
-        WHERE ($1::text IS NULL OR LOWER(nama_lengkap) LIKE $1 OR LOWER(COALESCE(nidn, '')) LIKE $1 OR LOWER(fakultas) LIKE $1 OR LOWER(prodi) LIKE $1 OR LOWER(unit_kerja) LIKE $1 OR LOWER(jabatan_fungsional) LIKE $1 OR LOWER(jabatan_struktural) LIKE $1)
-          AND ($2::text IS NULL OR kategori::text = $2)
+        WHERE ($1::text IS NULL OR LOWER(nama_lengkap) LIKE $1 OR LOWER(COALESCE(nidn, '')) LIKE $1 OR LOWER(COALESCE(email, '')) LIKE $1 OR LOWER(fakultas) LIKE $1 OR LOWER(prodi) LIKE $1 OR LOWER(unit_kerja) LIKE $1 OR LOWER(jabatan_fungsional) LIKE $1 OR LOWER(jabatan_struktural) LIKE $1)
+          AND ($2::text[] IS NULL OR kategori::text = ANY($2))
           AND ($3::text IS NULL OR LOWER(fakultas) = LOWER($3))
           AND ($4::text IS NULL OR LOWER(prodi) = LOWER($4))
           AND ($5::text IS NULL OR LOWER(unit_kerja) = LOWER($5))
@@ -3148,8 +3155,8 @@ pub async fn list_employees(
                is_active, nidn_pinjam, perlu_tinjauan, catatan_status,
                created_at, updated_at
         FROM employees
-        WHERE ($1::text IS NULL OR LOWER(nama_lengkap) LIKE $1 OR LOWER(COALESCE(nidn, '')) LIKE $1 OR LOWER(fakultas) LIKE $1 OR LOWER(prodi) LIKE $1 OR LOWER(unit_kerja) LIKE $1 OR LOWER(jabatan_fungsional) LIKE $1 OR LOWER(jabatan_struktural) LIKE $1)
-          AND ($2::text IS NULL OR kategori::text = $2)
+        WHERE ($1::text IS NULL OR LOWER(nama_lengkap) LIKE $1 OR LOWER(COALESCE(nidn, '')) LIKE $1 OR LOWER(COALESCE(email, '')) LIKE $1 OR LOWER(fakultas) LIKE $1 OR LOWER(prodi) LIKE $1 OR LOWER(unit_kerja) LIKE $1 OR LOWER(jabatan_fungsional) LIKE $1 OR LOWER(jabatan_struktural) LIKE $1)
+          AND ($2::text[] IS NULL OR kategori::text = ANY($2))
           AND ($3::text IS NULL OR LOWER(fakultas) = LOWER($3))
           AND ($4::text IS NULL OR LOWER(prodi) = LOWER($4))
           AND ($5::text IS NULL OR LOWER(unit_kerja) = LOWER($5))

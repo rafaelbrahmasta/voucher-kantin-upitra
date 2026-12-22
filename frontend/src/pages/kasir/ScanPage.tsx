@@ -18,7 +18,6 @@ import {
   Search,
   Upload,
   Save,
-  ArrowLeftRight,
   Phone,
   Clock3,
   ShieldCheck,
@@ -382,7 +381,6 @@ export default function ScanPage() {
   const [stallName, setStallName] = useState('')
   const [authLoading, setAuthLoading] = useState(true)
   const [voucherValidHours, setVoucherValidHours] = useState('10:00 – 16:00 WIB')
-  const [canSwitchStall, setCanSwitchStall] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
 
   // Status buka/tutup stan
@@ -521,7 +519,6 @@ export default function ScanPage() {
         const name = session.stall || session.displayName || 'Stan Kantin'
         setStallName(name)
         setIsOpen(session.isOpen !== false)
-        setCanSwitchStall(Boolean(session.canSwitchStall || session.masterPaired))
         localStorage.setItem(
           'upitra_kasir_session',
           JSON.stringify({
@@ -1320,16 +1317,6 @@ export default function ScanPage() {
     }
   }
 
-  // ── Ganti stan (hanya untuk perangkat Master Pairing) ───────────────
-  const handleSwitchStall = async () => {
-    try {
-      localStorage.removeItem('upitra_kasir_session')
-      await api.kasir.logout('stall')
-    } finally {
-      goToKasirLogin()
-    }
-  }
-
   // ── Logout kasir ────────────────────────────────────────────────────
   const handleLogout = async () => {
     try {
@@ -1373,18 +1360,6 @@ export default function ScanPage() {
       icon: Store,
       onSelect: () => setView('profile'),
     },
-    ...(canSwitchStall
-      ? [
-          {
-            id: 'act-switch-stall',
-            label: 'Ganti Stan Kantin',
-            group: 'Aksi Cepat',
-            subtitle: 'Kembali ke pemilih stan Master Pairing',
-            icon: ArrowLeftRight,
-            onSelect: () => void handleSwitchStall(),
-          },
-        ]
-      : []),
   ]
 
   const currentMonthWib = getCurrentMonthWib()
@@ -1470,7 +1445,7 @@ export default function ScanPage() {
 
       {/* ── Main content (padding bawah untuk nav tab besar) ── */}
       <main className="flex-1 p-4 pb-24 space-y-4 overflow-y-auto">
-        {/* Security & Operating Hours Banner */}
+        {/* Operating Hours Banner */}
         <Card padding="sm" className="flex items-center justify-between gap-2 text-[11px]">
           <div className="flex items-center gap-2 min-w-0">
             <span className="w-2 h-2 rounded-full bg-brand-emerald shrink-0"></span>
@@ -1478,7 +1453,6 @@ export default function ScanPage() {
               {voucherValidHours}
             </span>
           </div>
-          <Badge tone="emerald">HMAC-SHA256</Badge>
         </Card>
 
         {!isOpen && (
@@ -2495,16 +2469,6 @@ export default function ScanPage() {
                   </form>
                 </Card>
 
-                {canSwitchStall && (
-                  <button
-                    type="button"
-                    onClick={() => void handleSwitchStall()}
-                    className="w-full min-h-[42px] flex items-center justify-center gap-2 bg-surface hover:bg-blue-50 border border-line hover:border-brand-blue/40 rounded-xl py-2.5 text-xs font-semibold text-brand-blue transition-colors cursor-pointer"
-                  >
-                    <ArrowLeftRight className="w-4 h-4" />
-                    <span>Ganti stan kantin</span>
-                  </button>
-                )}
               </>
             ) : (
               <Card padding="sm" className="text-center py-8 text-xs text-ink-muted">

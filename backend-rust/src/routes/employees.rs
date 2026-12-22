@@ -39,6 +39,34 @@ fn validate_kategori(k: &str) -> Result<(), (StatusCode, Json<serde_json::Value>
     }
 }
 
+fn resolve_category_filter(
+    category: Option<&str>,
+    kategori: Option<&str>,
+) -> Result<Option<Vec<String>>, (StatusCode, Json<serde_json::Value>)> {
+    let cat = category.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(c) = cat {
+        return match c.to_ascii_lowercase().as_str() {
+            "dosen" => Ok(Some(vec![
+                "dosen_tetap".to_string(),
+                "dosen_tidak_tetap".to_string(),
+            ])),
+            "tendik" | "staf" => Ok(Some(vec!["tendik".to_string()])),
+            _ => Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "Kategori tidak valid. Pilihan yang diperbolehkan: dosen, tendik, atau staf.",
+            )),
+        };
+    }
+    let legacy = kategori.map(str::trim).filter(|s| !s.is_empty());
+    match legacy {
+        Some(k) => {
+            validate_kategori(k)?;
+            Ok(Some(vec![k.to_string()]))
+        }
+        None => Ok(None),
+    }
+}
+
 fn is_unique_violation(e: &sqlx::Error) -> bool {
     if let sqlx::Error::Database(db_err) = e {
         return db_err.code().as_deref() == Some("23505");
@@ -149,6 +177,8 @@ async fn extract_spreadsheet_upload(
 pub struct EmployeesListQuery {
     pub q: Option<String>,
     pub kategori: Option<String>,
+    pub category: Option<String>,
+    pub active_only: Option<bool>,
     pub fakultas: Option<String>,
     pub prodi: Option<String>,
     pub unit_kerja: Option<String>,
@@ -174,17 +204,26 @@ pub async fn handle_employees_list(
         }
     }
 
+    let category_filter = resolve_category_filter(query.category.as_deref(), query.kategori.as_deref())?;
+    let effective_is_active = query
+        .is_active
+        .or(if query.active_only.unwrap_or(true) {
+            Some(true)
+        } else {
+            None
+        });
+
     let page = query.page.unwrap_or(1).max(1);
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
 
     let filter = EmployeeFilter {
         q: query.q,
-        kategori: query.kategori,
+        kategori_any: category_filter,
         fakultas: query.fakultas,
         prodi: query.prodi,
         unit_kerja: query.unit_kerja,
         jabatan_fungsional: query.jabatan_fungsional,
-        is_active: query.is_active,
+        is_active: effective_is_active,
         perlu_tinjauan: query.perlu_tinjauan,
         nidn_pinjam: query.nidn_pinjam,
         has_email: query.has_email,

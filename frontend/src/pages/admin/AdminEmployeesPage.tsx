@@ -12,7 +12,6 @@ import {
   FileDown,
   FileSpreadsheet,
   Filter,
-  IdCard,
   Loader2,
   Mail,
   Plus,
@@ -35,7 +34,7 @@ import {
   EmployeeSummaryResponse,
 } from '../../types/employees'
 
-type TabKey = '' | EmployeeCategory
+type TabKey = '' | 'dosen' | 'tendik' | 'staf'
 
 const KATEGORI_LABEL: Record<EmployeeCategory, string> = {
   dosen_tetap: 'Dosen Tetap',
@@ -48,15 +47,13 @@ export default function AdminEmployeesPage() {
 
   // URL-synced filters
   const qParam = searchParams.get('q') || ''
-  const kategoriParam = (searchParams.get('kategori') || '') as TabKey
+  const kategoriParam = (searchParams.get('category') || '') as TabKey
+  const showInactive = searchParams.get('include_inactive') === 'true'
   const fakultasParam = searchParams.get('fakultas') || ''
   const prodiParam = searchParams.get('prodi') || ''
   const unitKerjaParam = searchParams.get('unit_kerja') || ''
   const jabFungParam = searchParams.get('jabatan_fungsional') || ''
-  const isActiveParam = searchParams.get('is_active') || ''
   const hasEmailParam = searchParams.get('has_email') || ''
-  const perluTinjauanParam = searchParams.get('perlu_tinjauan') || ''
-  const nidnPinjamParam = searchParams.get('nidn_pinjam') || ''
   const sortByParam = searchParams.get('sort_by') || ''
   const sortDirParam = (searchParams.get('sort_dir') || 'asc').toLowerCase()
   const pageParam = Math.max(1, Number(searchParams.get('page') || '1') || 1)
@@ -133,15 +130,13 @@ export default function AdminEmployeesPage() {
       setError('')
       const res = await employeesApi.list({
         q: qParam || undefined,
-        kategori: kategoriParam || undefined,
+        category: kategoriParam || undefined,
+        active_only: showInactive ? 'false' : 'true',
         fakultas: fakultasParam || undefined,
         prodi: prodiParam || undefined,
         unit_kerja: unitKerjaParam || undefined,
         jabatan_fungsional: jabFungParam || undefined,
-        is_active: isActiveParam || undefined,
         has_email: hasEmailParam || undefined,
-        perlu_tinjauan: perluTinjauanParam || undefined,
-        nidn_pinjam: nidnPinjamParam || undefined,
         sort_by: sortByParam || undefined,
         sort_dir: sortByParam ? sortDirParam : undefined,
         page: pageParam,
@@ -158,14 +153,12 @@ export default function AdminEmployeesPage() {
   }, [
     qParam,
     kategoriParam,
+    showInactive,
     fakultasParam,
     prodiParam,
     unitKerjaParam,
     jabFungParam,
-    isActiveParam,
     hasEmailParam,
-    perluTinjauanParam,
-    nidnPinjamParam,
     sortByParam,
     sortDirParam,
     pageParam,
@@ -246,19 +239,17 @@ export default function AdminEmployeesPage() {
 
   const resetAllFilters = () => {
     setSearchDraft('')
-    setSearchParams(kategoriParam ? { kategori: kategoriParam } : {}, { replace: true })
+    setSearchParams(kategoriParam ? { category: kategoriParam } : {}, { replace: true })
   }
 
   const hasActiveFilters = Boolean(
     qParam ||
+      showInactive ||
       fakultasParam ||
       prodiParam ||
       unitKerjaParam ||
       jabFungParam ||
-      isActiveParam ||
-      hasEmailParam ||
-      perluTinjauanParam ||
-      nidnPinjamParam
+      hasEmailParam
   )
 
   const handleFakultasChange = (val: string) => {
@@ -284,8 +275,10 @@ export default function AdminEmployeesPage() {
     updateParams({ prodi: val })
   }
 
+  const isTendikCategory = kategoriParam === 'tendik' || kategoriParam === 'staf'
+
   const isTendikEmptyState =
-    kategoriParam === 'tendik' &&
+    isTendikCategory &&
     !loading &&
     employees.length === 0 &&
     !hasActiveFilters &&
@@ -365,7 +358,7 @@ export default function AdminEmployeesPage() {
       )}
 
       {/* KPI Stat Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <StatCard
           highlighted
           label="Total Pegawai"
@@ -389,16 +382,7 @@ export default function AdminEmployeesPage() {
           }
           icon={CheckCircle2}
           iconTone="emerald"
-          footerText={`${summary?.dosen_aktif ?? 0} dosen aktif · ${summary?.tendik_aktif ?? 0} tendik aktif`}
-        />
-        <StatCard
-          label="Pinjam NIDN"
-          value={summary?.nidn_pinjam ?? '—'}
-          unit="dosen"
-          icon={IdCard}
-          iconTone="indigo"
-          footerText="Sementara kategori DTT"
-          footerTo="/admin/pegawai?nidn_pinjam=true"
+          footerText={`${summary?.dosen_aktif ?? 0} dosen · ${summary?.tendik_aktif ?? 0} tendik`}
         />
       </div>
 
@@ -406,14 +390,10 @@ export default function AdminEmployeesPage() {
       <div className="flex flex-wrap items-center gap-2 border-b border-line pb-3">
         {(
           [
-            { key: '', label: 'Semua', count: summary?.total },
-            { key: 'dosen_tetap', label: 'Dosen Tetap', count: summary?.per_kategori.dosen_tetap },
-            {
-              key: 'dosen_tidak_tetap',
-              label: 'Dosen Tidak Tetap',
-              count: summary?.per_kategori.dosen_tidak_tetap,
-            },
-            { key: 'tendik', label: 'Tendik', count: summary?.per_kategori.tendik },
+            { key: '', label: 'Semua', count: summary?.aktif },
+            { key: 'dosen', label: 'Dosen', count: summary?.dosen_aktif },
+            { key: 'tendik', label: 'Tendik', count: summary?.tendik_aktif },
+            { key: 'staf', label: 'Staf', count: summary?.tendik_aktif },
           ] as Array<{ key: TabKey; label: string; count?: number }>
         ).map((tab) => {
           const active = kategoriParam === tab.key
@@ -421,7 +401,8 @@ export default function AdminEmployeesPage() {
             <button
               key={tab.key || 'all'}
               type="button"
-              onClick={() => updateParams({ kategori: tab.key || null })}
+              title={tab.key === 'staf' ? 'Data staf mengikuti kategori tenaga kependidikan (tendik)' : undefined}
+              onClick={() => updateParams({ category: tab.key || null })}
               className={`min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer border ${
                 active
                   ? 'bg-accent text-white border-accent shadow-card'
@@ -483,7 +464,7 @@ export default function AdminEmployeesPage() {
               type="text"
               value={searchDraft}
               onChange={(e) => setSearchDraft(e.target.value)}
-              placeholder="Cari nama, NIDN, prodi, unit..."
+              placeholder="Cari nama, NIDN/NIP, atau email..."
               className="w-full pl-9 pr-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-accent/20 focus:border-accent"
             />
           </div>
@@ -563,18 +544,6 @@ export default function AdminEmployeesPage() {
             })}
           </select>
 
-          {/* Status Aktif */}
-          <select
-            value={isActiveParam}
-            onChange={(e) => updateParams({ is_active: e.target.value || null })}
-            aria-label="Filter Status Aktif"
-            className="w-full px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-accent/20 focus:border-accent"
-          >
-            <option value="">Semua Status Aktif</option>
-            <option value="true">Aktif Saja</option>
-            <option value="false">Nonaktif Saja</option>
-          </select>
-
           {/* Status Email */}
           <select
             value={hasEmailParam}
@@ -587,29 +556,18 @@ export default function AdminEmployeesPage() {
             <option value="false">Email Belum Ada</option>
           </select>
 
-          {/* Quick checkbox toggles */}
-          <div className="flex items-center gap-3 px-3 py-2 rounded-xl border border-line bg-subtle/50">
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-ink cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={perluTinjauanParam === 'true'}
-                onChange={(e) =>
-                  updateParams({ perlu_tinjauan: e.target.checked ? 'true' : null })
-                }
-                className="rounded border-line text-amber-500 focus:ring-amber-500"
-              />
-              <span>Perlu tinjauan</span>
-            </label>
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-ink cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={nidnPinjamParam === 'true'}
-                onChange={(e) => updateParams({ nidn_pinjam: e.target.checked ? 'true' : null })}
-                className="rounded border-line text-indigo-600 focus:ring-indigo-500"
-              />
-              <span>Pinjam NIDN</span>
-            </label>
-          </div>
+          {/* Toggle data nonaktif */}
+          <label className="flex items-center gap-2 px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs font-medium text-ink cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={showInactive}
+              onChange={(e) =>
+                updateParams({ include_inactive: e.target.checked ? 'true' : null })
+              }
+              className="rounded border-line text-accent focus:ring-accent"
+            />
+            <span>Tampilkan nonaktif</span>
+          </label>
         </div>
       </Card>
 
@@ -694,12 +652,12 @@ export default function AdminEmployeesPage() {
                     <button
                       type="button"
                       onClick={() =>
-                        handleSort(kategoriParam === 'tendik' ? 'unit_kerja' : 'fakultas')
+                        handleSort(isTendikCategory ? 'unit_kerja' : 'fakultas')
                       }
                       className="inline-flex items-center gap-1.5 hover:text-ink cursor-pointer uppercase"
                     >
                       <span>Unit / Fakultas &amp; Prodi</span>
-                      {renderSortIcon(kategoriParam === 'tendik' ? 'unit_kerja' : 'fakultas')}
+                      {renderSortIcon(isTendikCategory ? 'unit_kerja' : 'fakultas')}
                     </button>
                   </th>
                   <th className="py-3.5 px-3">
@@ -791,7 +749,6 @@ export default function AdminEmployeesPage() {
                           >
                             {KATEGORI_LABEL[emp.kategori] || emp.kategori}
                           </Badge>
-                          {emp.nidn_pinjam && <Badge tone="indigo">Pinjam NIDN</Badge>}
                         </div>
                       </td>
 
@@ -826,24 +783,9 @@ export default function AdminEmployeesPage() {
                       </td>
 
                       <td className="py-3 px-3">
-                        <div className="flex flex-col items-start gap-1">
-                          <Badge tone={emp.is_active ? 'emerald' : 'rose'} dot>
-                            {emp.is_active ? 'Aktif' : 'Nonaktif'}
-                          </Badge>
-                          {emp.perlu_tinjauan && (
-                            <Badge tone="amber" title={emp.catatan_status || 'Perlu tinjauan admin'}>
-                              Perlu tinjauan
-                            </Badge>
-                          )}
-                          {emp.catatan_status && (
-                            <span
-                              title={emp.catatan_status}
-                              className="text-[10px] text-ink-muted truncate max-w-[180px]"
-                            >
-                              {emp.catatan_status}
-                            </span>
-                          )}
-                        </div>
+                        <Badge tone={emp.is_active ? 'emerald' : 'rose'} dot>
+                          {emp.is_active ? 'Aktif' : 'Nonaktif'}
+                        </Badge>
                       </td>
 
                       <td className="py-3 px-4 text-right">
@@ -995,7 +937,7 @@ export default function AdminEmployeesPage() {
           mode={editModal.mode}
           employee={editModal.employee}
           filters={filtersMeta}
-          defaultKategori={kategoriParam || 'tendik'}
+          defaultKategori={kategoriParam === 'dosen' ? 'dosen_tetap' : 'tendik'}
           onClose={() => setEditModal({ open: false, mode: 'edit', employee: null })}
           onSaved={(_, msg) => {
             setEditModal({ open: false, mode: 'edit', employee: null })

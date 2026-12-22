@@ -305,7 +305,7 @@ export function EmployeeImportModal({ onClose, onImported }: EmployeeImportModal
               {reportData.report.vokasi_records.length > 0 && (
                 <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs space-y-1">
                   <div className="font-bold text-amber-900">
-                    Pegawai Fakultas Vokasi (Ditandai Perlu Tinjauan):
+                    Pegawai Fakultas Vokasi:
                   </div>
                   {reportData.report.vokasi_records.map((v, idx) => (
                     <div key={idx} className="text-amber-800">

@@ -438,7 +438,7 @@ export default function AdminAccountsPage() {
                   className="w-full min-h-[40px] px-3 rounded-xl border border-line bg-subtle text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20"
                 />
                 <p className="text-[11px] text-muted mt-1">
-                  Disimpan dengan hash aman Argon2id (tidak pernah disimpan plaintext).
+                  Disimpan dengan aman (tidak pernah disimpan plaintext).
                 </p>
               </div>
 
