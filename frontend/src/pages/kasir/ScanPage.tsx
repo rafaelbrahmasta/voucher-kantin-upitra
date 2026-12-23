@@ -25,6 +25,11 @@ import {
 } from 'lucide-react'
 import { api, ApiError } from '../../services/api'
 import {
+  ALLOWED_IMAGE_TYPES,
+  MAX_IMAGE_SIZE_BYTES,
+  compressImageFile,
+} from '../../services/imageCompression'
+import {
   ScanResult,
   TenantHistoryData,
   PayoutPending,
@@ -39,8 +44,6 @@ type View = 'scan' | 'history' | 'payout' | 'profile'
 type ScanAlert =
   | { kind: 'rejected'; result: ScanResult }
   | { kind: 'network' }
-const MAX_IMAGE_SIZE_BYTES = 1_048_576
-
 const NAMA_BULAN_ID = [
   'Januari',
   'Februari',
@@ -1273,17 +1276,10 @@ export default function ScanPage() {
     }
   }
 
-  // ── Unggah logo / foto sampul stan (validasi <= 1 MB) ───────────────
+  // ── Unggah logo / foto sampul stan (validasi <= 5 MB + auto-compress) ──
   const handleImageUpload = async (kind: 'logo' | 'cover', file: File | null) => {
     if (!file) return
-    if (file.size > MAX_IMAGE_SIZE_BYTES) {
-      setProfileMessage({
-        tone: 'err',
-        text: `Ukuran file terlalu besar (${Math.round(file.size / 1024)} KB). Maksimal 1 MB.`,
-      })
-      return
-    }
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+    if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
       setProfileMessage({
         tone: 'err',
         text: 'Format gambar harus PNG, JPG, atau WebP.',
@@ -1291,14 +1287,28 @@ export default function ScanPage() {
       return
     }
 
-    const previewUrl = URL.createObjectURL(file)
-    if (kind === 'logo') setLogoPreview(previewUrl)
-    else setCoverPreview(previewUrl)
-
     setUploadingKind(kind)
     setProfileMessage(null)
     try {
-      await api.kasir.uploadProfileImage(kind, file)
+      let uploadFile = file
+      try {
+        uploadFile = await compressImageFile(file)
+      } catch {
+        uploadFile = file
+      }
+      if (uploadFile.size > MAX_IMAGE_SIZE_BYTES) {
+        setProfileMessage({
+          tone: 'err',
+          text: 'Ukuran file terlalu besar. Maksimal 5 MB.',
+        })
+        return
+      }
+
+      const previewUrl = URL.createObjectURL(uploadFile)
+      if (kind === 'logo') setLogoPreview(previewUrl)
+      else setCoverPreview(previewUrl)
+
+      await api.kasir.uploadProfileImage(kind, uploadFile)
       setMediaVersion(Date.now())
       await fetchProfile()
       setProfileMessage({
@@ -2275,7 +2285,7 @@ export default function ScanPage() {
                           </div>
                         )}
                         <label
-                          title="Unggah logo stan (maks 1 MB)"
+                          title="Unggah logo stan (maks 5 MB)"
                           className="absolute -right-1 -bottom-1 w-7 h-7 rounded-full bg-brand-blue text-white flex items-center justify-center shadow cursor-pointer hover:bg-brand-blue-hover"
                         >
                           {uploadingKind === 'logo' ? (
@@ -2452,7 +2462,7 @@ export default function ScanPage() {
                       </div>
                     </div>
                     <p className="text-[10px] text-ink-muted">
-                      Foto logo/sampul berformat PNG, JPG, atau WebP maksimal 1 MB. Mengubah rekening akan memerlukan verifikasi Biro Keuangan.
+                      Foto logo/sampul berformat PNG, JPG, atau WebP maksimal 5 MB dan otomatis dikompres sebelum diunggah. Mengubah rekening akan memerlukan verifikasi Biro Keuangan.
                     </p>
                     <button
                       type="submit"

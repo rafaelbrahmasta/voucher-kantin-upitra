@@ -13710,3 +13710,204 @@ async fn test_finance_payout_reset_timer_rules() -> Result<(), Box<dyn std::erro
 
     Ok(())
 }
+
+fn multipart_profile_image_body(kind: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    const BOUNDARY: &str = "----VKProfileImageBoundary";
+    let mut body = Vec::with_capacity(bytes.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\n{k}\r\n--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"logo.png\"\r\nContent-Type: image/png\r\n\r\n",
+            b = BOUNDARY,
+            k = kind
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{b}--\r\n", b = BOUNDARY).as_bytes());
+    (
+        format!("multipart/form-data; boundary={}", BOUNDARY),
+        body,
+    )
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_profile_image_upload_accepts_5mb_limit_between_1mb_and_5mb(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use tower::ServiceExt;
+    use voucher_kantin_backend::routes::scan;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'Stan Media', 'Pemilik Media', 'BRI', '11223344', true) RETURNING id",
+    )
+    .bind(format!("Kantin Media {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let actor_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, tenant_id, username, password_hash, display_name, is_active) VALUES ('tenant'::user_role, $1, $2, 'x', 'Kasir Media', true) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(format!("kasir_media_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let state = test_app_state(pool.clone(), cfg.clone());
+    let app = Router::new()
+        .route(
+            "/api/scan/profile/image",
+            post(scan::handle_scan_profile_image_upload),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024))
+        .with_state(state);
+
+    let cookie = crypto::encode_tenant_session(
+        &cfg.qr_key,
+        &crypto::TenantSession {
+            tenant_id,
+            version: 1,
+        },
+        Utc::now().timestamp() + 3600,
+    );
+
+    // 3 MB (> limit lama 1 MB dan > default body Axum 2 MB) harus diterima.
+    let mut image = vec![0u8; 3 * 1024 * 1024];
+    image[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    let (content_type, body) = multipart_profile_image_body("logo", &image);
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/scan/profile/image")
+                .header(header::COOKIE, format!("tenant_sess={}", cookie))
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))?,
+        )
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await?)?;
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["sizeBytes"].as_u64(), Some(image.len() as u64));
+
+    let stored = db::get_tenant_media(&pool, tenant_id, "logo")
+        .await?
+        .expect("logo tersimpan");
+    assert_eq!(stored.0.len(), image.len());
+    assert_eq!(stored.1, "image/png");
+
+    let audit_cnt: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'TENANT_PROFILE_MEDIA_UPDATE' AND user_id = $1 AND detail->>'tenant_id' = $2",
+    )
+    .bind(actor_id)
+    .bind(tenant_id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audit_cnt, 1);
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        .bind(actor_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(actor_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_profile_image_upload_rejects_over_5mb(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use tower::ServiceExt;
+    use voucher_kantin_backend::routes::scan;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'Stan Media Besar', 'Pemilik Media', 'BRI', '11223344', true) RETURNING id",
+    )
+    .bind(format!("Kantin Media Besar {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let actor_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, tenant_id, username, password_hash, display_name, is_active) VALUES ('tenant'::user_role, $1, $2, 'x', 'Kasir Media Besar', true) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(format!("kasir_media_besar_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let state = test_app_state(pool.clone(), cfg.clone());
+    let app = Router::new()
+        .route(
+            "/api/scan/profile/image",
+            post(scan::handle_scan_profile_image_upload),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024))
+        .with_state(state);
+
+    let cookie = crypto::encode_tenant_session(
+        &cfg.qr_key,
+        &crypto::TenantSession {
+            tenant_id,
+            version: 1,
+        },
+        Utc::now().timestamp() + 3600,
+    );
+
+    let mut image = vec![0u8; 5 * 1024 * 1024 + 1];
+    image[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    let (content_type, body) = multipart_profile_image_body("cover", &image);
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/scan/profile/image")
+                .header(header::COOKIE, format!("tenant_sess={}", cookie))
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))?,
+        )
+        .await?;
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await?)?;
+    assert_eq!(json["error"], "Ukuran file terlalu besar. Maksimal 5 MB.");
+
+    let stored = db::get_tenant_media(&pool, tenant_id, "cover").await?;
+    assert!(stored.is_none());
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        .bind(actor_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(actor_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}

@@ -33,7 +33,7 @@ CREATE INDEX IF NOT EXISTS master_devices_active_idx
     ON master_devices (last_seen_at DESC)
     WHERE revoked_at IS NULL;
 
--- 3. Kolom profil lengkap dan media (disimpan sebagai bytea, maks 1 MB/gambar) pada tabel tenants
+-- 3. Kolom profil lengkap dan media (disimpan sebagai bytea, maks 5 MB/gambar) pada tabel tenants
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS menu_category varchar(80) NOT NULL DEFAULT '';
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS open_hours varchar(60) NOT NULL DEFAULT '10:00 – 16:00 WIB';

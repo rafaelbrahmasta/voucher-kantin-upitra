@@ -2255,6 +2255,56 @@ pub async fn handle_finance_verify_bank(
     })))
 }
 
+/// POST /api/finance/tenants/:id/reject-bank — Biro Keuangan menolak perubahan rekening bank stan.
+pub async fn handle_finance_reject_bank(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(tenant_id): Path<i64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some((user_id, finance_name, _)) = finance_session_identity(&state, &jar) else {
+        return Err(unauthorized(
+            "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali.",
+        ));
+    };
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+
+    let tenant = crate::db::get_tenant(&state.pool, tenant_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| not_found("Stan kantin tidak ditemukan."))?;
+
+    let updated = crate::db::reject_tenant_bank_change(&state.pool, tenant_id)
+        .await
+        .map_err(internal_error)?;
+
+    if updated {
+        let _ = crate::db::write_audit_log(
+            &state.pool,
+            Some(user_id),
+            "TENANT_BANK_REJECTED",
+            None,
+            serde_json::json!({
+                "tenant_id": tenant_id,
+                "tenant_name": tenant.name,
+                "bank_name": tenant.bank_name,
+                "bank_account": tenant.bank_account,
+                "finance_name": finance_name,
+            }),
+            Some("Biro Keuangan menolak perubahan rekening bank stan"),
+            Some(&client_ip),
+        )
+        .await;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "rejected": true,
+    })))
+}
+
 /// Identitas pengguna Biro Keuangan/Admin dari cookie sesi yang sah.
 /// Mengembalikan (user_id, display_name, role).
 fn finance_session_identity(

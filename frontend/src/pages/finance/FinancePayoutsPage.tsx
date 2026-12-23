@@ -311,6 +311,24 @@ export default function FinancePayoutsPage() {
     }
   }
 
+  const handleRejectBank = async (tenantId: number, tenantName: string) => {
+    if (!window.confirm(`Tolak dan batalkan perubahan rekening bank stan "${tenantName}"?`)) return
+    try {
+      setVerifyingBankId(tenantId)
+      await api.finance.rejectBank(tenantId)
+      setSuccessToast(`Rekening "${tenantName}" telah ditolak`)
+      setTimeout(() => setSuccessToast(''), 3500)
+      await loadPayouts(date, true)
+      if (selectedTenantId === tenantId) {
+        await loadDetail(tenantId, date, { silent: true })
+      }
+    } catch (err: any) {
+      alert(err?.message || 'Gagal menolak rekening.')
+    } finally {
+      setVerifyingBankId(null)
+    }
+  }
+
   const handleCopySummary = () => {
     if (!breakdownData) return
     const lines = [

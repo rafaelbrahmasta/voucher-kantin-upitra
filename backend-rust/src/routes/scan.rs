@@ -14,7 +14,7 @@ use crate::models::{OrderLineIn, ScanResult, TenantCashierProfileInput, TenantHi
 use crate::AppState;
 const TENANT_COOKIE: &str = "tenant_sess";
 const DEVICE_COOKIE: &str = "device_sess";
-const MAX_PROFILE_IMAGE_BYTES: usize = 1_048_576; // 1 MB
+const MAX_PROFILE_IMAGE_BYTES: usize = 5 * 1024 * 1024; // 5 MB
 
 #[derive(Serialize)]
 pub struct ScanMeResponse {
@@ -1388,7 +1388,7 @@ fn detect_image_mime_by_magic_bytes(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// POST /api/scan/profile/image — unggah logo atau foto sampul stan (PNG/JPG/WebP, maks 1 MB).
+/// POST /api/scan/profile/image — unggah logo atau foto sampul stan (PNG/JPG/WebP, maks 5 MB).
 pub async fn handle_scan_profile_image_upload(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
@@ -1428,7 +1428,7 @@ pub async fn handle_scan_profile_image_upload(
                 return Err((
                     StatusCode::PAYLOAD_TOO_LARGE,
                     Json(serde_json::json!({
-                        "error": "Ukuran gambar melebihi batas maksimal 1 MB."
+                        "error": "Ukuran file terlalu besar. Maksimal 5 MB."
                     })),
                 ));
             }

@@ -1317,6 +1317,20 @@ pub async fn verify_tenant_bank_change(pool: &PgPool, tenant_id: i64) -> Result<
     Ok(res.rows_affected() > 0)
 }
 
+pub async fn reject_tenant_bank_change(pool: &PgPool, tenant_id: i64) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        r#"
+        UPDATE tenants
+        SET bank_change_pending = false, updated_at = now()
+        WHERE id = $1 AND bank_change_pending = true
+        "#,
+    )
+    .bind(tenant_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
 pub async fn delete_tenant(pool: &PgPool, id: i64) -> Result<(), String> {
     // Cek apakah tenant memiliki transaksi voucher
     let count: (i64,) =

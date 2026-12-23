@@ -461,6 +461,12 @@ export const api = {
         { method: 'POST' }
       ),
 
+    rejectBank: (tenantId: number) =>
+      request<{ ok: boolean; tenantId: number; rejected: boolean }>(
+        `/finance/tenants/${tenantId}/reject-bank`,
+        { method: 'POST' }
+      ),
+
     getTenantBreakdown: (params: {
       mode?: 'day' | 'week' | 'month' | 'range'
       tanggal?: string

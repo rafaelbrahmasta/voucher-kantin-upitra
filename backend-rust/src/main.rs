@@ -389,6 +389,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             post(routes::finance::handle_finance_verify_bank),
         )
         .route(
+            "/tenants/:id/reject-bank",
+            post(routes::finance::handle_finance_reject_bank),
+        )
+        .route(
             "/tenant-breakdown",
             get(routes::finance::handle_finance_tenant_breakdown),
         )
@@ -475,7 +479,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/api/scan/profile/image",
             post(routes::scan::handle_scan_profile_image_upload)
-                .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
+                .layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024)),
         )
         .route(
             "/api/scan/profile/open",
@@ -561,6 +565,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
             ),
         ))
+        .layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
