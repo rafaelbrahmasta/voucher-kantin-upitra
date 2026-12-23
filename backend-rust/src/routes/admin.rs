@@ -2908,12 +2908,12 @@ fn id_month_short(month: u32) -> &'static str {
     }
 }
 
-/// GET /api/admin/pending-count — ringkasan notifikasi untuk Admin IT.
+/// GET /api/admin/pending-count — ringkasan notifikasi & riwayat untuk Admin IT.
 pub async fn handle_admin_pending_count(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let (tenants_with_pending_bank, new_master_devices, new_tenants_today) =
-        crate::db::get_admin_pending_counts(&state.pool)
+    let (tenants_with_pending_bank, new_master_devices, new_tenants_today, items) =
+        crate::db::get_admin_notifications(&state.pool)
             .await
             .map_err(|e| db_err_internal("Gagal memuat notifikasi admin", e))?;
 
@@ -2921,7 +2921,42 @@ pub async fn handle_admin_pending_count(
         "tenants_with_pending_bank": tenants_with_pending_bank,
         "new_master_devices": new_master_devices,
         "new_tenants_today": new_tenants_today,
+        "items": items,
     })))
+}
+
+#[derive(Deserialize)]
+pub struct NotificationAckRequest {
+    #[serde(rename = "notifType", alias = "notif_type")]
+    pub notif_type: String,
+    #[serde(rename = "refId", alias = "ref_id", default)]
+    pub ref_id: String,
+}
+
+/// POST /api/admin/notifications/ack — tandai notifikasi Admin IT sudah dibaca (tanpa menghapus riwayat).
+pub async fn handle_admin_notifications_ack(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<NotificationAckRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let notif_type = payload.notif_type.trim();
+    if !matches!(notif_type, "new_device" | "pending_bank" | "new_tenant") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Tipe notifikasi tidak valid." })),
+        ));
+    }
+    let ref_id = payload.ref_id.trim();
+    if ref_id.is_empty() || ref_id.len() > 128 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "refId notifikasi tidak valid." })),
+        ));
+    }
+    crate::db::ack_notification(&state.pool, "admin_it", notif_type, ref_id)
+        .await
+        .map_err(|e| db_err_internal("Gagal menandai notifikasi admin", e))?;
+
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// GET /api/admin/dashboard/stats?tanggal=YYYY-MM-DD

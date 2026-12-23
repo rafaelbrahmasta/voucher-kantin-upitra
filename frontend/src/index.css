@@ -62,3 +62,23 @@
 .animate-laser {
   animation: laserSweep 2s ease-in-out infinite;
 }
+
+/* Animasi fade-in + scale-up untuk overlay scan QR berhasil */
+@keyframes scanPopIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.75);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-scan-pop {
+  animation: scanPopIn 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
+}

@@ -14271,3 +14271,333 @@ async fn test_admin_pending_count_increments_for_today_items(
 
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_notification_ack_excludes_unread_and_keeps_history(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use tower::ServiceExt;
+    use voucher_kantin_backend::db;
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::routes::{admin, auth, scan};
+    use voucher_kantin_backend::AppState;
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    db::ensure_notification_ack_migrations(&pool).await?;
+    let uid = unique_id();
+
+    let admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin Ack', true) RETURNING id",
+    )
+    .bind(format!("adm_ack_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, owner_name, is_active, bank_change_pending, bank_changed_at, bank_change_rejected_at) VALUES ($1, 'Owner Ack', true, true, now(), now()) RETURNING id",
+    )
+    .bind(format!("Stan Ack {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let dev_hash = format!("ack-device-{}", uid).into_bytes();
+    let device_id: i64 = sqlx::query_scalar(
+        "INSERT INTO master_devices (device_token_hash, label, approved_at, revoked_at) VALUES ($1, 'HP Uji Ack', now(), NULL) RETURNING id",
+    )
+    .bind(&dev_hash)
+    .fetch_one(&pool)
+    .await?;
+
+    let other_tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, owner_name, is_active) VALUES ($1, 'Other', true) RETURNING id",
+    )
+    .bind(format!("Stan Lain {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_short_code: RateLimiter::new(10, 60),
+        rate_limiter_pair: RateLimiter::new(8, 60),
+        rate_limiter_login: RateLimiter::new(5, 60),
+    });
+
+    let app = Router::new()
+        .nest(
+            "/api/admin",
+            Router::new()
+                .route("/pending-count", get(admin::handle_admin_pending_count))
+                .route("/notifications/ack", post(admin::handle_admin_notifications_ack))
+                .route_layer(from_fn_with_state(state.clone(), auth::admin_auth_middleware)),
+        )
+        .route("/api/scan/pending-count", get(scan::handle_scan_pending_count))
+        .route("/api/scan/notifications/ack", post(scan::handle_scan_notifications_ack))
+        .with_state(state);
+
+    let admin_tok = crypto::encode_admin_session(
+        &cfg.qr_key,
+        &crypto::AdminSession {
+            user_id: admin_id,
+            role: "admin".to_string(),
+            display_name: "Admin Ack".to_string(),
+            session_version: 1,
+        },
+        Utc::now().timestamp() + 900,
+    );
+
+    // Admin: sebelum ack perangkat baru -> unread mengandung device_id
+    let res_before = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/admin/pending-count")
+                .header(header::COOKIE, format!("admin_sess={}", admin_tok))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(res_before.status(), StatusCode::OK);
+    let body_before: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(res_before.into_body(), usize::MAX).await?)?;
+    let before_devs = body_before["new_master_devices"].as_i64().unwrap();
+    assert!(before_devs >= 1);
+
+    // Admin: ack perangkat baru (idempoten 2x)
+    let dev_ref = device_id.to_string();
+    for _ in 0..2 {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/admin/notifications/ack")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("admin_sess={}", admin_tok))
+                    .body(Body::from(
+                        serde_json::json!({ "notifType": "new_device", "refId": dev_ref }).to_string(),
+                    ))?,
+            )
+            .await?;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    assert!(db::is_acknowledged(&pool, "admin_it", "new_device", &dev_ref).await?);
+
+    // Admin: setelah ack -> count berkurang 1, item TETAP ada dengan acked=true
+    let res_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/admin/pending-count")
+                .header(header::COOKIE, format!("admin_sess={}", admin_tok))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let body_after: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(res_after.into_body(), usize::MAX).await?)?;
+    assert_eq!(body_after["new_master_devices"].as_i64().unwrap(), before_devs - 1);
+    let dev_item = body_after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["notifType"] == "new_device" && i["refId"] == dev_ref)
+        .expect("item perangkat baru harus tetap tampil di riwayat");
+    assert_eq!(dev_item["acked"].as_bool(), Some(true));
+
+    // Kasir: tidak boleh ack bank_rejected milik stan lain (403)
+    let tenant_tok = crypto::encode_tenant_session(
+        &cfg.qr_key,
+        &crypto::TenantSession {
+            tenant_id,
+            version: 1,
+        },
+        Utc::now().timestamp() + 900,
+    );
+    let r_forbid = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/scan/notifications/ack")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("tenant_sess={}", tenant_tok))
+                .body(Body::from(
+                    serde_json::json!({
+                        "notifType": "bank_rejected",
+                        "refId": format!("{}:12345", other_tenant_id),
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(r_forbid.status(), StatusCode::FORBIDDEN);
+
+    // Kasir: ack bank_rejected milik sendiri -> unread jadi 0, riwayat tetap ada dengan acked=true
+    let r_k_before = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan/pending-count")
+                .header(header::COOKIE, format!("tenant_sess={}", tenant_tok))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let kb: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(r_k_before.into_body(), usize::MAX).await?)?;
+    assert_eq!(kb["bank_change_rejected"].as_i64(), Some(1));
+    let bank_ref = kb["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["notifType"] == "bank_rejected")
+        .unwrap()["refId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let r_k_ack = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/scan/notifications/ack")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("tenant_sess={}", tenant_tok))
+                .body(Body::from(
+                    serde_json::json!({ "notifType": "bank_rejected", "refId": bank_ref }).to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(r_k_ack.status(), StatusCode::OK);
+
+    let r_k_after = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan/pending-count")
+                .header(header::COOKIE, format!("tenant_sess={}", tenant_tok))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let ka: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(r_k_after.into_body(), usize::MAX).await?)?;
+    assert_eq!(ka["bank_change_rejected"].as_i64(), Some(0));
+    let bank_item = ka["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["notifType"] == "bank_rejected" && i["refId"] == bank_ref)
+        .expect("item bank_rejected harus tetap tampil di riwayat");
+    assert_eq!(bank_item["acked"].as_bool(), Some(true));
+
+    let _ = sqlx::query("DELETE FROM notification_ack WHERE ref_id IN ($1, $2)")
+        .bind(&dev_ref)
+        .bind(&bank_ref)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM master_devices WHERE id = $1").bind(device_id).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id IN ($1, $2)")
+        .bind(tenant_id)
+        .bind(other_tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1").bind(admin_id).execute(&pool).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_finance_pending_count_splits_pending_and_expired(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::routing::get;
+    use voucher_kantin_backend::routes::finance;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let state = test_app_state(pool.clone(), cfg);
+    let app = axum::Router::new()
+        .route(
+            "/api/finance/pending-count",
+            get(finance::handle_finance_pending_count),
+        )
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::new();
+
+    let before: serde_json::Value = client
+        .get(format!("http://{}/api/finance/pending-count", addr))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let b_bank = before["tenants_with_pending_bank"].as_i64().unwrap_or(-1);
+    let b_pending = before["payouts_pending"].as_i64().unwrap_or(-1);
+    let b_expired = before["payouts_expired_pending"].as_i64().unwrap_or(-1);
+    assert!(b_bank >= 0 && b_pending >= 0 && b_expired >= 0);
+
+    let fin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Fin Pending Test', true) RETURNING id",
+    )
+    .bind(format!("fin_pc_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let t1: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, owner_name, is_active, bank_change_pending) VALUES ($1, 'O1', true, true) RETURNING id",
+    )
+    .bind(format!("Stan Fin Fresh {}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let t2: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, owner_name, is_active, bank_change_pending) VALUES ($1, 'O2', true, false) RETURNING id",
+    )
+    .bind(format!("Stan Fin Expired {}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let p_fresh: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (tenant_id, amount, status, created_by, created_at) VALUES ($1, 10000, 'pending'::payout_status, $2, now()) RETURNING id",
+    )
+    .bind(t1)
+    .bind(fin_id)
+    .fetch_one(&pool)
+    .await?;
+    let p_exp: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (tenant_id, amount, status, created_by, created_at) VALUES ($1, 15000, 'pending'::payout_status, $2, now() - interval '20 minutes') RETURNING id",
+    )
+    .bind(t2)
+    .bind(fin_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let after: serde_json::Value = client
+        .get(format!("http://{}/api/finance/pending-count", addr))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(after["tenants_with_pending_bank"].as_i64().unwrap(), b_bank + 1);
+    assert_eq!(after["payouts_pending"].as_i64().unwrap(), b_pending + 1);
+    assert_eq!(after["payouts_expired_pending"].as_i64().unwrap(), b_expired + 1);
+
+    srv.abort();
+    let _ = sqlx::query("DELETE FROM payouts WHERE id IN ($1, $2)")
+        .bind(p_fresh)
+        .bind(p_exp)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id IN ($1, $2)")
+        .bind(t1)
+        .bind(t2)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1").bind(fin_id).execute(&pool).await;
+    Ok(())
+}

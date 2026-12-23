@@ -195,6 +195,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             get(routes::admin::handle_admin_pending_count),
         )
         .route(
+            "/notifications/ack",
+            post(routes::admin::handle_admin_notifications_ack),
+        )
+        .route(
             "/dashboard/stats",
             get(routes::admin::handle_admin_dashboard_stats),
         )
@@ -354,6 +358,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
     let finance_routes = Router::new()
         .route("/summary", get(routes::finance::handle_finance_summary))
         .route(
+            "/pending-count",
+            get(routes::finance::handle_finance_pending_count),
+        )
+        .route(
             "/dashboard/stats",
             get(routes::finance::handle_finance_dashboard_stats),
         )
@@ -474,6 +482,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/api/scan/pending-count/ack-bank-reject",
             post(routes::scan::handle_scan_ack_bank_reject),
+        )
+        .route(
+            "/api/scan/notifications/ack",
+            post(routes::scan::handle_scan_notifications_ack),
         )
         .route("/api/scan/pair", post(routes::scan::handle_scan_pair))
         .route(

@@ -1294,7 +1294,7 @@ export default function FinancePayoutsPage() {
                 <th className="py-3.5 px-4">Rekening Tujuan Pencairan</th>
                 <th className="py-3.5 px-4 text-center">Voucher Sah</th>
                 <th className="py-3.5 px-4 text-right">Nominal Pencairan</th>
-                <th className="py-3.5 px-4 text-right min-w-[210px] whitespace-nowrap">Status Kas</th>
+                <th className="py-3.5 px-4 text-right min-w-[220px] whitespace-nowrap">Status Kas</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
@@ -1398,7 +1398,7 @@ export default function FinancePayoutsPage() {
                         </span>
                       </td>
 
-                      <td className="py-4 px-4 text-right align-top min-w-[210px] whitespace-nowrap">
+                      <td className="py-4 px-4 text-right align-top min-w-[220px]">
                         {item.bankChangePending && (
                           <div className="flex items-center justify-end gap-2 mb-1.5">
                             <button
@@ -1501,14 +1501,14 @@ export default function FinancePayoutsPage() {
                           </div>
                         ) : null}
                         {item.amount === 0 ? (
-                          <span className="text-ink-muted italic text-[11px]">Nihil</span>
+                          <div className="text-center"><span className="text-gray-400 italic text-[11px]">Nihil</span></div>
                         ) : payoutStatus === 'transferred' ? (
                           <div className="flex flex-col items-end gap-2">
-                            <div className="flex items-center justify-end gap-2.5">
+                            <div className="flex flex-col items-end gap-1.5">
                               <StatusPill label="Kas dicairkan" variant="good" icon={CheckCircle2} />
                               {item.receiptNo && (
                                 <span className="text-[11px] font-mono text-ink-muted">
-                                  {item.receiptNo}
+                                  Kwitansi: {item.receiptNo}
                                 </span>
                               )}
                             </div>
@@ -1521,7 +1521,7 @@ export default function FinancePayoutsPage() {
                                 }}
                                 disabled={downloadingId === item.payoutId}
                                 title="Unduh kuitansi PDF pencairan"
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-accent hover:bg-accent-hover text-white font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                                className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-accent hover:bg-accent-hover text-white font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                               >
                                 <Download className="w-3.5 h-3.5" strokeWidth={1.5} />
                                 <span>
@@ -1545,7 +1545,7 @@ export default function FinancePayoutsPage() {
                                 </span>
                               </>
                             ) : (
-                              <div className="flex items-center justify-end gap-2.5">
+                              <div className="flex flex-col items-end gap-1.5">
                                 <StatusPill
                                   label="Menunggu konfirmasi"
                                   variant="cyan"
@@ -1553,7 +1553,7 @@ export default function FinancePayoutsPage() {
                                 />
                                 {item.receiptNo && (
                                   <span className="text-[11px] font-mono text-ink-muted">
-                                    {item.receiptNo}
+                                    Kwitansi: {item.receiptNo}
                                   </span>
                                 )}
                               </div>

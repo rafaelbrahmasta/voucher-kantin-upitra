@@ -241,7 +241,32 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     ensure_manual_approval_migrations(pool).await?;
     ensure_payout_confirmation_migrations(pool).await?;
     ensure_bank_change_rejection_migration(pool).await?;
+    ensure_notification_ack_migrations(pool).await?;
 
+    Ok(())
+}
+
+/// 0014: tabel status acknowledge notifikasi (Admin IT & Kasir).
+pub async fn ensure_notification_ack_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS notification_ack (
+            id         SERIAL PRIMARY KEY,
+            role       TEXT NOT NULL,
+            notif_type TEXT NOT NULL,
+            ref_id     TEXT NOT NULL DEFAULT '',
+            acked_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+            UNIQUE(role, notif_type, ref_id)
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS notification_ack_lookup_idx ON notification_ack (role, notif_type, ref_id);",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -1407,22 +1432,157 @@ pub async fn reject_tenant_bank_change(pool: &PgPool, tenant_id: i64) -> Result<
     Ok(res.rows_affected() > 0)
 }
 
-/// Ringkasan notifikasi untuk kasir: payout pending menunggu konfirmasi & rekening ditolak.
+/// Item notifikasi (belum dibaca maupun sudah di-ack) untuk popover Admin IT & Kasir.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NotificationItem {
+    #[serde(rename = "notifType")]
+    pub notif_type: String,
+    #[serde(rename = "refId")]
+    pub ref_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub acked: bool,
+    #[serde(rename = "ackedAt")]
+    pub acked_at: Option<String>,
+}
+
+/// Menandai notifikasi sebagai sudah dibaca/di-ack (idempoten).
+pub async fn ack_notification(
+    pool: &PgPool,
+    role: &str,
+    notif_type: &str,
+    ref_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        INSERT INTO notification_ack (role, notif_type, ref_id)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (role, notif_type, ref_id) DO NOTHING
+        "#,
+    )
+    .bind(role)
+    .bind(notif_type)
+    .bind(ref_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Cek apakah satu item notifikasi sudah pernah di-ack.
+pub async fn is_acknowledged(
+    pool: &PgPool,
+    role: &str,
+    notif_type: &str,
+    ref_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1 FROM notification_ack
+            WHERE role = $1 AND notif_type = $2 AND ref_id = $3
+        )
+        "#,
+    )
+    .bind(role)
+    .bind(notif_type)
+    .bind(ref_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Daftar notifikasi & jumlah belum dibaca untuk kasir (payout pending & rekening ditolak).
+pub async fn get_tenant_notifications(
+    pool: &PgPool,
+    tenant_id: i64,
+) -> Result<(i64, i64, Vec<NotificationItem>), sqlx::Error> {
+    let mut items = Vec::new();
+    let mut payouts_unread: i64 = 0;
+    let mut bank_rejected_unread: i64 = 0;
+
+    let payout_rows = sqlx::query(
+        r#"
+        SELECT p.id, p.amount, p.receipt_no, na.acked_at
+        FROM payouts p
+        LEFT JOIN notification_ack na
+          ON na.role = 'kasir'
+         AND na.notif_type = 'payout_pending'
+         AND na.ref_id = p.id::text
+        WHERE p.tenant_id = $1 AND p.status = 'pending'
+        ORDER BY (na.acked_at IS NOT NULL) ASC, p.created_at DESC, p.id DESC
+        "#,
+    )
+    .bind(tenant_id)
+    .fetch_all(pool)
+    .await?;
+
+    for r in payout_rows {
+        let pid: i64 = r.get("id");
+        let amount: i32 = r.get("amount");
+        let receipt_no: Option<String> = r.get("receipt_no");
+        let acked_at: Option<chrono::DateTime<chrono::Utc>> = r.get("acked_at");
+        let acked = acked_at.is_some();
+        if !acked {
+            payouts_unread += 1;
+        }
+        let sub = match receipt_no {
+            Some(ref rn) if !rn.trim().is_empty() => format!("Rp{} · {}", amount, rn),
+            _ => format!("Rp{} · menunggu konfirmasi", amount),
+        };
+        items.push(NotificationItem {
+            notif_type: "payout_pending".to_string(),
+            ref_id: pid.to_string(),
+            title: "Pencairan Menunggu Konfirmasi".to_string(),
+            subtitle: sub,
+            acked,
+            acked_at: acked_at.map(|t| t.to_rfc3339()),
+        });
+    }
+
+    let bank_rows = sqlx::query(
+        r#"
+        SELECT t.id, t.bank_change_rejected_at,
+               (t.id::text || ':' || EXTRACT(EPOCH FROM t.bank_change_rejected_at)::bigint::text) AS ref_key,
+               na.acked_at
+        FROM tenants t
+        LEFT JOIN notification_ack na
+          ON na.role = 'kasir'
+         AND na.notif_type = 'bank_rejected'
+         AND na.ref_id = (t.id::text || ':' || EXTRACT(EPOCH FROM t.bank_change_rejected_at)::bigint::text)
+        WHERE t.id = $1 AND t.bank_change_rejected_at IS NOT NULL
+        "#,
+    )
+    .bind(tenant_id)
+    .fetch_all(pool)
+    .await?;
+
+    for r in bank_rows {
+        let ref_key: String = r.get("ref_key");
+        let acked_at: Option<chrono::DateTime<chrono::Utc>> = r.get("acked_at");
+        let acked = acked_at.is_some();
+        if !acked {
+            bank_rejected_unread += 1;
+        }
+        items.push(NotificationItem {
+            notif_type: "bank_rejected".to_string(),
+            ref_id: ref_key,
+            title: "Perubahan Rekening Ditolak".to_string(),
+            subtitle: "Periksa rekening Anda di tab Profil".to_string(),
+            acked,
+            acked_at: acked_at.map(|t| t.to_rfc3339()),
+        });
+    }
+
+    items.sort_by_key(|it| it.acked);
+    Ok((payouts_unread, bank_rejected_unread, items))
+}
+
+/// Ringkasan notifikasi untuk kasir: payout pending menunggu konfirmasi & rekening ditolak (belum di-ack).
 pub async fn get_tenant_pending_counts(
     pool: &PgPool,
     tenant_id: i64,
 ) -> Result<(i64, i64), sqlx::Error> {
-    let row: (i64, i64) = sqlx::query_as(
-        r#"
-        SELECT
-            (SELECT count(*) FROM payouts WHERE tenant_id = $1 AND status = 'pending') AS payouts_awaiting_confirm,
-            (SELECT count(*) FROM tenants WHERE id = $1 AND bank_change_rejected_at IS NOT NULL) AS bank_change_rejected
-        "#,
-    )
-    .bind(tenant_id)
-    .fetch_one(pool)
-    .await?;
-    Ok(row)
+    let (p, b, _) = get_tenant_notifications(pool, tenant_id).await?;
+    Ok((p, b))
 }
 
 pub async fn ack_tenant_bank_rejection(pool: &PgPool, tenant_id: i64) -> Result<bool, sqlx::Error> {
@@ -1435,25 +1595,139 @@ pub async fn ack_tenant_bank_rejection(pool: &PgPool, tenant_id: i64) -> Result<
     Ok(res.rows_affected() > 0)
 }
 
-/// Ringkasan notifikasi untuk Admin IT: perubahan rekening pending, perangkat baru, stan baru hari ini (WIB).
-pub async fn get_admin_pending_counts(pool: &PgPool) -> Result<(i64, i64, i64), sqlx::Error> {
-    let row: (i64, i64, i64) = sqlx::query_as(
+/// Daftar notifikasi & jumlah belum dibaca untuk Admin IT (rekening pending, perangkat baru, stan baru hari ini WIB).
+pub async fn get_admin_notifications(
+    pool: &PgPool,
+) -> Result<(i64, i64, i64, Vec<NotificationItem>), sqlx::Error> {
+    let mut items = Vec::new();
+    let mut pending_bank_unread: i64 = 0;
+    let mut new_devices_unread: i64 = 0;
+    let mut new_tenants_unread: i64 = 0;
+
+    let bank_rows = sqlx::query(
+        r#"
+        SELECT t.id, t.name,
+               CASE
+                 WHEN t.bank_changed_at IS NOT NULL
+                   THEN t.id::text || ':' || EXTRACT(EPOCH FROM t.bank_changed_at)::bigint::text
+                 ELSE t.id::text
+               END AS ref_key,
+               na.acked_at
+        FROM tenants t
+        LEFT JOIN notification_ack na
+          ON na.role = 'admin_it'
+         AND na.notif_type = 'pending_bank'
+         AND na.ref_id = CASE
+                           WHEN t.bank_changed_at IS NOT NULL
+                             THEN t.id::text || ':' || EXTRACT(EPOCH FROM t.bank_changed_at)::bigint::text
+                           ELSE t.id::text
+                         END
+        WHERE t.bank_change_pending = true
+        ORDER BY (na.acked_at IS NOT NULL) ASC, t.bank_changed_at DESC NULLS LAST, t.id DESC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    for r in bank_rows {
+        let name: String = r.get("name");
+        let ref_key: String = r.get("ref_key");
+        let acked_at: Option<chrono::DateTime<chrono::Utc>> = r.get("acked_at");
+        let acked = acked_at.is_some();
+        if !acked {
+            pending_bank_unread += 1;
+        }
+        items.push(NotificationItem {
+            notif_type: "pending_bank".to_string(),
+            ref_id: ref_key,
+            title: format!("Ubah Rekening: {}", name),
+            subtitle: "Menunggu verifikasi Biro Keuangan".to_string(),
+            acked,
+            acked_at: acked_at.map(|t| t.to_rfc3339()),
+        });
+    }
+
+    let device_rows = sqlx::query(
         r#"
         WITH bounds AS (
             SELECT date_trunc('day', now() AT TIME ZONE 'Asia/Jakarta') AT TIME ZONE 'Asia/Jakarta' AS day_start
         )
-        SELECT
-            (SELECT count(*) FROM tenants WHERE bank_change_pending = true) AS tenants_with_pending_bank,
-            (SELECT count(*) FROM master_devices md, bounds
-             WHERE md.approved_at >= bounds.day_start
-               AND md.revoked_at IS NULL) AS new_master_devices,
-            (SELECT count(*) FROM tenants t, bounds
-             WHERE t.created_at >= bounds.day_start) AS new_tenants_today
+        SELECT md.id, COALESCE(NULLIF(trim(md.label), ''), 'Perangkat Kasir') AS label, na.acked_at
+        FROM master_devices md
+        JOIN bounds ON md.approved_at >= bounds.day_start
+        LEFT JOIN notification_ack na
+          ON na.role = 'admin_it'
+         AND na.notif_type = 'new_device'
+         AND na.ref_id = md.id::text
+        WHERE md.revoked_at IS NULL
+        ORDER BY (na.acked_at IS NOT NULL) ASC, md.approved_at DESC, md.id DESC
         "#,
     )
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await?;
-    Ok(row)
+
+    for r in device_rows {
+        let did: i64 = r.get("id");
+        let label: String = r.get("label");
+        let acked_at: Option<chrono::DateTime<chrono::Utc>> = r.get("acked_at");
+        let acked = acked_at.is_some();
+        if !acked {
+            new_devices_unread += 1;
+        }
+        items.push(NotificationItem {
+            notif_type: "new_device".to_string(),
+            ref_id: did.to_string(),
+            title: format!("Perangkat Baru: {}", label),
+            subtitle: "Terhubung via Master Pairing hari ini".to_string(),
+            acked,
+            acked_at: acked_at.map(|t| t.to_rfc3339()),
+        });
+    }
+
+    let tenant_rows = sqlx::query(
+        r#"
+        WITH bounds AS (
+            SELECT date_trunc('day', now() AT TIME ZONE 'Asia/Jakarta') AT TIME ZONE 'Asia/Jakarta' AS day_start
+        )
+        SELECT t.id, t.name, na.acked_at
+        FROM tenants t
+        JOIN bounds ON t.created_at >= bounds.day_start
+        LEFT JOIN notification_ack na
+          ON na.role = 'admin_it'
+         AND na.notif_type = 'new_tenant'
+         AND na.ref_id = t.id::text
+        ORDER BY (na.acked_at IS NOT NULL) ASC, t.created_at DESC, t.id DESC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    for r in tenant_rows {
+        let tid: i64 = r.get("id");
+        let name: String = r.get("name");
+        let acked_at: Option<chrono::DateTime<chrono::Utc>> = r.get("acked_at");
+        let acked = acked_at.is_some();
+        if !acked {
+            new_tenants_unread += 1;
+        }
+        items.push(NotificationItem {
+            notif_type: "new_tenant".to_string(),
+            ref_id: tid.to_string(),
+            title: format!("Stan Baru: {}", name),
+            subtitle: "Terdaftar hari ini".to_string(),
+            acked,
+            acked_at: acked_at.map(|t| t.to_rfc3339()),
+        });
+    }
+
+    items.sort_by_key(|it| it.acked);
+    Ok((pending_bank_unread, new_devices_unread, new_tenants_unread, items))
+}
+
+/// Ringkasan notifikasi untuk Admin IT (jumlah item yang belum di-ack).
+pub async fn get_admin_pending_counts(pool: &PgPool) -> Result<(i64, i64, i64), sqlx::Error> {
+    let (b, d, t, _) = get_admin_notifications(pool).await?;
+    Ok((b, d, t))
 }
 
 pub async fn delete_tenant(pool: &PgPool, id: i64) -> Result<(), String> {

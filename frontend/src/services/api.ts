@@ -29,6 +29,7 @@ import {
   FinanceLedgerResponse,
   AdminDashboardStats,
   FinanceDashboardStats,
+  NotificationItem,
   RevealedVoucherQr,
   PortalAccount,
 } from '../types'
@@ -99,7 +100,13 @@ export const api = {
         tenants_with_pending_bank: number
         new_master_devices: number
         new_tenants_today: number
+        items?: NotificationItem[]
       }>('/admin/pending-count'),
+    ackNotification: (notifType: string, refId: string) =>
+      request<{ ok: boolean }>('/admin/notifications/ack', {
+        method: 'POST',
+        body: JSON.stringify({ notifType, refId }),
+      }),
     getSummary: (tanggal?: string) =>
       request<AdminSummaryData>(`/admin/summary${tanggal ? `?tanggal=${tanggal}` : ''}`),
     getDashboardStats: (tanggal?: string) =>
@@ -414,6 +421,13 @@ export const api = {
         expiredPendingCount?: number
       }>(`/finance/payouts${tanggal ? `?tanggal=${tanggal}` : ''}`),
 
+    getPendingCount: () =>
+      request<{
+        tenants_with_pending_bank: number
+        payouts_pending: number
+        payouts_expired_pending: number
+      }>('/finance/pending-count'),
+
     downloadPayoutReceipt: async (payoutId: number): Promise<Blob> => {
       const path = `${API_BASE}/finance/payouts/${payoutId}/receipt.pdf`
       const res = await fetch(path, { method: 'GET', credentials: 'include' })
@@ -699,9 +713,16 @@ export const api = {
       }),
 
     getPendingCount: () =>
-      request<{ payouts_awaiting_confirm: number; bank_change_rejected: number }>(
-        '/scan/pending-count'
-      ),
+      request<{
+        payouts_awaiting_confirm: number
+        bank_change_rejected: number
+        items?: NotificationItem[]
+      }>('/scan/pending-count'),
+    ackNotification: (notifType: string, refId: string) =>
+      request<{ ok: boolean }>('/scan/notifications/ack', {
+        method: 'POST',
+        body: JSON.stringify({ notifType, refId }),
+      }),
     ackBankReject: () =>
       request<{ ok: boolean; acknowledged: boolean }>('/scan/pending-count/ack-bank-reject', {
         method: 'POST',

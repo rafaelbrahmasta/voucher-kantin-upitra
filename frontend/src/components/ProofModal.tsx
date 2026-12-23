@@ -1,5 +1,12 @@
 import { useEffect, useId, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
+import {
+  dataUriToBlobUrl,
+  detectMimeFromDataUri,
+  extensionFromMime,
+  isDataUri,
+  sanitizeFilePart,
+} from '../utils/dataUriToBlob'
 
 export interface ProofModalProps {
   isOpen: boolean
@@ -8,57 +15,6 @@ export interface ProofModalProps {
   proofMime?: string
   referenceNo?: string
   transferDate?: string
-}
-
-function detectMime(proofData: string, proofMime?: string): string {
-  if (proofMime && proofMime.trim()) return proofMime.trim().toLowerCase()
-  const match = proofData.match(/^data:([^;,]+)[;,]/i)
-  if (match?.[1]) return match[1].trim().toLowerCase()
-  return 'image/webp'
-}
-
-function extensionFromMime(mime: string): string {
-  if (mime.includes('png')) return 'png'
-  if (mime.includes('jpeg') || mime.includes('jpg')) return 'jpg'
-  if (mime.includes('gif')) return 'gif'
-  if (mime.includes('webp')) return 'webp'
-  return 'webp'
-}
-
-function sanitizeFilePart(raw?: string): string {
-  const cleaned = (raw || '')
-    .trim()
-    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '-')
-    .replace(/\s+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '')
-  return cleaned || 'unknown'
-}
-
-function dataUriToBlob(dataUri: string, fallbackMime: string): Blob | null {
-  try {
-    const commaIdx = dataUri.indexOf(',')
-    if (commaIdx === -1) return null
-    const header = dataUri.slice(0, commaIdx)
-    const payload = dataUri.slice(commaIdx + 1)
-    const mimeMatch = header.match(/^data:([^;,]+)/i)
-    const mime = mimeMatch?.[1]?.trim().toLowerCase() || fallbackMime
-
-    if (/;base64$/i.test(header)) {
-      const normalized = payload.replace(/\s+/g, '')
-      const binary = atob(normalized)
-      const bytes = new Uint8Array(binary.length)
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i)
-      }
-      return new Blob([bytes], { type: mime })
-    }
-
-    const decoded = decodeURIComponent(payload)
-    return new Blob([decoded], { type: mime })
-  } catch {
-    return null
-  }
 }
 
 export function ProofModal({
@@ -72,16 +28,14 @@ export function ProofModal({
   const titleId = useId()
   const [imgError, setImgError] = useState(false)
 
-  const resolvedMime = useMemo(
-    () => detectMime(proofData, proofMime),
-    [proofData, proofMime]
-  )
+  const resolvedMime = useMemo(() => {
+    if (proofMime && proofMime.trim()) return proofMime.trim().toLowerCase()
+    return detectMimeFromDataUri(proofData, 'image/webp')
+  }, [proofData, proofMime])
 
   const blobUrl = useMemo(() => {
-    if (!isOpen || !proofData || !proofData.startsWith('data:')) return null
-    const blob = dataUriToBlob(proofData, resolvedMime)
-    if (!blob) return null
-    return URL.createObjectURL(blob)
+    if (!isOpen || !proofData || !isDataUri(proofData)) return null
+    return dataUriToBlobUrl(proofData, resolvedMime)
   }, [isOpen, proofData, resolvedMime])
 
   useEffect(() => {

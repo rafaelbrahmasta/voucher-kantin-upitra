@@ -6,6 +6,7 @@ import {
   ReceiptText,
   Store,
   UserCog,
+  Bell,
 } from 'lucide-react'
 import { api } from '../../services/api'
 import { AUTH_EXPIRED_EVENT, resetSessionUnauthorized } from '../../services/authSession'
@@ -27,6 +28,12 @@ export default function FinanceLayout() {
   const [stalls, setStalls] = useState<Array<{ id: number; name: string; stall: string }>>([])
   const [pendingBankCount, setPendingBankCount] = useState(0)
   const [pendingExpiredCount, setPendingExpiredCount] = useState(0)
+  const [financePending, setFinancePending] = useState({
+    tenants_with_pending_bank: 0,
+    payouts_pending: 0,
+    payouts_expired_pending: 0,
+  })
+  const [notifOpen, setNotifOpen] = useState(false)
 
   useEffect(() => {
     const onUnauthorized = () => {
@@ -35,11 +42,17 @@ export default function FinanceLayout() {
     }
     const onPendingBank = (ev: Event) => {
       const detail = (ev as CustomEvent<{ count?: number }>).detail
-      if (typeof detail?.count === 'number') setPendingBankCount(detail.count)
+      if (typeof detail?.count === 'number') {
+        setPendingBankCount(detail.count)
+        setFinancePending((prev) => ({ ...prev, tenants_with_pending_bank: detail.count! }))
+      }
     }
     const onPendingExpired = (ev: Event) => {
       const detail = (ev as CustomEvent<{ count?: number }>).detail
-      if (typeof detail?.count === 'number') setPendingExpiredCount(detail.count)
+      if (typeof detail?.count === 'number') {
+        setPendingExpiredCount(detail.count)
+        setFinancePending((prev) => ({ ...prev, payouts_expired_pending: detail.count! }))
+      }
     }
     window.addEventListener(AUTH_EXPIRED_EVENT, onUnauthorized)
     window.addEventListener('finance-pending-bank', onPendingBank)
@@ -51,6 +64,41 @@ export default function FinanceLayout() {
       window.removeEventListener('finance-pending-expired', onPendingExpired)
     }
   }, [navigate])
+
+  useEffect(() => {
+    if (!session) return
+    let stopped = false
+    const run = () => {
+      if (stopped || document.hidden) return
+      api.finance
+        .getPendingCount()
+        .then((r) => {
+          if (stopped) return
+          const bank = Number(r.tenants_with_pending_bank || 0)
+          const pending = Number(r.payouts_pending || 0)
+          const expired = Number(r.payouts_expired_pending || 0)
+          setFinancePending({
+            tenants_with_pending_bank: bank,
+            payouts_pending: pending,
+            payouts_expired_pending: expired,
+          })
+          setPendingBankCount(bank)
+          setPendingExpiredCount(expired)
+        })
+        .catch(() => {})
+    }
+    run()
+    const intervalId = window.setInterval(run, 30000)
+    const handleVisibility = () => {
+      if (!document.hidden) run()
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+    return () => {
+      stopped = true
+      window.clearInterval(intervalId)
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
+  }, [session])
 
   const checkAuth = async () => {
     try {
@@ -228,11 +276,110 @@ export default function FinanceLayout() {
     .slice(0, 2)
     .toUpperCase()
 
+  const financePendingTotal =
+    financePending.tenants_with_pending_bank +
+    financePending.payouts_pending +
+    financePending.payouts_expired_pending
+
+  const financeBadgeClass =
+    financePending.tenants_with_pending_bank > 0
+      ? 'bg-red-500 text-white'
+      : financePending.payouts_expired_pending > 0
+        ? 'bg-amber-500 text-white'
+        : 'bg-yellow-400 text-yellow-950'
+
+  const goToFinancePayouts = () => {
+    setNotifOpen(false)
+    navigate('/finance/pencairan')
+  }
+
+  const financeNotificationBell = (
+    <div className="relative">
+      <button
+        type="button"
+        onClick={() => setNotifOpen((v) => !v)}
+        aria-label="Notifikasi Finance"
+        aria-expanded={notifOpen}
+        className="relative min-w-[38px] min-h-[38px] rounded-[10px] border border-line bg-surface hover:bg-frame-bg flex items-center justify-center text-ink transition-colors cursor-pointer"
+      >
+        <Bell className="w-4 h-4" strokeWidth={1.75} />
+        {financePendingTotal > 0 && (
+          <span
+            className={`absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold flex items-center justify-center ${financeBadgeClass}`}
+          >
+            {financePendingTotal}
+          </span>
+        )}
+      </button>
+      {notifOpen && (
+        <div className="absolute right-0 top-11 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-line bg-surface shadow-xl p-3 space-y-2 z-50">
+          <div className="flex items-center justify-between gap-2 pb-1 border-b border-line">
+            <div className="text-xs font-bold text-ink flex items-center gap-1.5">
+              <span>🔔 Notifikasi Finance</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNotifOpen(false)}
+              className="text-[11px] text-muted hover:text-ink cursor-pointer"
+            >
+              Tutup
+            </button>
+          </div>
+          {financePendingTotal === 0 ? (
+            <div className="text-[11px] text-ink-muted italic py-1.5">
+              Tidak ada notifikasi baru.
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {financePending.tenants_with_pending_bank > 0 && (
+                <button
+                  type="button"
+                  onClick={goToFinancePayouts}
+                  className="w-full text-left rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 px-3 py-2 text-[11px] text-red-900 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                >
+                  <span className="font-semibold">
+                    🔴 {financePending.tenants_with_pending_bank} Stan ubah rekening
+                  </span>
+                  <span className="shrink-0 font-bold text-red-800 whitespace-nowrap">Lihat →</span>
+                </button>
+              )}
+              {financePending.payouts_pending > 0 && (
+                <button
+                  type="button"
+                  onClick={goToFinancePayouts}
+                  className="w-full text-left rounded-xl border border-yellow-300 bg-yellow-50 hover:bg-yellow-100 px-3 py-2 text-[11px] text-yellow-900 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                >
+                  <span className="font-semibold">
+                    🟡 {financePending.payouts_pending} Pencairan menunggu
+                  </span>
+                  <span className="shrink-0 font-bold text-yellow-800 whitespace-nowrap">Lihat →</span>
+                </button>
+              )}
+              {financePending.payouts_expired_pending > 0 && (
+                <button
+                  type="button"
+                  onClick={goToFinancePayouts}
+                  className="w-full text-left rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 px-3 py-2 text-[11px] text-amber-900 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                >
+                  <span className="font-semibold">
+                    🟠 {financePending.payouts_expired_pending} Pencairan expired
+                  </span>
+                  <span className="shrink-0 font-bold text-amber-800 whitespace-nowrap">Lihat →</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+
   return (
     <AppShell
       theme="finance"
       systemSubtitle="Portal Biro Keuangan"
       topbarTitle={topbarTitle}
+      topbarActions={financeNotificationBell}
       navGroups={navGroups}
       userName={session?.displayName || 'Biro Keuangan'}
       userRole="Biro Keuangan"

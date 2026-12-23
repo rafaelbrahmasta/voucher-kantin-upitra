@@ -4109,6 +4109,35 @@ pub async fn handle_finance_account_delete(
     Ok(Json(serde_json::json!({ "ok": true, "account": account })))
 }
 
+/// GET /api/finance/pending-count — ringkasan notifikasi untuk header Biro Keuangan.
+pub async fn handle_finance_pending_count(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let row: (i64, i64, i64) = sqlx::query_as(
+        r#"
+        SELECT
+            (SELECT count(*) FROM tenants WHERE is_active AND bank_change_pending = true) AS tenants_with_pending_bank,
+            (SELECT count(*) FROM payouts WHERE status = 'pending' AND created_at > now() - interval '15 minutes') AS payouts_pending,
+            (SELECT count(*) FROM payouts WHERE status = 'pending' AND created_at <= now() - interval '15 minutes') AS payouts_expired_pending
+        "#,
+    )
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|e| {
+        tracing::error!("Gagal memuat pending-count finance: {}", e);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Gagal memuat ringkasan notifikasi." })),
+        )
+    })?;
+
+    Ok(Json(serde_json::json!({
+        "tenants_with_pending_bank": row.0,
+        "payouts_pending": row.1,
+        "payouts_expired_pending": row.2,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

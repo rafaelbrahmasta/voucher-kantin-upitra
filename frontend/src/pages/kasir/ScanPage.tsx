@@ -36,11 +36,13 @@ import {
   PayoutPending,
   PayoutHistoryResponse,
   TenantProfileData,
+  NotificationItem,
 } from '../../types'
 import { BrandLogo, Card, Badge } from '../../components/ui'
 import { CommandSearchModal, CommandSearchItem } from '../../components/ui/CommandSearchModal'
 import { Toast } from '../../components/Toast'
 import { ProofModal } from '../../components/ProofModal'
+import { dataUriToBlobUrl, isDataUri } from '../../utils/dataUriToBlob'
 
 // ─── Tipe tampilan utama ───────────────────────────────────────────────
 type View = 'scan' | 'history' | 'payout' | 'profile'
@@ -204,35 +206,83 @@ function SuccessNotification({
   result: ScanResult
   onDismiss: () => void
 }) {
+  const okRef = useRef<HTMLButtonElement>(null)
+  const titleId = React.useId()
+
+  useEffect(() => {
+    okRef.current?.focus()
+  }, [])
+
+  const displayTime = formatWibDateTime(result.at || new Date().toISOString())
+
   return createPortal(
     <div
-      role="status"
-      aria-live="polite"
-      aria-atomic="true"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
       data-theme="kasir"
-      className="fixed inset-x-0 top-0 z-[9998] flex justify-center p-3 font-system pointer-events-none"
-      style={{ paddingTop: 'max(0.75rem, env(safe-area-inset-top))' }}
+      style={{ position: 'fixed', inset: 0, zIndex: 9998, minHeight: '100dvh' }}
+      className="fixed inset-0 z-[9998] flex flex-col items-center justify-center bg-green-50/95 backdrop-blur-sm p-5 font-system"
     >
-      <button
-        type="button"
-        onClick={onDismiss}
-        aria-label="Tutup notifikasi voucher diterima"
-        className="pointer-events-auto w-full max-w-md flex items-start gap-3 rounded-2xl bg-[#059669] p-4 text-left text-white shadow-2xl ring-1 ring-black/15 cursor-pointer motion-safe:transition-transform motion-safe:active:scale-[0.99]"
-      >
-        <span className="w-11 h-11 shrink-0 rounded-full bg-white/20 flex items-center justify-center">
-          <CheckCircle2 className="w-7 h-7" strokeWidth={2.4} aria-hidden="true" />
-        </span>
-        <span className="flex-1 min-w-0">
-          <span className="block text-base font-extrabold leading-tight">Voucher diterima</span>
-          <span className="block text-sm font-bold truncate">
-            {result.staff || 'Pemilik voucher'}
-          </span>
-          <span className="block text-xs text-white/90 truncate">{result.unit || '-'}</span>
-        </span>
-        <span className="shrink-0 text-lg font-extrabold tabular-nums">
-          Rp{(result.amount ?? 0).toLocaleString('id-ID')}
-        </span>
-      </button>
+      <div className="w-full max-w-sm rounded-3xl bg-green-50 border-2 border-green-300 shadow-2xl p-6 flex flex-col items-center text-center gap-5 animate-scan-pop">
+        <div className="w-28 h-28 rounded-full bg-green-100 border-2 border-green-300 flex items-center justify-center animate-scan-pop">
+          <CheckCircle2
+            className="w-20 h-20 text-green-600"
+            strokeWidth={2.4}
+            aria-hidden="true"
+          />
+        </div>
+
+        <div className="space-y-1">
+          <h2
+            id={titleId}
+            className="text-2xl font-extrabold tracking-tight text-green-800"
+          >
+            SCAN QR BERHASIL
+          </h2>
+          <p className="text-xs font-semibold text-green-700/80">
+            Voucher sah dan telah dicatat
+          </p>
+        </div>
+
+        <div className="w-full rounded-2xl bg-white border border-green-200 p-4 space-y-2.5 text-sm text-left shadow-sm">
+          <div className="flex justify-between gap-3">
+            <span className="text-slate-500">Voucher</span>
+            <span className="font-bold text-slate-900 text-right truncate">
+              {result.staff || 'Pemilik voucher'}
+            </span>
+          </div>
+          {result.unit && (
+            <div className="flex justify-between gap-3">
+              <span className="text-slate-500">Unit</span>
+              <span className="font-semibold text-slate-700 text-right truncate">
+                {result.unit}
+              </span>
+            </div>
+          )}
+          <div className="flex justify-between gap-3 pt-2 border-t border-green-100">
+            <span className="text-slate-500">Nominal</span>
+            <span className="font-extrabold text-green-700 tabular-nums text-base">
+              Rp{(result.amount ?? 0).toLocaleString('id-ID')}
+            </span>
+          </div>
+          <div className="flex justify-between gap-3">
+            <span className="text-slate-500">Waktu</span>
+            <span className="font-semibold text-slate-800 tabular-nums text-right">
+              {displayTime}
+            </span>
+          </div>
+        </div>
+
+        <button
+          ref={okRef}
+          type="button"
+          onClick={onDismiss}
+          className="w-full min-h-[56px] rounded-2xl bg-green-600 hover:bg-green-700 active:scale-[0.99] text-white text-base font-extrabold shadow-lg transition-all cursor-pointer"
+        >
+          OK / Scan Lagi
+        </button>
+      </div>
     </div>,
     document.body
   )
@@ -244,6 +294,7 @@ function FullScreenAlert({
   subtitle,
   reason,
   details,
+  buttonLabel = 'Tutup',
   onClose,
 }: {
   tone: 'rejected' | 'network'
@@ -251,6 +302,7 @@ function FullScreenAlert({
   subtitle?: string
   reason: string
   details?: Array<{ label: string; value: string }>
+  buttonLabel?: string
   onClose: () => void
 }) {
   const titleId = React.useId()
@@ -337,7 +389,7 @@ function FullScreenAlert({
             isNetwork ? 'bg-[#1F1300] text-[#FFF7E6]' : 'bg-white text-[#B91C1C]'
           }`}
         >
-          <span>Tutup</span>
+          <span>{buttonLabel}</span>
         </button>
       </div>
     </div>,
@@ -423,6 +475,9 @@ export default function ScanPage() {
   const [coverPreview, setCoverPreview] = useState<string | null>(null)
   const [uploadingKind, setUploadingKind] = useState<'logo' | 'cover' | null>(null)
   const [mediaVersion, setMediaVersion] = useState<number>(0)
+  const [tenantLogoUrl, setTenantLogoUrl] = useState<string | null>(null)
+  const [tenantLogoBlobUrl, setTenantLogoBlobUrl] = useState<string | null>(null)
+  const [logoError, setLogoError] = useState(false)
 
   // State view & scan
   const [view, setView] = useState<View>('scan')
@@ -460,8 +515,8 @@ export default function ScanPage() {
     payouts_awaiting_confirm: 0,
     bank_change_rejected: 0,
   })
+  const [notifItems, setNotifItems] = useState<NotificationItem[]>([])
   const [notifOpen, setNotifOpen] = useState(false)
-  const [ackRejectBusy, setAckRejectBusy] = useState(false)
 
   const payoutFetchingRef = useRef(false)
   const countdownExpiredRef = useRef(false)
@@ -483,6 +538,7 @@ export default function ScanPage() {
   const scannerRef = useRef<boolean>(false)
   const inFlightRef = useRef<boolean>(false)
   const scanAlertRef = useRef<ScanAlert | null>(null)
+  const successOverlayRef = useRef<boolean>(false)
   const suppressedRef = useRef<{ payload: string; at: number; missingSince: number | null } | null>(null)
   const successToastTimerRef = useRef<number | null>(null)
   const audioCtxRef = useRef<AudioContext | null>(null)
@@ -541,6 +597,8 @@ export default function ScanPage() {
         const name = session.stall || session.displayName || 'Stan Kantin'
         setStallName(name)
         setIsOpen(session.isOpen !== false)
+        setTenantLogoUrl(session.logoUrl || null)
+        setLogoError(false)
         localStorage.setItem(
           'upitra_kasir_session',
           JSON.stringify({
@@ -569,6 +627,8 @@ export default function ScanPage() {
       setProfile(p)
       setIsOpen(p.isOpen)
       setStallName(p.name)
+      setTenantLogoUrl(p.logoUrl || null)
+      setLogoError(false)
       setProfileForm({
         name: p.name || '',
         owner: p.owner || '',
@@ -600,6 +660,18 @@ export default function ScanPage() {
   }, [view, authLoading, fetchProfile])
 
   // Bersihkan preview blob URL saat unmount / berubah
+  useEffect(() => {
+    if (!tenantLogoUrl || !isDataUri(tenantLogoUrl)) {
+      setTenantLogoBlobUrl(null)
+      return
+    }
+    const url = dataUriToBlobUrl(tenantLogoUrl)
+    setTenantLogoBlobUrl(url)
+    return () => {
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [tenantLogoUrl])
+
   useEffect(() => {
     return () => {
       if (logoPreview) URL.revokeObjectURL(logoPreview)
@@ -771,6 +843,7 @@ export default function ScanPage() {
         payouts_awaiting_confirm: Number(res.payouts_awaiting_confirm || 0),
         bank_change_rejected: Number(res.bank_change_rejected || 0),
       })
+      setNotifItems(Array.isArray(res.items) ? res.items : [])
     } catch {
       /* notifikasi bersifat non-kritis */
     }
@@ -795,21 +868,31 @@ export default function ScanPage() {
     }
   }, [authLoading, fetchPendingCounts])
 
-  const handleOpenBankRejectNotif = async () => {
-    if (ackRejectBusy) return
-    setAckRejectBusy(true)
-    try {
-      await api.kasir.ackBankReject()
-      setPendingCounts((prev) => ({ ...prev, bank_change_rejected: 0 }))
-      setNotifOpen(false)
+  const handleAckKasirNotif = (item: NotificationItem) => {
+    if (!item.acked) {
+      setNotifItems((prev) =>
+        prev.map((x) =>
+          x.notifType === item.notifType && x.refId === item.refId
+            ? { ...x, acked: true, ackedAt: new Date().toISOString() }
+            : x
+        )
+      )
+      setPendingCounts((prev) => ({
+        payouts_awaiting_confirm:
+          item.notifType === 'payout_pending'
+            ? Math.max(0, prev.payouts_awaiting_confirm - 1)
+            : prev.payouts_awaiting_confirm,
+        bank_change_rejected:
+          item.notifType === 'bank_rejected'
+            ? Math.max(0, prev.bank_change_rejected - 1)
+            : prev.bank_change_rejected,
+      }))
+      void api.kasir.ackNotification(item.notifType, item.refId).catch(() => {})
+    }
+    if (item.notifType === 'payout_pending') {
+      setView('payout')
+    } else if (item.notifType === 'bank_rejected') {
       setView('profile')
-    } catch (err: any) {
-      setToast({
-        message: err?.message || 'Gagal membuka notifikasi rekening.',
-        type: 'error',
-      })
-    } finally {
-      setAckRejectBusy(false)
     }
   }
 
@@ -1062,18 +1145,19 @@ export default function ScanPage() {
       window.clearTimeout(successToastTimerRef.current)
       successToastTimerRef.current = null
     }
+    successOverlayRef.current = false
     setSuccessToast(null)
+    setManualCode('')
+    setInputMode('camera')
   }
 
   const showSuccessToast = (res: ScanResult) => {
     if (successToastTimerRef.current !== null) {
       window.clearTimeout(successToastTimerRef.current)
-    }
-    setSuccessToast(res)
-    successToastTimerRef.current = window.setTimeout(() => {
       successToastTimerRef.current = null
-      setSuccessToast(null)
-    }, 3000)
+    }
+    successOverlayRef.current = true
+    setSuccessToast(res)
   }
 
   const openScanAlert = (alert: ScanAlert) => {
@@ -1257,7 +1341,7 @@ export default function ScanPage() {
       setScannerError('Stan sedang ditutup. Buka kembali stan untuk memindai voucher.')
       return
     }
-    if (inFlightRef.current || scanAlertRef.current) return
+    if (inFlightRef.current || scanAlertRef.current || successOverlayRef.current) return
     const now = Date.now()
     if (source === 'camera') {
       const sup = suppressedRef.current
@@ -1488,7 +1572,20 @@ export default function ScanPage() {
       <header className="sticky top-0 z-30 bg-surface border-b border-line px-4 py-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
-            <BrandLogo variant="compact" size="sm" />
+            {logoPreview || ((tenantLogoBlobUrl || tenantLogoUrl) && !logoError) ? (
+              <img
+                src={
+                  logoPreview ||
+                  tenantLogoBlobUrl ||
+                  `${tenantLogoUrl}${mediaVersion ? `?t=${mediaVersion}` : ''}`
+                }
+                alt={stallName || 'Logo stan'}
+                onError={() => setLogoError(true)}
+                className="w-10 h-10 rounded-full object-cover border border-line shrink-0 bg-surface"
+              />
+            ) : (
+              <BrandLogo variant="compact" size="sm" />
+            )}
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 min-w-0">
                 <div className="text-sm font-bold text-ink leading-tight truncate">
@@ -1521,43 +1618,51 @@ export default function ScanPage() {
                 )}
               </button>
               {notifOpen && (
-                <div className="absolute right-0 top-[46px] w-72 max-w-[calc(100vw-2rem)] rounded-2xl border border-line bg-surface shadow-xl p-3 space-y-2 z-40">
-                  <div className="text-xs font-bold text-ink">Notifikasi</div>
-                  {pendingCounts.payouts_awaiting_confirm <= 0 &&
-                  pendingCounts.bank_change_rejected <= 0 ? (
+                <div className="absolute right-0 top-[46px] w-72 max-w-[calc(100vw-2rem)] max-h-[65vh] overflow-y-auto rounded-2xl border border-line bg-surface shadow-xl p-3 space-y-2 z-40">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-ink">Notifikasi</div>
+                    <button
+                      type="button"
+                      onClick={() => setNotifOpen(false)}
+                      className="text-[11px] text-muted hover:text-ink cursor-pointer"
+                    >
+                      Tutup
+                    </button>
+                  </div>
+                  {notifItems.length === 0 ? (
                     <div className="text-[11px] text-ink-muted italic py-1">
                       Tidak ada notifikasi baru.
                     </div>
                   ) : (
                     <div className="space-y-1.5">
-                      {pendingCounts.payouts_awaiting_confirm > 0 && (
+                      {notifItems.map((item) => (
                         <button
+                          key={`${item.notifType}:${item.refId}`}
                           type="button"
-                          onClick={() => {
-                            setNotifOpen(false)
-                            setView('payout')
-                          }}
-                          className="w-full text-left rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 px-3 py-2 text-[11px] text-amber-900 transition-colors cursor-pointer"
+                          onClick={() => handleAckKasirNotif(item)}
+                          className={`w-full text-left rounded-xl border px-3 py-2 text-[11px] transition-all cursor-pointer flex items-start justify-between gap-2 ${
+                            item.acked
+                              ? 'border-line bg-frame-bg/60 text-ink opacity-50'
+                              : item.notifType === 'bank_rejected'
+                                ? 'border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-900'
+                                : 'border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900'
+                          }`}
                         >
-                          <div className="font-semibold">
-                            ⚠️ {pendingCounts.payouts_awaiting_confirm} Pencairan Menunggu Konfirmasi
+                          <div className="min-w-0">
+                            <div className="font-semibold truncate">
+                              {item.notifType === 'bank_rejected' ? '❌' : '⚠️'} {item.title}
+                            </div>
+                            <div className="text-[10px] opacity-80 truncate mt-0.5">{item.subtitle}</div>
                           </div>
-                          <div className="text-right font-bold text-amber-800 mt-1">Lihat →</div>
+                          {item.acked ? (
+                            <span className="shrink-0 inline-flex items-center gap-0.5 text-[10px] font-semibold text-emerald-700 whitespace-nowrap pt-0.5">
+                              ✓ dibaca
+                            </span>
+                          ) : (
+                            <span className="shrink-0 font-bold whitespace-nowrap pt-0.5">Lihat →</span>
+                          )}
                         </button>
-                      )}
-                      {pendingCounts.bank_change_rejected > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenBankRejectNotif()}
-                          disabled={ackRejectBusy}
-                          className="w-full text-left rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 px-3 py-2 text-[11px] text-rose-900 transition-colors cursor-pointer disabled:opacity-60"
-                        >
-                          <div className="font-semibold">❌ Rekening Ditolak</div>
-                          <div className="text-right font-bold text-rose-800 mt-1">
-                            {ackRejectBusy ? 'Memproses...' : 'Lihat →'}
-                          </div>
-                        </button>
-                      )}
+                      ))}
                     </div>
                   )}
                 </div>
@@ -2749,10 +2854,11 @@ export default function ScanPage() {
         ) : (
           <FullScreenAlert
             tone="rejected"
-            title="Jangan beri potongan"
+            title="Voucher tidak valid"
             subtitle={getRejectMeta(scanAlert.result).label}
             reason={scanAlert.result.message || getRejectMeta(scanAlert.result).fallback}
             details={getAlertDetails(scanAlert.result)}
+            buttonLabel="Coba Lagi"
             onClose={closeScanAlert}
           />
         ))}

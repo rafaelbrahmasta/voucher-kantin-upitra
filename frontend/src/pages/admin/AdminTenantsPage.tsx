@@ -26,6 +26,49 @@ import { api } from '../../services/api'
 import { MasterDeviceInfo, MasterPairingInfo, Tenant } from '../../types'
 import { Card, Badge, PageHeader } from '../../components/ui'
 import { StatusPill } from '../../components/ui/StatusPill'
+import { dataUriToBlobUrl, isDataUri } from '../../utils/dataUriToBlob'
+
+function TenantCardAvatar({ tenant }: { tenant: Tenant }) {
+  const [imgError, setImgError] = useState(false)
+  const rawData = tenant.logo_data || tenant.logoData || null
+  const [blobUrl, setBlobUrl] = useState<string | null>(null)
+
+  useEffect(() => {
+    setImgError(false)
+    if (!rawData || !isDataUri(rawData)) {
+      setBlobUrl(null)
+      return
+    }
+    const url = dataUriToBlobUrl(rawData)
+    setBlobUrl(url)
+    return () => {
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [rawData])
+
+  const src =
+    blobUrl ||
+    (rawData && !isDataUri(rawData)
+      ? rawData
+      : tenant.has_logo
+        ? `/api/tenants/${tenant.id}/avatar`
+        : null)
+  if (!src || imgError) {
+    return (
+      <div className="w-11 h-11 rounded-[12px] bg-[#DBEAFE] text-[#1D4ED8] border border-[#BFDBFE] flex items-center justify-center shrink-0">
+        <Store className="w-5 h-5" strokeWidth={2} />
+      </div>
+    )
+  }
+  return (
+    <img
+      src={src}
+      alt={tenant.name}
+      onError={() => setImgError(true)}
+      className="w-11 h-11 rounded-[12px] object-cover border border-[#CBD5E1] shrink-0 bg-white"
+    />
+  )
+}
 
 const formatDateTimeWib = (iso: string | null | undefined) => {
   if (!iso) return '-'
@@ -563,17 +606,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
               <div>
                 <div className="flex items-start justify-between gap-3 mb-3">
                   <div className="flex items-center gap-3 min-w-0">
-                    {t.has_logo ? (
-                      <img
-                        src={`/api/tenants/${t.id}/avatar`}
-                        alt={t.name}
-                        className="w-11 h-11 rounded-[12px] object-cover border border-[#CBD5E1] shrink-0"
-                      />
-                    ) : (
-                      <div className="w-11 h-11 rounded-[12px] bg-[#DBEAFE] text-[#1D4ED8] border border-[#BFDBFE] flex items-center justify-center shrink-0">
-                        <Store className="w-5 h-5" strokeWidth={2} />
-                      </div>
-                    )}
+                    <TenantCardAvatar tenant={t} />
                     <div className="min-w-0">
                       <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-md bg-[#DBEAFE] text-[#1E40AF] inline-block">
                         {t.stall || 'Stan Umum'}

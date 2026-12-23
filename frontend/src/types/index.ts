@@ -171,6 +171,8 @@ export interface Tenant {
   contact_phone?: string
   has_logo?: boolean
   has_cover?: boolean
+  logo_data?: string | null
+  logoData?: string | null
 }
 
 export interface MasterPairingInfo {
@@ -555,6 +557,17 @@ export interface AuthSession {
   canSwitchStall?: boolean
   deviceId?: number
   isOpen?: boolean
+  hasLogo?: boolean
+  logoUrl?: string | null
+}
+
+export interface NotificationItem {
+  notifType: 'new_device' | 'pending_bank' | 'new_tenant' | 'payout_pending' | 'bank_rejected' | string
+  refId: string
+  title: string
+  subtitle: string
+  acked: boolean
+  ackedAt?: string | null
 }
 
 // Kasir / Scan types

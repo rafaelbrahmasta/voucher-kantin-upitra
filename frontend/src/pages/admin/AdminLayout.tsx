@@ -14,7 +14,7 @@ import {
 } from 'lucide-react'
 import { api } from '../../services/api'
 import { AUTH_EXPIRED_EVENT, resetSessionUnauthorized } from '../../services/authSession'
-import { AuthSession, Tenant } from '../../types'
+import { AuthSession, NotificationItem, Tenant } from '../../types'
 import { AppShell, AppShellNavGroup } from '../../components/ui/AppShell'
 import type { CommandSearchItem } from '../../components/ui/CommandSearchModal'
 
@@ -41,6 +41,7 @@ export default function AdminLayout() {
     new_master_devices: 0,
     new_tenants_today: 0,
   })
+  const [adminNotifItems, setAdminNotifItems] = useState<NotificationItem[]>([])
   const [notifOpen, setNotifOpen] = useState(false)
 
   const refreshSidebarStats = () => {
@@ -87,6 +88,7 @@ export default function AdminLayout() {
             new_master_devices: Number(r.new_master_devices || 0),
             new_tenants_today: Number(r.new_tenants_today || 0),
           })
+          setAdminNotifItems(Array.isArray(r.items) ? r.items : [])
         })
         .catch(() => {})
     }
@@ -264,10 +266,51 @@ export default function AdminLayout() {
     },
   ]
 
+  const handleAckAdminNotif = (item: NotificationItem) => {
+    if (!item.acked) {
+      setAdminNotifItems((prev) =>
+        prev.map((x) =>
+          x.notifType === item.notifType && x.refId === item.refId
+            ? { ...x, acked: true, ackedAt: new Date().toISOString() }
+            : x
+        )
+      )
+      setAdminPending((prev) => ({
+        tenants_with_pending_bank:
+          item.notifType === 'pending_bank'
+            ? Math.max(0, prev.tenants_with_pending_bank - 1)
+            : prev.tenants_with_pending_bank,
+        new_master_devices:
+          item.notifType === 'new_device'
+            ? Math.max(0, prev.new_master_devices - 1)
+            : prev.new_master_devices,
+        new_tenants_today:
+          item.notifType === 'new_tenant'
+            ? Math.max(0, prev.new_tenants_today - 1)
+            : prev.new_tenants_today,
+      }))
+      void api.admin.ackNotification(item.notifType, item.refId).catch(() => {})
+    }
+    navigate('/admin/tenant')
+  }
+
   const adminPendingTotal =
     adminPending.tenants_with_pending_bank +
     adminPending.new_master_devices +
     adminPending.new_tenants_today
+
+  const adminNotifTone = (notifType: string, acked: boolean) => {
+    if (acked) return 'border-line bg-frame-bg/60 text-ink opacity-50'
+    if (notifType === 'pending_bank') return 'border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900'
+    if (notifType === 'new_device') return 'border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-900'
+    return 'border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-900'
+  }
+
+  const adminNotifEmoji = (notifType: string) => {
+    if (notifType === 'pending_bank') return '🏪'
+    if (notifType === 'new_device') return '📱'
+    return '🆕'
+  }
 
   const adminNotificationBell = (
     <div className="relative">
@@ -287,59 +330,45 @@ export default function AdminLayout() {
         )}
       </button>
       {notifOpen && (
-        <div className="absolute right-0 top-11 w-72 rounded-2xl border border-line bg-surface shadow-xl p-3 space-y-2 z-50">
-          <div className="text-xs font-bold text-ink">Notifikasi Admin</div>
-          {adminPendingTotal === 0 ? (
+        <div className="absolute right-0 top-11 w-80 max-w-[calc(100vw-2rem)] max-h-[65vh] overflow-y-auto rounded-2xl border border-line bg-surface shadow-xl p-3 space-y-2 z-50">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-bold text-ink">Notifikasi Admin</div>
+            <button
+              type="button"
+              onClick={() => setNotifOpen(false)}
+              className="text-[11px] text-muted hover:text-ink cursor-pointer"
+            >
+              Tutup
+            </button>
+          </div>
+          {adminNotifItems.length === 0 ? (
             <div className="text-[11px] text-ink-muted italic py-1">
               Tidak ada notifikasi baru.
             </div>
           ) : (
             <div className="space-y-1.5">
-              {adminPending.tenants_with_pending_bank > 0 && (
+              {adminNotifItems.map((item) => (
                 <button
+                  key={`${item.notifType}:${item.refId}`}
                   type="button"
-                  onClick={() => {
-                    setNotifOpen(false)
-                    navigate('/admin/tenant')
-                  }}
-                  className="w-full text-left rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 px-3 py-2 text-[11px] text-amber-900 transition-colors cursor-pointer"
+                  onClick={() => handleAckAdminNotif(item)}
+                  className={`w-full text-left rounded-xl border px-3 py-2 text-[11px] transition-all cursor-pointer flex items-start justify-between gap-2 ${adminNotifTone(item.notifType, item.acked)}`}
                 >
-                  <div className="font-semibold">
-                    🏪 {adminPending.tenants_with_pending_bank} Stan Ubah Rekening
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate">
+                      {adminNotifEmoji(item.notifType)} {item.title}
+                    </div>
+                    <div className="text-[10px] opacity-80 truncate mt-0.5">{item.subtitle}</div>
                   </div>
-                  <div className="text-right font-bold text-amber-800 mt-1">Lihat →</div>
+                  {item.acked ? (
+                    <span className="shrink-0 inline-flex items-center gap-0.5 text-[10px] font-semibold text-emerald-700 whitespace-nowrap pt-0.5">
+                      ✓ dibaca
+                    </span>
+                  ) : (
+                    <span className="shrink-0 font-bold whitespace-nowrap pt-0.5">Lihat →</span>
+                  )}
                 </button>
-              )}
-              {adminPending.new_master_devices > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setNotifOpen(false)
-                    navigate('/admin/tenant')
-                  }}
-                  className="w-full text-left rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 px-3 py-2 text-[11px] text-sky-900 transition-colors cursor-pointer"
-                >
-                  <div className="font-semibold">
-                    📱 {adminPending.new_master_devices} Perangkat Baru
-                  </div>
-                  <div className="text-right font-bold text-sky-800 mt-1">Lihat →</div>
-                </button>
-              )}
-              {adminPending.new_tenants_today > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setNotifOpen(false)
-                    navigate('/admin/tenant')
-                  }}
-                  className="w-full text-left rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-3 py-2 text-[11px] text-emerald-900 transition-colors cursor-pointer"
-                >
-                  <div className="font-semibold">
-                    🆕 {adminPending.new_tenants_today} Stan Baru Hari Ini
-                  </div>
-                  <div className="text-right font-bold text-emerald-800 mt-1">Lihat →</div>
-                </button>
-              )}
+              ))}
             </div>
           )}
         </div>

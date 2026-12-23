@@ -36,6 +36,10 @@ pub struct ScanMeResponse {
     pub stall_location: Option<String>,
     #[serde(rename = "isOpen")]
     pub is_open: bool,
+    #[serde(rename = "hasLogo")]
+    pub has_logo: bool,
+    #[serde(rename = "logoUrl", skip_serializing_if = "Option::is_none")]
+    pub logo_url: Option<String>,
 }
 
 async fn extract_valid_master_device(
@@ -89,6 +93,12 @@ pub async fn handle_scan_me(
                             stall: Some(tenant.name),
                             stall_location: tenant.stall_location,
                             is_open: tenant.is_open,
+                            has_logo: tenant.has_logo,
+                            logo_url: if tenant.has_logo {
+                                Some(format!("/api/tenants/{}/avatar", tenant.id))
+                            } else {
+                                None
+                            },
                         });
                     }
                 }
@@ -107,6 +117,8 @@ pub async fn handle_scan_me(
         stall: None,
         stall_location: None,
         is_open: false,
+        has_logo: false,
+        logo_url: None,
     })
 }
 
@@ -1389,8 +1401,8 @@ pub async fn handle_scan_pending_count(
         ));
     }
 
-    let (payouts_awaiting_confirm, bank_change_rejected) =
-        crate::db::get_tenant_pending_counts(&state.pool, tenant_id)
+    let (payouts_awaiting_confirm, bank_change_rejected, items) =
+        crate::db::get_tenant_notifications(&state.pool, tenant_id)
             .await
             .map_err(|e| {
                 tracing::error!("Gagal memuat notifikasi kasir {}: {}", tenant_id, e);
@@ -1403,7 +1415,99 @@ pub async fn handle_scan_pending_count(
     Ok(Json(serde_json::json!({
         "payouts_awaiting_confirm": payouts_awaiting_confirm,
         "bank_change_rejected": bank_change_rejected,
+        "items": items,
     })))
+}
+
+#[derive(Deserialize)]
+pub struct ScanNotificationAckRequest {
+    #[serde(rename = "notifType", alias = "notif_type")]
+    pub notif_type: String,
+    #[serde(rename = "refId", alias = "ref_id", default)]
+    pub ref_id: String,
+}
+
+/// POST /api/scan/notifications/ack — tandai notifikasi kasir sudah dibaca (tanpa menghapus riwayat).
+pub async fn handle_scan_notifications_ack(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    Json(payload): Json<ScanNotificationAckRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let now_unix = Utc::now().timestamp();
+    let tenant_id = extract_tenant_id(&state, &jar, now_unix).await;
+    if tenant_id <= 0 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Sesi kasir tidak sah atau kedaluwarsa." })),
+        ));
+    }
+    let notif_type = payload.notif_type.trim();
+    let ref_id = payload.ref_id.trim();
+    if ref_id.is_empty() || ref_id.len() > 128 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "refId notifikasi tidak valid." })),
+        ));
+    }
+
+    match notif_type {
+        "payout_pending" => {
+            let payout_id: i64 = ref_id.parse().map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "ID payout tidak valid." })),
+                )
+            })?;
+            let owns: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM payouts WHERE id = $1 AND tenant_id = $2)",
+            )
+            .bind(payout_id)
+            .bind(tenant_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|e| {
+                tracing::error!("Gagal verifikasi kepemilikan payout {} tenant {}: {}", payout_id, tenant_id, e);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "Gagal memperbarui notifikasi." })),
+                )
+            })?;
+            if !owns {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Notifikasi bukan milik stan ini." })),
+                ));
+            }
+        }
+        "bank_rejected" => {
+            let expected_exact = tenant_id.to_string();
+            let expected_prefix = format!("{}:", tenant_id);
+            if ref_id != expected_exact && !ref_id.starts_with(&expected_prefix) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Notifikasi bukan milik stan ini." })),
+                ));
+            }
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Tipe notifikasi tidak valid." })),
+            ));
+        }
+    }
+
+    crate::db::ack_notification(&state.pool, "kasir", notif_type, ref_id)
+        .await
+        .map_err(|e| {
+            tracing::error!("Gagal menandai notifikasi kasir {}: {}", tenant_id, e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Gagal memperbarui notifikasi." })),
+            )
+        })?;
+
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// POST /api/scan/pending-count/ack-bank-reject — tandai notifikasi rekening ditolak sudah dibaca kasir.
