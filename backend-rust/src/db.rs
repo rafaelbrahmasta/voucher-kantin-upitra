@@ -238,7 +238,44 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     ensure_user_lockout_migrations(pool).await?;
     ensure_security_hardening_migrations(pool).await?;
     ensure_demo_and_profile_migrations(pool).await?;
+    ensure_manual_approval_migrations(pool).await?;
+    ensure_payout_confirmation_migrations(pool).await?;
+    ensure_bank_change_rejection_migration(pool).await?;
 
+    Ok(())
+}
+
+/// 0013: penanda notifikasi penolakan perubahan rekening bank untuk kasir.
+pub async fn ensure_bank_change_rejection_migration(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS bank_change_rejected_at timestamptz;")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// 0012: kolom bukti konfirmasi transfer payout (referensi, tanggal, bukti gambar).
+pub async fn ensure_payout_confirmation_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        ALTER TABLE payouts
+            ADD COLUMN IF NOT EXISTS reference_no text,
+            ADD COLUMN IF NOT EXISTS transfer_date date,
+            ADD COLUMN IF NOT EXISTS proof_data text,
+            ADD COLUMN IF NOT EXISTS proof_mime varchar(64);
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// 0011: penanda persetujuan manual payout pending oleh Biro Keuangan.
+pub async fn ensure_manual_approval_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "ALTER TABLE payouts ADD COLUMN IF NOT EXISTS approved_by_finance_manual boolean NOT NULL DEFAULT false;",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -872,7 +909,8 @@ pub async fn update_tenant_with_diff(
             session_version = session_version + CASE WHEN is_active AND NOT $7 THEN 1 ELSE 0 END,
             bank_change_pending = CASE WHEN $8 THEN true ELSE bank_change_pending END,
             bank_changed_at = CASE WHEN $8 THEN now() ELSE bank_changed_at END,
-            bank_changed_by = CASE WHEN $8 THEN $9 ELSE bank_changed_by END
+            bank_changed_by = CASE WHEN $8 THEN $9 ELSE bank_changed_by END,
+            bank_change_rejected_at = CASE WHEN $8 THEN NULL ELSE bank_change_rejected_at END
         WHERE id = $1
     "#;
     sqlx::query(sql)
@@ -983,6 +1021,26 @@ pub async fn set_tenant_open_status(
     Ok(Some(new_open))
 }
 
+fn proof_data_url_from_cols(
+    proof_data: Option<String>,
+    proof_mime: Option<String>,
+) -> Option<String> {
+    let data = proof_data?;
+    let data = data.trim();
+    if data.is_empty() {
+        return None;
+    }
+    if data.starts_with("data:") {
+        return Some(data.to_string());
+    }
+    let mime = proof_mime
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("image/jpeg");
+    Some(format!("data:{};base64,{}", mime, data))
+}
+
 /// Riwayat pencairan milik satu stan untuk log kasir (filter opsional rentang tanggal WIB).
 pub async fn get_tenant_payout_history(
     pool: &PgPool,
@@ -995,7 +1053,8 @@ pub async fn get_tenant_payout_history(
         r#"
         SELECT p.id, p.receipt_no, p.amount, p.adjustment_amount,
                p.status::text AS status, p.created_at, p.confirmed_at,
-               p.tenant_confirmed_at, p.dispute_reason, p.cancelled_reason
+               p.tenant_confirmed_at, p.dispute_reason, p.cancelled_reason,
+               p.reference_no, p.transfer_date, p.proof_data, p.proof_mime
         FROM payouts p
         WHERE p.tenant_id = $1
           AND ($2::date IS NULL OR (COALESCE(p.tenant_confirmed_at, p.confirmed_at, p.created_at) AT TIME ZONE 'Asia/Jakarta')::date >= $2)
@@ -1060,6 +1119,18 @@ pub async fn get_tenant_payout_history(
                 "confirmed_at": confirmation_time.map(|t| t.with_timezone(&wib).to_rfc3339()),
                 "dispute_reason": r.get::<Option<String>, _>("dispute_reason"),
                 "cancelled_reason": r.get::<Option<String>, _>("cancelled_reason"),
+                "reference_no": r.get::<Option<String>, _>("reference_no"),
+                "transfer_date": r
+                    .get::<Option<NaiveDate>, _>("transfer_date")
+                    .map(|d| d.format("%Y-%m-%d").to_string()),
+                "proof_url": proof_data_url_from_cols(
+                    r.get::<Option<String>, _>("proof_data"),
+                    r.get::<Option<String>, _>("proof_mime"),
+                ),
+                "proofUrl": proof_data_url_from_cols(
+                    r.get::<Option<String>, _>("proof_data"),
+                    r.get::<Option<String>, _>("proof_mime"),
+                ),
                 "dates": dates_by_payout.remove(&payout_id).unwrap_or_default(),
             })
         })
@@ -1134,6 +1205,7 @@ pub async fn update_tenant_profile_and_bank_by_cashier(
             bank_change_pending = CASE WHEN $9 THEN true ELSE bank_change_pending END,
             bank_changed_at = CASE WHEN $9 THEN now() ELSE bank_changed_at END,
             bank_changed_by = CASE WHEN $9 THEN $10 ELSE bank_changed_by END,
+            bank_change_rejected_at = CASE WHEN $9 THEN NULL ELSE bank_change_rejected_at END,
             owner_name = COALESCE($11, owner_name)
         WHERE id = $1
         "#,
@@ -1307,7 +1379,9 @@ pub async fn verify_tenant_bank_change(pool: &PgPool, tenant_id: i64) -> Result<
     let res = sqlx::query(
         r#"
         UPDATE tenants
-        SET bank_change_pending = false, updated_at = now()
+        SET bank_change_pending = false,
+            bank_change_rejected_at = NULL,
+            updated_at = now()
         WHERE id = $1 AND bank_change_pending = true
         "#,
     )
@@ -1321,7 +1395,9 @@ pub async fn reject_tenant_bank_change(pool: &PgPool, tenant_id: i64) -> Result<
     let res = sqlx::query(
         r#"
         UPDATE tenants
-        SET bank_change_pending = false, updated_at = now()
+        SET bank_change_pending = false,
+            bank_change_rejected_at = now(),
+            updated_at = now()
         WHERE id = $1 AND bank_change_pending = true
         "#,
     )
@@ -1329,6 +1405,55 @@ pub async fn reject_tenant_bank_change(pool: &PgPool, tenant_id: i64) -> Result<
     .execute(pool)
     .await?;
     Ok(res.rows_affected() > 0)
+}
+
+/// Ringkasan notifikasi untuk kasir: payout pending menunggu konfirmasi & rekening ditolak.
+pub async fn get_tenant_pending_counts(
+    pool: &PgPool,
+    tenant_id: i64,
+) -> Result<(i64, i64), sqlx::Error> {
+    let row: (i64, i64) = sqlx::query_as(
+        r#"
+        SELECT
+            (SELECT count(*) FROM payouts WHERE tenant_id = $1 AND status = 'pending') AS payouts_awaiting_confirm,
+            (SELECT count(*) FROM tenants WHERE id = $1 AND bank_change_rejected_at IS NOT NULL) AS bank_change_rejected
+        "#,
+    )
+    .bind(tenant_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn ack_tenant_bank_rejection(pool: &PgPool, tenant_id: i64) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        "UPDATE tenants SET bank_change_rejected_at = NULL WHERE id = $1 AND bank_change_rejected_at IS NOT NULL",
+    )
+    .bind(tenant_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Ringkasan notifikasi untuk Admin IT: perubahan rekening pending, perangkat baru, stan baru hari ini (WIB).
+pub async fn get_admin_pending_counts(pool: &PgPool) -> Result<(i64, i64, i64), sqlx::Error> {
+    let row: (i64, i64, i64) = sqlx::query_as(
+        r#"
+        WITH bounds AS (
+            SELECT date_trunc('day', now() AT TIME ZONE 'Asia/Jakarta') AT TIME ZONE 'Asia/Jakarta' AS day_start
+        )
+        SELECT
+            (SELECT count(*) FROM tenants WHERE bank_change_pending = true) AS tenants_with_pending_bank,
+            (SELECT count(*) FROM master_devices md, bounds
+             WHERE md.approved_at >= bounds.day_start
+               AND md.revoked_at IS NULL) AS new_master_devices,
+            (SELECT count(*) FROM tenants t, bounds
+             WHERE t.created_at >= bounds.day_start) AS new_tenants_today
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
 }
 
 pub async fn delete_tenant(pool: &PgPool, id: i64) -> Result<(), String> {

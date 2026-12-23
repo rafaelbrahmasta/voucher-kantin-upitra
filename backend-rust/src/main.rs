@@ -191,6 +191,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
     let admin_routes = Router::new()
         .route("/summary", get(routes::admin::handle_admin_summary))
         .route(
+            "/pending-count",
+            get(routes::admin::handle_admin_pending_count),
+        )
+        .route(
             "/dashboard/stats",
             get(routes::admin::handle_admin_dashboard_stats),
         )
@@ -363,6 +367,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             post(routes::finance::handle_finance_payout_cancel),
         )
         .route(
+            "/payouts/:id/approve-manual",
+            post(routes::finance::handle_finance_payout_approve_manual),
+        )
+        .route(
             "/payouts/:id/reset-timer",
             post(routes::finance::handle_finance_payout_reset_timer),
         )
@@ -459,6 +467,14 @@ pub fn build_app(state: Arc<AppState>) -> Router {
     let api_routes = api_routes
         // Scan / Kasir API
         .route("/api/scan/me", get(routes::scan::handle_scan_me))
+        .route(
+            "/api/scan/pending-count",
+            get(routes::scan::handle_scan_pending_count),
+        )
+        .route(
+            "/api/scan/pending-count/ack-bank-reject",
+            post(routes::scan::handle_scan_ack_bank_reject),
+        )
         .route("/api/scan/pair", post(routes::scan::handle_scan_pair))
         .route(
             "/api/scan/select-tenant",

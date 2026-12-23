@@ -2908,6 +2908,22 @@ fn id_month_short(month: u32) -> &'static str {
     }
 }
 
+/// GET /api/admin/pending-count — ringkasan notifikasi untuk Admin IT.
+pub async fn handle_admin_pending_count(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let (tenants_with_pending_bank, new_master_devices, new_tenants_today) =
+        crate::db::get_admin_pending_counts(&state.pool)
+            .await
+            .map_err(|e| db_err_internal("Gagal memuat notifikasi admin", e))?;
+
+    Ok(Json(serde_json::json!({
+        "tenants_with_pending_bank": tenants_with_pending_bank,
+        "new_master_devices": new_master_devices,
+        "new_tenants_today": new_tenants_today,
+    })))
+}
+
 /// GET /api/admin/dashboard/stats?tanggal=YYYY-MM-DD
 /// Mengembalikan statistik & seri grafik REAL dari database PostgreSQL (WIB).
 pub async fn handle_admin_dashboard_stats(

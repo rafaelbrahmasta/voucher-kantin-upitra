@@ -10,6 +10,7 @@ import {
   LayoutDashboard,
   Send,
   UserCog,
+  Bell,
 } from 'lucide-react'
 import { api } from '../../services/api'
 import { AUTH_EXPIRED_EVENT, resetSessionUnauthorized } from '../../services/authSession'
@@ -35,6 +36,12 @@ export default function AdminLayout() {
   const [sidebarIssueTrigger, setSidebarIssueTrigger] = useState<number>(0)
   const [demoMode, setDemoMode] = useState<boolean>(false)
   const [tenants, setTenants] = useState<Tenant[]>([])
+  const [adminPending, setAdminPending] = useState({
+    tenants_with_pending_bank: 0,
+    new_master_devices: 0,
+    new_tenants_today: 0,
+  })
+  const [notifOpen, setNotifOpen] = useState(false)
 
   const refreshSidebarStats = () => {
     api.config
@@ -65,6 +72,36 @@ export default function AdminLayout() {
       window.removeEventListener(AUTH_EXPIRED_EVENT, onUnauthorized)
     }
   }, [navigate])
+
+  useEffect(() => {
+    if (!session) return
+    let stopped = false
+    const run = () => {
+      if (stopped || document.hidden) return
+      api.admin
+        .getPendingCount()
+        .then((r) => {
+          if (stopped) return
+          setAdminPending({
+            tenants_with_pending_bank: Number(r.tenants_with_pending_bank || 0),
+            new_master_devices: Number(r.new_master_devices || 0),
+            new_tenants_today: Number(r.new_tenants_today || 0),
+          })
+        })
+        .catch(() => {})
+    }
+    run()
+    const intervalId = window.setInterval(run, 30000)
+    const handleVisibility = () => {
+      if (!document.hidden) run()
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+    return () => {
+      stopped = true
+      window.clearInterval(intervalId)
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
+  }, [session])
 
   const checkAuth = async () => {
     try {
@@ -205,7 +242,16 @@ export default function AdminLayout() {
         { to: '/admin', label: 'Dashboard', icon: LayoutDashboard, end: true },
         { to: '/admin/pegawai', label: 'Data pegawai', icon: IdCard },
         { to: '/admin/staf', label: 'Dosen & staf', icon: Users },
-        { to: '/admin/tenant', label: 'Stan kantin', icon: Store },
+        {
+          to: '/admin/tenant',
+          label: 'Stan kantin',
+          icon: Store,
+          badge:
+            adminPending.tenants_with_pending_bank > 0
+              ? adminPending.tenants_with_pending_bank
+              : undefined,
+          badgeVariant: 'danger',
+        },
         { to: '/admin/voucher', label: 'Riwayat voucher', icon: Ticket },
         { to: '/admin/transaksi', label: 'Riwayat transaksi', icon: ReceiptText },
         { to: '/admin/email', label: 'Status email', icon: Mail },
@@ -217,6 +263,89 @@ export default function AdminLayout() {
       items: [{ to: '/admin/akun', label: 'Kelola Akun', icon: UserCog }],
     },
   ]
+
+  const adminPendingTotal =
+    adminPending.tenants_with_pending_bank +
+    adminPending.new_master_devices +
+    adminPending.new_tenants_today
+
+  const adminNotificationBell = (
+    <div className="relative">
+      <button
+        type="button"
+        onClick={() => setNotifOpen((v) => !v)}
+        aria-label="Notifikasi"
+        aria-expanded={notifOpen}
+        title="Notifikasi"
+        className="relative w-9 h-9 rounded-[10px] border border-line bg-surface hover:bg-frame-bg text-muted hover:text-ink inline-flex items-center justify-center transition-colors cursor-pointer"
+      >
+        <Bell className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+        {adminPendingTotal > 0 && (
+          <span className="absolute -top-1 -right-1 min-w-[20px] h-5 px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center animate-pulse">
+            {adminPendingTotal > 9 ? '9+' : adminPendingTotal}
+          </span>
+        )}
+      </button>
+      {notifOpen && (
+        <div className="absolute right-0 top-11 w-72 rounded-2xl border border-line bg-surface shadow-xl p-3 space-y-2 z-50">
+          <div className="text-xs font-bold text-ink">Notifikasi Admin</div>
+          {adminPendingTotal === 0 ? (
+            <div className="text-[11px] text-ink-muted italic py-1">
+              Tidak ada notifikasi baru.
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {adminPending.tenants_with_pending_bank > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotifOpen(false)
+                    navigate('/admin/tenant')
+                  }}
+                  className="w-full text-left rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 px-3 py-2 text-[11px] text-amber-900 transition-colors cursor-pointer"
+                >
+                  <div className="font-semibold">
+                    🏪 {adminPending.tenants_with_pending_bank} Stan Ubah Rekening
+                  </div>
+                  <div className="text-right font-bold text-amber-800 mt-1">Lihat →</div>
+                </button>
+              )}
+              {adminPending.new_master_devices > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotifOpen(false)
+                    navigate('/admin/tenant')
+                  }}
+                  className="w-full text-left rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 px-3 py-2 text-[11px] text-sky-900 transition-colors cursor-pointer"
+                >
+                  <div className="font-semibold">
+                    📱 {adminPending.new_master_devices} Perangkat Baru
+                  </div>
+                  <div className="text-right font-bold text-sky-800 mt-1">Lihat →</div>
+                </button>
+              )}
+              {adminPending.new_tenants_today > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotifOpen(false)
+                    navigate('/admin/tenant')
+                  }}
+                  className="w-full text-left rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-3 py-2 text-[11px] text-emerald-900 transition-colors cursor-pointer"
+                >
+                  <div className="font-semibold">
+                    🆕 {adminPending.new_tenants_today} Stan Baru Hari Ini
+                  </div>
+                  <div className="text-right font-bold text-emerald-800 mt-1">Lihat →</div>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
 
   const initials = (session?.displayName || 'AD')
     .split(' ')
@@ -262,6 +391,7 @@ export default function AdminLayout() {
       userInitials={initials}
       onLogout={handleLogout}
       showLogoutInTopbar
+      topbarActions={adminNotificationBell}
       commandItems={commandItems}
       searchPlaceholder="Cari halaman, fitur, atau stan..."
     >

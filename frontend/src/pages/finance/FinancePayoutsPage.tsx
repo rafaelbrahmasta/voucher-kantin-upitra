@@ -6,6 +6,7 @@ import {
   CreditCard,
   User,
   CheckCircle2,
+  XCircle,
   RefreshCw,
   Download,
   Clock,
@@ -17,9 +18,9 @@ import {
   History,
   Copy,
   FileDown,
-  ShieldCheck,
 } from 'lucide-react'
 import { api } from '../../services/api'
+import { ALLOWED_IMAGE_TYPES, compressImageFile } from '../../services/imageCompression'
 import { isSessionUnauthorized } from '../../services/authSession'
 import {
   FinanceLedgerResponse,
@@ -30,6 +31,7 @@ import {
 import { Card, Badge, PageHeader } from '../../components/ui'
 import { KpiCard } from '../../components/ui/KpiCard'
 import { StatusPill } from '../../components/ui/StatusPill'
+import { ProofModal } from '../../components/ProofModal'
 import type { FinanceOutletContext } from './FinanceLayout'
 
 // Helper tanggal & jam zona waktu WIB (Asia/Jakarta, UTC+7) (B4)
@@ -123,7 +125,34 @@ export default function FinancePayoutsPage() {
   const [claimingId, setClaimingId] = useState<number | null>(null)
   const [downloadingId, setDownloadingId] = useState<number | null>(null)
   const [verifyingBankId, setVerifyingBankId] = useState<number | null>(null)
+  const [cancellingPayoutId, setCancellingPayoutId] = useState<number | null>(null)
+  const [approvingManualId, setApprovingManualId] = useState<number | null>(null)
   const [successToast, setSuccessToast] = useState('')
+  const [confirmTarget, setConfirmTarget] = useState<
+    | { kind: 'manual'; payoutId: number; tenantName: string; amount: number }
+    | { kind: 'claim'; tenantId: number; tenantName: string; amount: number }
+    | null
+  >(null)
+  const [confirmStep, setConfirmStep] = useState<1 | 2>(1)
+  const [confirmChecks, setConfirmChecks] = useState({
+    transferred: false,
+    amountMatch: false,
+  })
+  const [confirmRef, setConfirmRef] = useState('')
+  const [confirmDate, setConfirmDate] = useState(() => getWibDateStr())
+  const [confirmProof, setConfirmProof] = useState<{
+    dataUrl: string
+    mime: string
+    name: string
+  } | null>(null)
+  const [confirmProofError, setConfirmProofError] = useState('')
+  const [confirmSubmitting, setConfirmSubmitting] = useState(false)
+  const [proofModal, setProofModal] = useState<{
+    proofData: string
+    referenceNo?: string
+    transferDate?: string
+  } | null>(null)
+  const CONFIRM_MAX_PROOF_BYTES = 2 * 1024 * 1024
 
   // State Rincian per Stan & Log Keuangan / Buku Besar
   const [periodMode, setPeriodMode] = useState<'day' | 'week' | 'month' | 'range'>('month')
@@ -173,6 +202,20 @@ export default function FinancePayoutsPage() {
       if (!silent) setLoading(true)
       const res = await api.finance.getPayouts(selectedDate)
       setData(res)
+      const pendingCount =
+        res.pendingBankChangesCount ??
+        (res.payouts || []).filter((p) => p.bankChangePending).length
+      const expiredPendingCount =
+        res.expiredPendingCount ??
+        (res.payouts || []).filter((p) => p.isExpiredPending).length
+      window.dispatchEvent(
+        new CustomEvent('finance-pending-bank', { detail: { count: pendingCount } })
+      )
+      window.dispatchEvent(
+        new CustomEvent('finance-pending-expired', {
+          detail: { count: expiredPendingCount },
+        })
+      )
     } catch (err) {
       console.error('Failed to load payouts', err)
     } finally {
@@ -329,6 +372,175 @@ export default function FinancePayoutsPage() {
     }
   }
 
+  const isPendingApprovalStatus = (status: string | null | undefined) =>
+    status === 'pending' || status === 'pending_approval' || status === 'diajukan'
+
+  const handleApprovePendingPayout = (tenantId: number) => {
+    selectTenant(tenantId)
+    window.setTimeout(() => {
+      document
+        .getElementById('tenant-detail-panel')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }, 100)
+  }
+
+  const openConfirmPayout = (
+    target:
+      | { kind: 'manual'; payoutId: number; tenantName: string; amount: number }
+      | { kind: 'claim'; tenantId: number; tenantName: string; amount: number }
+  ) => {
+    setConfirmTarget(target)
+    setConfirmStep(1)
+    setConfirmChecks({ transferred: false, amountMatch: false })
+    setConfirmRef('')
+    setConfirmDate(getWibDateStr())
+    setConfirmProof(null)
+    setConfirmProofError('')
+  }
+
+  const closeConfirmPayout = () => {
+    if (confirmSubmitting) return
+    setConfirmTarget(null)
+    setConfirmStep(1)
+  }
+
+  const handleConfirmProofChange = async (file: File | null) => {
+    setConfirmProofError('')
+    if (!file) {
+      setConfirmProof(null)
+      return
+    }
+    if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
+      setConfirmProof(null)
+      setConfirmProofError('Format bukti harus PNG, JPG/JPEG, atau WebP.')
+      return
+    }
+    try {
+      const compressed = await compressImageFile(file, CONFIRM_MAX_PROOF_BYTES)
+      if (compressed.size > CONFIRM_MAX_PROOF_BYTES) {
+        setConfirmProof(null)
+        setConfirmProofError('Ukuran bukti transfer melebihi 2 MB.')
+        return
+      }
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result || ''))
+        reader.onerror = () => reject(new Error('Gagal membaca berkas bukti.'))
+        reader.readAsDataURL(compressed)
+      })
+      if (!dataUrl.startsWith('data:image/')) {
+        setConfirmProof(null)
+        setConfirmProofError('Berkas bukti bukan gambar yang valid.')
+        return
+      }
+      setConfirmProof({
+        dataUrl,
+        mime: compressed.type || file.type,
+        name: compressed.name || file.name,
+      })
+    } catch (err: any) {
+      setConfirmProof(null)
+      setConfirmProofError(err?.message || 'Gagal memproses bukti transfer.')
+    }
+  }
+
+  const submitConfirmPayout = async () => {
+    if (!confirmTarget || confirmSubmitting) return
+    const ref = confirmRef.trim()
+    if (!ref) {
+      alert('Nomor referensi transfer wajib diisi.')
+      return
+    }
+    if (!confirmDate) {
+      alert('Tanggal transfer wajib diisi.')
+      return
+    }
+    setConfirmSubmitting(true)
+    let claimedPayoutId: number | null =
+      confirmTarget.kind === 'manual' ? confirmTarget.payoutId : null
+    try {
+      if (confirmTarget.kind === 'manual') {
+        setApprovingManualId(confirmTarget.payoutId)
+      } else {
+        setClaimingId(confirmTarget.tenantId)
+        const claimed = await api.finance.claimPayout(confirmTarget.tenantId, date)
+        claimedPayoutId = claimed.payoutId
+      }
+      if (!claimedPayoutId) throw new Error('Data payout tidak ditemukan.')
+      await api.finance.approveManual(claimedPayoutId, {
+        reference_no: ref,
+        transfer_date: confirmDate,
+        proof_data: confirmProof?.dataUrl,
+        proof_mime: confirmProof?.mime,
+      })
+      setSuccessToast(
+        `Pencairan "${confirmTarget.tenantName}" berhasil dikonfirmasi (Ref: ${ref}).`
+      )
+      setTimeout(() => setSuccessToast(''), 4000)
+      setConfirmTarget(null)
+      setConfirmStep(1)
+      await loadPayouts(date, true)
+      if (selectedTenantId !== null) {
+        await loadDetail(selectedTenantId, date, { silent: true })
+      }
+    } catch (err: any) {
+      alert(
+        err?.message ||
+          `Gagal mengonfirmasi pencairan untuk "${confirmTarget.tenantName}".`
+      )
+      await loadPayouts(date, true)
+      if (selectedTenantId !== null) {
+        await loadDetail(selectedTenantId, date, { silent: true })
+      }
+    } finally {
+      setConfirmSubmitting(false)
+      setApprovingManualId(null)
+      setClaimingId(null)
+    }
+  }
+
+  const handleApproveManual = (payoutId: number, tenantName: string, amount?: number) => {
+    openConfirmPayout({
+      kind: 'manual',
+      payoutId,
+      tenantName,
+      amount: amount ?? detail?.pending?.amount ?? 0,
+    })
+  }
+
+  const handleRejectPendingPayout = async (
+    payoutId: number | null | undefined,
+    tenantName: string
+  ) => {
+    if (!payoutId) {
+      alert('Data payout tidak ditemukan.')
+      return
+    }
+    const reason = window.prompt(
+      `Tolak / batalkan pencairan pending untuk "${tenantName}". Tulis alasan:`,
+      'Ditolak Biro Keuangan.'
+    )
+    if (reason === null) return
+    if (!reason.trim()) {
+      alert('Alasan penolakan wajib diisi.')
+      return
+    }
+    try {
+      setCancellingPayoutId(payoutId)
+      await api.finance.cancelPayout(payoutId, reason.trim())
+      setSuccessToast(`Pencairan "${tenantName}" telah ditolak`)
+      setTimeout(() => setSuccessToast(''), 3500)
+      await loadPayouts(date, true)
+      if (selectedTenantId !== null) {
+        await loadDetail(selectedTenantId, date, { silent: true })
+      }
+    } catch (err: any) {
+      alert(err?.message || 'Gagal menolak pencairan.')
+    } finally {
+      setCancellingPayoutId(null)
+    }
+  }
+
   const handleCopySummary = () => {
     if (!breakdownData) return
     const lines = [
@@ -481,25 +693,9 @@ export default function FinancePayoutsPage() {
     }).format(val || 0)
   }
 
-  const handleMarkTransferred = async (id: number, name: string, amount: number) => {
+  const handleMarkTransferred = (id: number, name: string, amount: number) => {
     if (claimingId !== null) return
-    if (!window.confirm(`Buat pengajuan pencairan kas sebesar ${formatRupiah(amount)} untuk "${name}"?`))
-      return
-
-    try {
-      setClaimingId(id)
-      const res = await api.finance.claimPayout(id, date)
-      await loadPayouts(date, true)
-      setSuccessToast(
-        `Pengajuan pencairan ${res.receiptNo ? `(${res.receiptNo}) ` : ''}untuk ${name} dibuat — menunggu konfirmasi tenant`
-      )
-      setTimeout(() => setSuccessToast(''), 4000)
-    } catch (err: any) {
-      alert(err.message || 'Gagal menyimpan pencairan kas ke database')
-      await loadPayouts(date, true)
-    } finally {
-      setClaimingId(null)
-    }
+    openConfirmPayout({ kind: 'claim', tenantId: id, tenantName: name, amount })
   }
 
   const handleResetPendingTimer = async () => {
@@ -585,6 +781,41 @@ export default function FinancePayoutsPage() {
     : 0
   const detailCandidates = detail ? candidateDateList(detail) : []
 
+  const payoutList: any[] = data?.payouts || []
+  const pendingBankCount =
+    data?.pendingBankChangesCount ??
+    payoutList.filter((item) => item.bankChangePending).length
+  const pendingApprovalCount = payoutList.filter((item) =>
+    isPendingApprovalStatus(
+      item.payoutStatus ?? (item.transferred ? 'transferred' : null)
+    )
+  ).length
+  const expiredPendingCount =
+    data?.expiredPendingCount ??
+    payoutList.filter((item) => item.isExpiredPending).length
+  const detailPendingExpired = Boolean(
+    detail?.pending &&
+      (detail.pending.is_expired ||
+        detail.pending.isExpiredPending ||
+        pendingRemaining <= 0)
+  )
+  const detailPendingVoucherCount =
+    detail?.pending?.dates?.reduce((sum, d) => sum + (d.voucher_count || 0), 0) || 0
+
+  const scrollToPayoutList = () => {
+    const target =
+      document.querySelector('[data-pending-bank="true"]') ||
+      document.getElementById('payouts-list')
+    target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+
+  const scrollToExpiredPayouts = () => {
+    const target =
+      document.querySelector('[data-expired-pending="true"]') ||
+      document.getElementById('payouts-list')
+    target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+
   return (
     <div className="space-y-6">
       {/* Toast Notification */}
@@ -592,6 +823,53 @@ export default function FinancePayoutsPage() {
         <div className="fixed top-20 right-6 z-50 bg-emerald-600 text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-2.5">
           <CheckCircle2 className="w-5 h-5" strokeWidth={1.5} />
           <span className="text-xs font-semibold">{successToast}</span>
+        </div>
+      )}
+
+      {/* Banner notifikasi item yang menunggu proses */}
+      {pendingBankCount > 0 && (
+        <div className="bg-red-600 text-white px-4 py-3.5 rounded-2xl flex flex-wrap items-center justify-between gap-3 text-xs shadow-card">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" strokeWidth={1.5} />
+            <div>
+              <div className="font-bold text-sm">
+                🔴 {pendingBankCount} STAN MENUNGGU VERIFIKASI REKENING
+              </div>
+              <div className="text-white/90 mt-0.5">
+                Ada perubahan rekening yang perlu Anda proses.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={scrollToPayoutList}
+            className="min-h-[36px] px-4 py-2 rounded-xl bg-white text-red-700 font-bold text-xs hover:bg-red-50 transition-colors cursor-pointer"
+          >
+            Lihat Semua
+          </button>
+        </div>
+      )}
+
+      {pendingApprovalCount > 0 && (
+        <div className="bg-orange-50 border border-orange-300 text-orange-800 px-4 py-3.5 rounded-2xl flex flex-wrap items-center justify-between gap-3 text-xs shadow-card">
+          <div className="flex items-start gap-2.5">
+            <Clock className="w-5 h-5 shrink-0 mt-0.5 text-orange-600" strokeWidth={1.5} />
+            <div>
+              <div className="font-bold text-sm">
+                🟠 {pendingApprovalCount} PENCAIRAN MENUNGGU APPROVE
+              </div>
+              <div className="text-orange-700 mt-0.5">
+                Ada pengajuan pencairan yang perlu ditindaklanjuti.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={scrollToPayoutList}
+            className="min-h-[36px] px-4 py-2 rounded-xl bg-orange-500 text-white font-bold text-xs hover:bg-orange-600 transition-colors cursor-pointer"
+          >
+            Lihat Semua
+          </button>
         </div>
       )}
 
@@ -632,7 +910,14 @@ export default function FinancePayoutsPage() {
                 : 'bg-surface border-line text-muted hover:text-ink hover:bg-accent-soft'
             }`}
           >
-            {t.label}
+            <span className="inline-flex items-center gap-1.5">
+              <span>{t.label}</span>
+              {t.id === 'payouts' && pendingBankCount > 0 && (
+                <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold">
+                  {pendingBankCount}
+                </span>
+              )}
+            </span>
           </button>
         ))}
       </div>
@@ -942,6 +1227,34 @@ export default function FinancePayoutsPage() {
         }
       />
 
+      {/* Banner pencairan pending yang sudah melewati batas konfirmasi kasir */}
+      {expiredPendingCount > 0 && (
+        <div className="bg-amber-100 border border-amber-400 text-amber-900 px-4 py-4 rounded-2xl flex flex-wrap items-center justify-between gap-3 text-xs shadow-card">
+          <div className="flex items-start gap-3">
+            <span className="text-3xl leading-none shrink-0" aria-hidden="true">
+              ⚠️
+            </span>
+            <div>
+              <div className="font-bold text-sm">
+                {expiredPendingCount} PENCAIRAN BELUM DIKONFIRMASI KASIR
+              </div>
+              <div className="text-amber-800 mt-1 leading-relaxed">
+                Kasir tidak mengonfirmasi dalam batas waktu.
+                <br />
+                Silakan periksa dan setujui manual jika dana sudah cair.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={scrollToExpiredPayouts}
+            className="min-h-[36px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs transition-colors cursor-pointer"
+          >
+            Lihat Semua
+          </button>
+        </div>
+      )}
+
       {/* Summary KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <KpiCard
@@ -971,7 +1284,7 @@ export default function FinancePayoutsPage() {
       </div>
 
       {/* Payouts Table */}
-      <Card padding="none" className="overflow-hidden">
+      <Card padding="none" id="payouts-list" className="overflow-hidden scroll-mt-4">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
@@ -1005,16 +1318,31 @@ export default function FinancePayoutsPage() {
                 data.payouts.map((item: any, idx: number) => {
                   const payoutStatus: 'pending' | 'transferred' | 'cancelled' | 'disputed' | null =
                     item.payoutStatus ?? (item.transferred ? 'transferred' : null)
+                  const isExpiredPending = Boolean(item.isExpiredPending)
                   return (
                     <tr
                       key={item.id}
+                      data-pending-bank={item.bankChangePending ? 'true' : undefined}
+                      data-expired-pending={isExpiredPending ? 'true' : undefined}
                       onClick={() => selectTenant(item.id)}
                       className={`hover:bg-accent-soft/55 transition-colors cursor-pointer ${
-                        selectedTenantId === item.id
-                          ? 'bg-accent-soft/75'
-                          : idx % 2 === 1
-                            ? 'bg-frame-bg/45'
-                            : 'bg-surface'
+                        isExpiredPending
+                          ? `border-l-4 border-amber-500 bg-amber-50 hover:bg-amber-100/70 ${
+                              selectedTenantId === item.id ? 'ring-1 ring-amber-300' : ''
+                            }`
+                          : item.bankChangePending
+                            ? `border-l-4 border-red-500 bg-red-50 hover:bg-red-100/70 ${
+                                selectedTenantId === item.id ? 'ring-1 ring-red-300' : ''
+                              }`
+                            : isPendingApprovalStatus(payoutStatus) && item.amount > 0
+                              ? `border-l-4 border-orange-500 bg-orange-50 hover:bg-orange-100/70 ${
+                                  selectedTenantId === item.id ? 'ring-1 ring-orange-300' : ''
+                                }`
+                              : selectedTenantId === item.id
+                                ? 'bg-accent-soft/75'
+                                : idx % 2 === 1
+                                  ? 'bg-frame-bg/45'
+                                  : 'bg-surface'
                       }`}
                     >
                       <td className="py-3.5 px-4">
@@ -1047,23 +1375,10 @@ export default function FinancePayoutsPage() {
                           </div>
                           {item.bankChangePending && (
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              <StatusPill label="Rekening baru" variant="warning" icon={AlertTriangle} />
-                              {!isAdmin && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    handleVerifyBank(item.id, item.name)
-                                  }}
-                                  disabled={verifyingBankId === item.id}
-                                  className="min-h-[28px] px-2 rounded-lg bg-good-soft hover:bg-good/20 text-good-text text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                                >
-                                  <ShieldCheck className="w-3 h-3" />
-                                  <span>
-                                    {verifyingBankId === item.id ? 'Memproses...' : 'Verifikasi'}
-                                  </span>
-                                </button>
-                              )}
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-700 border border-red-300">
+                                <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
+                                Rekening baru
+                              </span>
                             </div>
                           )}
                         </div>
@@ -1084,6 +1399,107 @@ export default function FinancePayoutsPage() {
                       </td>
 
                       <td className="py-4 px-4 text-right align-top min-w-[210px] whitespace-nowrap">
+                        {item.bankChangePending && (
+                          <div className="flex items-center justify-end gap-2 mb-1.5">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleVerifyBank(item.id, item.name)
+                              }}
+                              disabled={verifyingBankId === item.id}
+                              title="Verifikasi rekening"
+                              aria-label={`Verifikasi rekening ${item.name}`}
+                              className="min-w-[30px] min-h-[30px] inline-flex items-center justify-center rounded-lg bg-green-600 hover:bg-green-700 text-white transition-colors disabled:opacity-50 cursor-pointer"
+                            >
+                              {verifyingBankId === item.id ? (
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <CheckCircle2 className="w-4 h-4" strokeWidth={2} />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleRejectBank(item.id, item.name)
+                              }}
+                              disabled={verifyingBankId === item.id}
+                              title="Tolak perubahan rekening"
+                              aria-label={`Tolak perubahan rekening ${item.name}`}
+                              className="min-w-[30px] min-h-[30px] inline-flex items-center justify-center rounded-lg bg-red-600 hover:bg-red-700 text-white transition-colors disabled:opacity-50 cursor-pointer"
+                            >
+                              <XCircle className="w-4 h-4" strokeWidth={2} />
+                            </button>
+                          </div>
+                        )}
+                        {isExpiredPending ? (
+                          <div className="flex items-center justify-end gap-1.5 mb-1.5 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void handleApproveManual(item.payoutId, item.name, item.amount)
+                              }}
+                              disabled={
+                                !item.payoutId ||
+                                approvingManualId === item.payoutId
+                              }
+                              className="min-h-[28px] px-2.5 py-1 rounded-lg bg-green-600 hover:bg-green-700 text-white text-[10px] font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              {approvingManualId === item.payoutId
+                                ? 'Memproses...'
+                                : '✅ Setujui Manual'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void handleRejectPendingPayout(
+                                  item.payoutId,
+                                  item.name
+                                )
+                              }}
+                              disabled={cancellingPayoutId === item.payoutId}
+                              className="min-h-[28px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[10px] font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                            >
+                              <XCircle className="w-3 h-3" />
+                              {cancellingPayoutId === item.payoutId
+                                ? 'Memproses...'
+                                : '❌ Batalkan'}
+                            </button>
+                          </div>
+                        ) : isPendingApprovalStatus(payoutStatus) && item.amount > 0 ? (
+                          <div className="flex items-center justify-end gap-1.5 mb-1.5">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleApprovePendingPayout(item.id)
+                              }}
+                              className="min-h-[28px] px-2.5 py-1 rounded-lg bg-green-600 hover:bg-green-700 text-white text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void handleRejectPendingPayout(
+                                  item.payoutId,
+                                  item.name
+                                )
+                              }}
+                              disabled={cancellingPayoutId === item.payoutId}
+                              className="min-h-[28px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[10px] font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                            >
+                              <XCircle className="w-3 h-3" />
+                              {cancellingPayoutId === item.payoutId ? 'Memproses...' : 'Tolak'}
+                            </button>
+                          </div>
+                        ) : null}
                         {item.amount === 0 ? (
                           <span className="text-ink-muted italic text-[11px]">Nihil</span>
                         ) : payoutStatus === 'transferred' ? (
@@ -1118,14 +1534,30 @@ export default function FinancePayoutsPage() {
                           </div>
                         ) : payoutStatus === 'pending' ? (
                           <div className="flex flex-col items-end gap-2">
-                            <div className="flex items-center justify-end gap-2.5">
-                              <StatusPill label="Menunggu konfirmasi" variant="cyan" icon={Clock} />
-                              {item.receiptNo && (
-                                <span className="text-[11px] font-mono text-ink-muted">
-                                  {item.receiptNo}
+                            {isExpiredPending ? (
+                              <>
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-700 border border-amber-300">
+                                  <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
+                                  ⚠️ Belum Dikonfirmasi Kasir
                                 </span>
-                              )}
-                            </div>
+                                <span className="text-[11px] font-bold text-red-600">
+                                  Batas waktu: Habis
+                                </span>
+                              </>
+                            ) : (
+                              <div className="flex items-center justify-end gap-2.5">
+                                <StatusPill
+                                  label="Menunggu konfirmasi"
+                                  variant="cyan"
+                                  icon={Clock}
+                                />
+                                {item.receiptNo && (
+                                  <span className="text-[11px] font-mono text-ink-muted">
+                                    {item.receiptNo}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </div>
                         ) : (
                           <div className="inline-flex flex-col items-end gap-1.5">
@@ -1191,7 +1623,7 @@ export default function FinancePayoutsPage() {
 
       {/* Panel Rincian Stan */}
       {selectedTenantId !== null && (
-        <Card padding="sm" className="space-y-5">
+        <Card padding="sm" id="tenant-detail-panel" className="space-y-5 scroll-mt-4">
           {detailLoading && !detail ? (
             <div className="py-10 text-center text-xs text-ink-secondary">
               <div className="inline-block w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin mb-2"></div>
@@ -1210,9 +1642,13 @@ export default function FinancePayoutsPage() {
             </div>
           ) : detail ? (
             <>
-              <div className="flex items-start justify-between gap-3">
+              <div
+                className={`flex items-start justify-between gap-3 ${
+                  detail.tenant.bankChangePending ? 'border-b-2 border-red-500 pb-3' : ''
+                }`}
+              >
                 <div>
-                  <div className="text-sm font-bold text-ink flex items-center gap-2">
+                  <div className="text-sm font-bold text-ink flex items-center gap-2 flex-wrap">
                     {detail.tenant.name}
                     {detail.tenant.active ? (
                       <Badge tone="emerald">Aktif</Badge>
@@ -1223,10 +1659,10 @@ export default function FinancePayoutsPage() {
                       <Badge tone="amber">Tutup Sementara</Badge>
                     )}
                     {detail.tenant.bankChangePending && (
-                      <Badge tone="amber">
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-700 border border-red-300">
                         <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
                         Rekening perlu verifikasi
-                      </Badge>
+                      </span>
                     )}
                   </div>
                   <div className="text-[11px] text-ink-secondary mt-0.5">
@@ -1244,15 +1680,46 @@ export default function FinancePayoutsPage() {
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                <div className="bg-subtle rounded-xl px-4 py-3 flex items-start gap-2">
-                  <Landmark className="w-4 h-4 text-accent shrink-0 mt-0.5" strokeWidth={1.5} />
-                  <div>
+                <div
+                  className={`rounded-xl px-4 py-3 flex items-start gap-2 ${
+                    detail.tenant.bankChangePending
+                      ? 'bg-red-50 border border-red-200'
+                      : 'bg-subtle'
+                  }`}
+                >
+                  <Landmark
+                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                      detail.tenant.bankChangePending ? 'text-red-600' : 'text-accent'
+                    }`}
+                    strokeWidth={1.5}
+                  />
+                  <div className="min-w-0 flex-1">
                     <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
                       Rekening Tujuan
                     </div>
-                    <div className="font-mono font-semibold text-ink">
-                      {detail.tenant.bankName || '-'} {detail.tenant.bankAccount || '-'}
-                    </div>
+                    {detail.tenant.bankChangePending ? (
+                      <div className="space-y-1.5 mt-1">
+                        {(detail.tenant.oldBankName || detail.tenant.oldBankAccount) && (
+                          <div className="font-mono text-gray-400 line-through">
+                            {detail.tenant.oldBankName || '-'}{' '}
+                            {detail.tenant.oldBankAccount || '-'}
+                          </div>
+                        )}
+                        <div className="bg-yellow-100 border border-yellow-300 rounded-lg px-2 py-1.5">
+                          <div className="text-[9px] font-bold uppercase tracking-wider text-amber-800">
+                            Menunggu Verifikasi
+                          </div>
+                          <div className="font-mono font-semibold text-ink">
+                            {detail.tenant.bankName || '-'}{' '}
+                            {detail.tenant.bankAccount || '-'}
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="font-mono font-semibold text-ink">
+                        {detail.tenant.bankName || '-'} {detail.tenant.bankAccount || '-'}
+                      </div>
+                    )}
                     {detail.tenant.bankChangedAt && (
                       <div className="text-[10px] text-ink-muted mt-0.5">
                         Diubah: {formatDateTimeWib(detail.tenant.bankChangedAt)}
@@ -1276,23 +1743,83 @@ export default function FinancePayoutsPage() {
                 </div>
               </div>
 
+              {detail.tenant.bankChangePending && (
+                <div className="flex flex-row items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => handleVerifyBank(detail.tenant.id, detail.tenant.name)}
+                    disabled={verifyingBankId === detail.tenant.id}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-green-600 hover:bg-green-700 text-white font-semibold text-xs inline-flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
+                  >
+                    {verifyingBankId === detail.tenant.id ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4" strokeWidth={2} />
+                    )}
+                    <span>
+                      {verifyingBankId === detail.tenant.id
+                        ? 'Memproses...'
+                        : 'Verifikasi Rekening'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRejectBank(detail.tenant.id, detail.tenant.name)}
+                    disabled={verifyingBankId === detail.tenant.id}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-semibold text-xs inline-flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
+                  >
+                    <XCircle className="w-4 h-4" strokeWidth={2} />
+                    <span>Tolak Perubahan</span>
+                  </button>
+                </div>
+              )}
+
               {/* Pending payout + countdown */}
               {detail.pending && (
-                <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 space-y-2 text-xs">
+                <div
+                  className={`rounded-2xl border px-4 py-3 space-y-2 text-xs ${
+                    detailPendingExpired
+                      ? 'border-amber-400 bg-amber-100'
+                      : 'border-amber-200 bg-amber-50'
+                  }`}
+                >
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-2">
                       <Badge tone="amber" dot>
-                        Menunggu konfirmasi tenant
+                        {detailPendingExpired
+                          ? '⚠️ Belum Dikonfirmasi Kasir'
+                          : 'Menunggu konfirmasi tenant'}
                       </Badge>
                       <span className="font-mono font-bold text-ink">
                         {formatRupiah(detail.pending.amount)}
                       </span>
                     </div>
-                    <div className="flex items-center gap-1.5 font-mono font-bold text-amber-900 tabular-nums">
+                    <div
+                      className={`flex items-center gap-1.5 font-mono font-bold tabular-nums ${
+                        detailPendingExpired ? 'text-red-600' : 'text-amber-900'
+                      }`}
+                    >
                       <Clock className="w-3.5 h-3.5" strokeWidth={1.5} />
-                      {formatCountdown(pendingRemaining)}
+                      {detailPendingExpired
+                        ? 'Batas waktu: Habis'
+                        : formatCountdown(pendingRemaining)}
                     </div>
                   </div>
+                  {detailPendingExpired && (
+                    <div className="rounded-xl bg-amber-50 border border-amber-300 px-3 py-2 space-y-1">
+                      <div className="text-[11px] font-semibold text-amber-900">
+                        Kasir tidak konfirmasi dalam 15 menit
+                      </div>
+                      <div className="text-[11px] text-amber-800">
+                        {formatRupiah(detail.pending.amount)} ·{' '}
+                        {detailPendingVoucherCount} voucher
+                        {detail.pending.dates.length > 0 &&
+                          ` · ${detail.pending.dates
+                            .map((d) => formatDateLabel(d.date))
+                            .join(', ')}`}
+                      </div>
+                    </div>
+                  )}
                   <div className="text-[11px] text-amber-800">
                     Diajukan {formatDateTimeWib(detail.pending.created_at)}
                     {detail.pending.dates.length > 0 && (
@@ -1303,23 +1830,42 @@ export default function FinancePayoutsPage() {
                       </span>
                     )}
                   </div>
+                  {detailPendingExpired && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleApproveManual(detail.pending!.id, detail.tenant.name, detail.pending!.amount)
+                      }
+                      disabled={approvingManualId === detail.pending.id}
+                      className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-green-600 hover:bg-green-700 text-white font-bold text-xs inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-4 h-4" strokeWidth={2} />
+                      {approvingManualId === detail.pending.id
+                        ? 'Memproses...'
+                        : '✅ SETUJUI MANUAL & TANDAI CAIR'}
+                    </button>
+                  )}
                   {!isAdmin && (
                     <div className="flex flex-wrap gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={handleResetPendingTimer}
-                        disabled={pendingAction !== null}
-                        className="min-h-[36px] px-3 py-1.5 rounded-xl bg-surface hover:bg-frame-bg border border-amber-300 text-amber-900 font-semibold text-[11px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                      >
-                        {pendingAction === 'reset' ? 'Memproses...' : 'Reset waktu 15 menit'}
-                      </button>
+                      {!detailPendingExpired && (
+                        <button
+                          type="button"
+                          onClick={handleResetPendingTimer}
+                          disabled={pendingAction !== null}
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl bg-surface hover:bg-frame-bg border border-amber-300 text-amber-900 font-semibold text-[11px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          {pendingAction === 'reset'
+                            ? 'Memproses...'
+                            : 'Reset waktu 15 menit'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={handleCancelPending}
                         disabled={pendingAction !== null}
                         className="min-h-[36px] px-3 py-1.5 rounded-xl bg-surface hover:bg-rose-50 border border-rose-300 text-rose-700 font-semibold text-[11px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                       >
-                        {pendingAction === 'cancel' ? 'Memproses...' : 'Tandai kedaluwarsa'}
+                        {pendingAction === 'cancel' ? 'Memproses...' : 'Batalkan'}
                       </button>
                     </div>
                   )}
@@ -1485,6 +2031,40 @@ export default function FinancePayoutsPage() {
                             Tanggal dicakup: {h.dates.map((d) => formatDateLabel(d.date)).join(', ')}
                           </div>
                         )}
+                        {(h.reference_no || h.referenceNo || h.transfer_date || h.transferDate || h.proof_url || h.proofUrl) && (
+                          <div className="text-[11px] text-ink-secondary flex flex-wrap items-center gap-1.5">
+                            {h.reference_no || h.referenceNo ? (
+                              <span>No. Ref: {h.reference_no || h.referenceNo}</span>
+                            ) : null}
+                            {(h.reference_no || h.referenceNo) && (h.transfer_date || h.transferDate) ? (
+                              <span>·</span>
+                            ) : null}
+                            {h.transfer_date || h.transferDate ? (
+                              <span>Tanggal: {formatDateLabel(String(h.transfer_date || h.transferDate))}</span>
+                            ) : null}
+                            {(h.proof_url || h.proofUrl) ? (
+                              <>
+                                <span>·</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setProofModal({
+                                      proofData: String(h.proof_url || h.proofUrl),
+                                      referenceNo: h.reference_no || h.referenceNo || undefined,
+                                      transferDate:
+                                        h.transfer_date || h.transferDate
+                                          ? formatDateLabel(String(h.transfer_date || h.transferDate))
+                                          : undefined,
+                                    })
+                                  }
+                                  className="text-accent underline font-semibold hover:opacity-80 cursor-pointer"
+                                >
+                                  Lihat Bukti
+                                </button>
+                              </>
+                            ) : null}
+                          </div>
+                        )}
                         {h.dispute_reason && (
                           <div className="text-[11px] text-rose-700">
                             Sanggahan: {h.dispute_reason}
@@ -1506,6 +2086,185 @@ export default function FinancePayoutsPage() {
       )}
         </>
       )}
+
+      {/* Modal konfirmasi pencairan 2 langkah */}
+      {confirmTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-payout-title"
+        >
+          <div className="w-full max-w-md bg-surface rounded-2xl shadow-xl border border-line overflow-hidden max-h-[90vh] flex flex-col">
+            <div className="px-5 py-4 border-b border-line flex items-start justify-between gap-3">
+              <div>
+                <h3 id="confirm-payout-title" className="text-sm font-bold text-ink">
+                  {confirmStep === 1 ? 'Konfirmasi Pencairan — Langkah 1/2' : 'Detail Transfer — Langkah 2/2'}
+                </h3>
+                <p className="text-[11px] text-ink-secondary mt-0.5">
+                  {confirmTarget.kind === 'claim' ? 'Cairkan kas stan' : 'Setujui manual'} ·{' '}
+                  <span className="font-semibold text-ink">{confirmTarget.tenantName}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeConfirmPayout}
+                disabled={confirmSubmitting}
+                aria-label="Tutup"
+                className="min-w-[32px] min-h-[32px] inline-flex items-center justify-center rounded-lg hover:bg-subtle text-ink-secondary disabled:opacity-50 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-5 py-4 space-y-4 overflow-y-auto">
+              <div className="rounded-xl bg-subtle border border-line px-4 py-3 text-xs space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-ink-secondary">Nominal pencairan</span>
+                  <span className="font-mono font-bold text-emerald-700">
+                    {formatRupiah(confirmTarget.amount)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-ink-secondary">Stan</span>
+                  <span className="font-semibold text-ink">{confirmTarget.tenantName}</span>
+                </div>
+              </div>
+
+              {confirmStep === 1 ? (
+                <>
+                  <div className="space-y-2.5">
+                    <label className="flex items-start gap-2.5 text-xs text-ink cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={confirmChecks.transferred}
+                        onChange={(e) =>
+                          setConfirmChecks((prev) => ({ ...prev, transferred: e.target.checked }))
+                        }
+                        className="mt-0.5 w-4 h-4 accent-accent cursor-pointer"
+                      />
+                      <span>Dana sudah ditransfer ke rekening stan tujuan</span>
+                    </label>
+                    <label className="flex items-start gap-2.5 text-xs text-ink cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={confirmChecks.amountMatch}
+                        onChange={(e) =>
+                          setConfirmChecks((prev) => ({ ...prev, amountMatch: e.target.checked }))
+                        }
+                        className="mt-0.5 w-4 h-4 accent-accent cursor-pointer"
+                      />
+                      <span>Nominal transfer sesuai dengan jumlah pencairan</span>
+                    </label>
+                  </div>
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={closeConfirmPayout}
+                      className="min-h-[40px] px-4 py-2 rounded-xl border border-line bg-surface hover:bg-subtle text-ink font-semibold text-xs cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmStep(2)}
+                      disabled={!confirmChecks.transferred || !confirmChecks.amountMatch}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-accent-ink font-bold text-xs disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      Lanjut
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-ink" htmlFor="confirm-ref">
+                      Nomor referensi transfer <span className="text-rose-600">*</span>
+                    </label>
+                    <input
+                      id="confirm-ref"
+                      type="text"
+                      value={confirmRef}
+                      onChange={(e) => setConfirmRef(e.target.value)}
+                      maxLength={120}
+                      placeholder="Contoh: TRX-20261223-001"
+                      className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-line bg-surface text-xs text-ink focus:outline-none focus:ring-2 focus:ring-accent/40"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-ink" htmlFor="confirm-date">
+                      Tanggal transfer <span className="text-rose-600">*</span>
+                    </label>
+                    <input
+                      id="confirm-date"
+                      type="date"
+                      value={confirmDate}
+                      onChange={(e) => setConfirmDate(e.target.value)}
+                      className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-line bg-surface text-xs text-ink focus:outline-none focus:ring-2 focus:ring-accent/40"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-ink" htmlFor="confirm-proof">
+                      Bukti transfer <span className="text-ink-muted font-normal">(opsional, maks 2 MB)</span>
+                    </label>
+                    <input
+                      id="confirm-proof"
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0] ?? null
+                        void handleConfirmProofChange(f)
+                      }}
+                      className="w-full text-xs text-ink-secondary file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:bg-accent file:text-accent-ink file:font-semibold file:text-xs file:cursor-pointer"
+                    />
+                    {confirmProofError && (
+                      <div className="text-[11px] text-rose-600">{confirmProofError}</div>
+                    )}
+                    {confirmProof && (
+                      <div className="rounded-xl border border-line overflow-hidden bg-subtle">
+                        <img
+                          src={confirmProof.dataUrl}
+                          alt="Pratinjau bukti transfer"
+                          className="w-full max-h-40 object-contain"
+                        />
+                        <div className="px-2.5 py-1.5 text-[10px] text-ink-muted truncate">
+                          {confirmProof.name}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex justify-between gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmStep(1)}
+                      disabled={confirmSubmitting}
+                      className="min-h-[40px] px-4 py-2 rounded-xl border border-line bg-surface hover:bg-subtle text-ink font-semibold text-xs disabled:opacity-50 cursor-pointer"
+                    >
+                      Kembali
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void submitConfirmPayout()}
+                      disabled={confirmSubmitting || !confirmRef.trim()}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-green-600 hover:bg-green-700 text-white font-bold text-xs inline-flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-4 h-4" strokeWidth={2} />
+                      {confirmSubmitting ? 'Memproses...' : 'Konfirmasi Pencairan'}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+      <ProofModal
+        isOpen={proofModal !== null}
+        onClose={() => setProofModal(null)}
+        proofData={proofModal?.proofData ?? ''}
+        referenceNo={proofModal?.referenceNo}
+        transferDate={proofModal?.transferDate}
+      />
     </div>
   )
 }

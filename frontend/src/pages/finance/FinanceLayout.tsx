@@ -25,16 +25,30 @@ export default function FinanceLayout() {
   const [loading, setLoading] = useState(true)
   const [demoMode, setDemoMode] = useState(false)
   const [stalls, setStalls] = useState<Array<{ id: number; name: string; stall: string }>>([])
+  const [pendingBankCount, setPendingBankCount] = useState(0)
+  const [pendingExpiredCount, setPendingExpiredCount] = useState(0)
 
   useEffect(() => {
     const onUnauthorized = () => {
       setSession(null)
       navigate('/finance/masuk', { replace: true })
     }
+    const onPendingBank = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ count?: number }>).detail
+      if (typeof detail?.count === 'number') setPendingBankCount(detail.count)
+    }
+    const onPendingExpired = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ count?: number }>).detail
+      if (typeof detail?.count === 'number') setPendingExpiredCount(detail.count)
+    }
     window.addEventListener(AUTH_EXPIRED_EVENT, onUnauthorized)
+    window.addEventListener('finance-pending-bank', onPendingBank)
+    window.addEventListener('finance-pending-expired', onPendingExpired)
     checkAuth()
     return () => {
       window.removeEventListener(AUTH_EXPIRED_EVENT, onUnauthorized)
+      window.removeEventListener('finance-pending-bank', onPendingBank)
+      window.removeEventListener('finance-pending-expired', onPendingExpired)
     }
   }, [navigate])
 
@@ -53,15 +67,22 @@ export default function FinanceLayout() {
           .catch(() => {})
         api.finance
           .getPayouts()
-          .then((p) =>
+          .then((p) => {
+            const list = p.payouts || []
             setStalls(
-              (p.payouts || []).map((x) => ({
+              list.map((x) => ({
                 id: x.id,
                 name: x.name,
                 stall: x.stall || '',
               }))
             )
-          )
+            setPendingBankCount(
+              p.pendingBankChangesCount ?? list.filter((x) => x.bankChangePending).length
+            )
+            setPendingExpiredCount(
+              p.expiredPendingCount ?? list.filter((x) => x.isExpiredPending).length
+            )
+          })
           .catch(() => {})
       }
     } catch {
@@ -156,8 +177,23 @@ export default function FinanceLayout() {
           to: '/finance/pencairan',
           label: 'Rekap pencairan',
           icon: HandCoins,
-          badge: '16:00',
-          badgeVariant: 'accent',
+          badge:
+            pendingBankCount > 0
+              ? pendingBankCount
+              : pendingExpiredCount > 0
+                ? pendingExpiredCount
+                : '16:00',
+          badgeVariant:
+            pendingBankCount > 0
+              ? 'danger'
+              : pendingExpiredCount > 0
+                ? 'warning'
+                : 'accent',
+          secondaryBadge:
+            pendingBankCount > 0 && pendingExpiredCount > 0
+              ? pendingExpiredCount
+              : undefined,
+          secondaryBadgeVariant: 'warning',
         },
       ],
     },

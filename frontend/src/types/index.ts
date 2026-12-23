@@ -389,6 +389,8 @@ export interface TenantPayoutItem {
   dates: TenantPayoutDate[]
   date_from: string | null
   date_to: string | null
+  isExpiredPending?: boolean
+  expiredAt?: string | null
 }
 
 export interface TenantDailyLogItem {
@@ -494,7 +496,15 @@ export interface FinanceTenantPayoutHistoryItem {
   confirmed_by: string | null
   dispute_reason: string | null
   cancelled_reason: string | null
+  reference_no?: string | null
+  referenceNo?: string | null
+  transfer_date?: string | null
+  transferDate?: string | null
+  proof_url?: string | null
+  proofUrl?: string | null
   dates: TenantPayoutDate[]
+  isExpiredPending?: boolean
+  expiredAt?: string | null
 }
 
 export interface FinanceTenantDetailData {
@@ -506,6 +516,8 @@ export interface FinanceTenantDetailData {
     owner: string
     bankName: string
     bankAccount: string
+    oldBankName?: string | null
+    oldBankAccount?: string | null
     bankChangePending: boolean
     bankChangedAt: string | null
     active: boolean
@@ -521,6 +533,10 @@ export interface FinanceTenantDetailData {
     amount: number
     created_at: string
     remaining_seconds: number
+    is_expired?: boolean
+    isExpiredPending?: boolean
+    expired_at?: string | null
+    expiredAt?: string | null
     dates: Array<{ date: string; voucher_count: number; total_amount: number }>
   } | null
   history: FinanceTenantPayoutHistoryItem[]
@@ -616,6 +632,8 @@ export interface PayoutPending {
   amount: number
   created_at: string
   remaining_seconds: number
+  is_expired?: boolean
+  expired_at?: string | null
   dates?: Array<{ date: string; voucher_count: number; total_amount: number; status?: string }>
 }
 
@@ -649,6 +667,12 @@ export interface PayoutHistoryItem {
   confirmed_at: string | null
   dispute_reason: string | null
   cancelled_reason: string | null
+  reference_no?: string | null
+  referenceNo?: string | null
+  transfer_date?: string | null
+  transferDate?: string | null
+  proof_url?: string | null
+  proofUrl?: string | null
   dates: Array<{
     date: string
     voucher_count: number

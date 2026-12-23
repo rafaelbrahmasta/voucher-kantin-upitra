@@ -10,7 +10,9 @@ export interface AppShellNavItem {
   icon: LucideIcon
   end?: boolean
   badge?: string | number
-  badgeVariant?: 'accent' | 'warning' | 'neutral'
+  badgeVariant?: 'accent' | 'warning' | 'neutral' | 'danger'
+  secondaryBadge?: string | number
+  secondaryBadgeVariant?: 'warning' | 'danger'
 }
 
 export interface AppShellNavGroup {
@@ -34,6 +36,7 @@ export interface AppShellProps {
   userInitials: string
   onLogout?: () => void
   showLogoutInTopbar?: boolean
+  topbarActions?: React.ReactNode
   commandItems?: CommandSearchItem[]
   children: React.ReactNode
 }
@@ -60,6 +63,7 @@ export function AppShell({
   userInitials,
   onLogout,
   showLogoutInTopbar = true,
+  topbarActions,
   commandItems,
   children,
 }: AppShellProps) {
@@ -115,6 +119,8 @@ export function AppShell({
   const renderNavLink = (item: AppShellNavItem, iconOnly: boolean, onNavigate?: () => void) => {
     const Icon = item.icon
     const hasBadge = item.badge !== undefined && item.badge !== ''
+    const hasSecondaryBadge =
+      item.secondaryBadge !== undefined && item.secondaryBadge !== ''
     return (
       <NavLink
         key={item.to}
@@ -143,23 +149,53 @@ export function AppShell({
                 aria-hidden="true"
               />
               {iconOnly && hasBadge && (
-                <span className="absolute -top-1.5 -right-2 min-w-[16px] px-1 rounded-full bg-accent text-accent-ink text-[9px] font-bold leading-4 text-center tabular-nums">
+                <span
+                  className={`absolute -top-1.5 -right-2 min-w-[16px] px-1 rounded-full text-[9px] font-bold leading-4 text-center tabular-nums ${
+                    item.badgeVariant === 'danger'
+                      ? 'bg-red-600 text-white'
+                      : item.badgeVariant === 'warning'
+                        ? 'bg-amber-400 text-amber-950'
+                        : 'bg-accent text-accent-ink'
+                  }`}
+                >
                   {item.badge}
+                </span>
+              )}
+              {iconOnly && hasSecondaryBadge && (
+                <span className="absolute -bottom-1.5 -right-2 min-w-[16px] px-1 rounded-full bg-amber-400 text-amber-950 text-[9px] font-bold leading-4 text-center tabular-nums">
+                  {item.secondaryBadge}
                 </span>
               )}
             </span>
             {!iconOnly && <span className="flex-1 truncate leading-tight">{item.label}</span>}
-            {!iconOnly && hasBadge && (
-              <span
-                className={`text-[11px] font-semibold px-2 py-0.5 rounded-full tabular-nums shrink-0 ${
-                  item.badgeVariant === 'warning'
-                    ? 'bg-warn-soft text-warn-text'
-                    : item.badgeVariant === 'accent'
-                      ? 'bg-accent-soft text-accent-text'
-                      : 'bg-frame-bg text-muted'
-                }`}
-              >
-                {item.badge}
+            {!iconOnly && (hasBadge || hasSecondaryBadge) && (
+              <span className="inline-flex items-center gap-1 shrink-0">
+                {hasBadge && (
+                  <span
+                    className={`text-[11px] font-semibold px-2 py-0.5 rounded-full tabular-nums ${
+                      item.badgeVariant === 'danger'
+                        ? 'bg-red-600 text-white'
+                        : item.badgeVariant === 'warning'
+                          ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                          : item.badgeVariant === 'accent'
+                            ? 'bg-accent-soft text-accent-text'
+                            : 'bg-frame-bg text-muted'
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
+                {hasSecondaryBadge && (
+                  <span
+                    className={`text-[11px] font-semibold px-2 py-0.5 rounded-full tabular-nums ${
+                      item.secondaryBadgeVariant === 'danger'
+                        ? 'bg-red-600 text-white'
+                        : 'bg-amber-100 text-amber-800 border border-amber-300'
+                    }`}
+                  >
+                    {item.secondaryBadge}
+                  </span>
+                )}
               </span>
             )}
           </>
@@ -351,6 +387,7 @@ export function AppShell({
                   </div>
                 </div>
 
+                {topbarActions}
                 {showLogoutInTopbar && onLogout && (
                   <button
                     type="button"

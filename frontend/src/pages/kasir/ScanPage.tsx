@@ -22,6 +22,7 @@ import {
   Clock3,
   ShieldCheck,
   Power,
+  Bell,
 } from 'lucide-react'
 import { api, ApiError } from '../../services/api'
 import {
@@ -38,6 +39,8 @@ import {
 } from '../../types'
 import { BrandLogo, Card, Badge } from '../../components/ui'
 import { CommandSearchModal, CommandSearchItem } from '../../components/ui/CommandSearchModal'
+import { Toast } from '../../components/Toast'
+import { ProofModal } from '../../components/ProofModal'
 
 // ─── Tipe tampilan utama ───────────────────────────────────────────────
 type View = 'scan' | 'history' | 'payout' | 'profile'
@@ -396,6 +399,16 @@ export default function ScanPage() {
   const [profileLoading, setProfileLoading] = useState(false)
   const [profileSaving, setProfileSaving] = useState(false)
   const [profileMessage, setProfileMessage] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null)
+  const [toast, setToast] = useState<{
+    message: string
+    type: 'success' | 'error' | 'warning'
+  } | null>(null)
+  const closeToast = useCallback(() => setToast(null), [])
+  const [proofModal, setProofModal] = useState<{
+    proofData: string
+    referenceNo?: string
+    transferDate?: string
+  } | null>(null)
   const [profileForm, setProfileForm] = useState({
     name: '',
     owner: '',
@@ -443,6 +456,12 @@ export default function ScanPage() {
     amount: number
   } | null>(null)
   const [remainingSeconds, setRemainingSeconds] = useState(0)
+  const [pendingCounts, setPendingCounts] = useState({
+    payouts_awaiting_confirm: 0,
+    bank_change_rejected: 0,
+  })
+  const [notifOpen, setNotifOpen] = useState(false)
+  const [ackRejectBusy, setAckRejectBusy] = useState(false)
 
   const payoutFetchingRef = useRef(false)
   const countdownExpiredRef = useRef(false)
@@ -744,6 +763,55 @@ export default function ScanPage() {
     if (view !== 'payout' || authLoading) return
     void fetchPayoutLog()
   }, [view, authLoading, fetchPayoutLog])
+
+  const fetchPendingCounts = useCallback(async () => {
+    try {
+      const res = await api.kasir.getPendingCount()
+      setPendingCounts({
+        payouts_awaiting_confirm: Number(res.payouts_awaiting_confirm || 0),
+        bank_change_rejected: Number(res.bank_change_rejected || 0),
+      })
+    } catch {
+      /* notifikasi bersifat non-kritis */
+    }
+  }, [])
+
+  useEffect(() => {
+    if (authLoading) return
+    let stopped = false
+    const run = () => {
+      if (!stopped && !document.hidden) void fetchPendingCounts()
+    }
+    run()
+    const intervalId = window.setInterval(run, 30000)
+    const handleVisibility = () => {
+      if (!document.hidden) run()
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+    return () => {
+      stopped = true
+      window.clearInterval(intervalId)
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
+  }, [authLoading, fetchPendingCounts])
+
+  const handleOpenBankRejectNotif = async () => {
+    if (ackRejectBusy) return
+    setAckRejectBusy(true)
+    try {
+      await api.kasir.ackBankReject()
+      setPendingCounts((prev) => ({ ...prev, bank_change_rejected: 0 }))
+      setNotifOpen(false)
+      setView('profile')
+    } catch (err: any) {
+      setToast({
+        message: err?.message || 'Gagal membuka notifikasi rekening.',
+        type: 'error',
+      })
+    } finally {
+      setAckRejectBusy(false)
+    }
+  }
 
   // ── Polling 3 detik hanya saat tab Pencairan aktif & terlihat ────────
   useEffect(() => {
@@ -1266,11 +1334,17 @@ export default function ScanPage() {
             }
           : { tone: 'ok', text: 'Profil stan berhasil disimpan.' }
       )
+      setToast(
+        res.bankChangePending
+          ? { type: 'warning', message: '⚠️ Perubahan rekening menunggu verifikasi Biro Keuangan' }
+          : { type: 'success', message: '✅ Profil stan berhasil disimpan' }
+      )
     } catch (err: any) {
       setProfileMessage({
         tone: 'err',
         text: err?.message || 'Gagal menyimpan profil stan.',
       })
+      setToast({ type: 'error', message: '❌ Gagal menyimpan profil. Periksa koneksi.' })
     } finally {
       setProfileSaving(false)
     }
@@ -1301,6 +1375,7 @@ export default function ScanPage() {
           tone: 'err',
           text: 'Ukuran file terlalu besar. Maksimal 5 MB.',
         })
+        setToast({ type: 'warning', message: '⚠️ Ukuran file terlalu besar. Maksimal 5 MB.' })
         return
       }
 
@@ -1315,12 +1390,26 @@ export default function ScanPage() {
         tone: 'ok',
         text: kind === 'logo' ? 'Foto profil/logo stan berhasil diperbarui.' : 'Foto sampul stan berhasil diperbarui.',
       })
+      setToast({
+        type: 'success',
+        message:
+          kind === 'logo'
+            ? '✅ Foto profil berhasil diperbarui'
+            : '✅ Foto sampul berhasil diperbarui',
+      })
       if (kind === 'logo') setLogoPreview(null)
       else setCoverPreview(null)
     } catch (err: any) {
       setProfileMessage({
         tone: 'err',
         text: err?.message || 'Gagal mengunggah gambar.',
+      })
+      setToast({
+        type: 'error',
+        message:
+          kind === 'logo'
+            ? '❌ Gagal mengunggah foto profil'
+            : '❌ Gagal mengunggah foto sampul',
       })
     } finally {
       setUploadingKind(null)
@@ -1413,6 +1502,67 @@ export default function ScanPage() {
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setNotifOpen((v) => !v)}
+                aria-label="Notifikasi"
+                aria-expanded={notifOpen}
+                title="Notifikasi"
+                className="relative min-h-[40px] w-[40px] flex items-center justify-center text-muted hover:text-ink bg-surface hover:bg-frame-bg border border-line rounded-[12px] transition-colors cursor-pointer"
+              >
+                <Bell className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+                {pendingCounts.payouts_awaiting_confirm + pendingCounts.bank_change_rejected > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[20px] h-5 px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center animate-pulse">
+                    {pendingCounts.payouts_awaiting_confirm + pendingCounts.bank_change_rejected > 9
+                      ? '9+'
+                      : pendingCounts.payouts_awaiting_confirm + pendingCounts.bank_change_rejected}
+                  </span>
+                )}
+              </button>
+              {notifOpen && (
+                <div className="absolute right-0 top-[46px] w-72 max-w-[calc(100vw-2rem)] rounded-2xl border border-line bg-surface shadow-xl p-3 space-y-2 z-40">
+                  <div className="text-xs font-bold text-ink">Notifikasi</div>
+                  {pendingCounts.payouts_awaiting_confirm <= 0 &&
+                  pendingCounts.bank_change_rejected <= 0 ? (
+                    <div className="text-[11px] text-ink-muted italic py-1">
+                      Tidak ada notifikasi baru.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {pendingCounts.payouts_awaiting_confirm > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNotifOpen(false)
+                            setView('payout')
+                          }}
+                          className="w-full text-left rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 px-3 py-2 text-[11px] text-amber-900 transition-colors cursor-pointer"
+                        >
+                          <div className="font-semibold">
+                            ⚠️ {pendingCounts.payouts_awaiting_confirm} Pencairan Menunggu Konfirmasi
+                          </div>
+                          <div className="text-right font-bold text-amber-800 mt-1">Lihat →</div>
+                        </button>
+                      )}
+                      {pendingCounts.bank_change_rejected > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenBankRejectNotif()}
+                          disabled={ackRejectBusy}
+                          className="w-full text-left rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 px-3 py-2 text-[11px] text-rose-900 transition-colors cursor-pointer disabled:opacity-60"
+                        >
+                          <div className="font-semibold">❌ Rekening Ditolak</div>
+                          <div className="text-right font-bold text-rose-800 mt-1">
+                            {ackRejectBusy ? 'Memproses...' : 'Lihat →'}
+                          </div>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
@@ -2184,6 +2334,43 @@ export default function ScanPage() {
                             ? ` · Dikonfirmasi ${formatWibDateTime(item.confirmed_at)}`
                             : ''}
                         </div>
+                        {(item.reference_no ||
+                          item.referenceNo ||
+                          item.transfer_date ||
+                          item.transferDate ||
+                          item.proof_url ||
+                          item.proofUrl) && (
+                          <div className="text-[10px] text-ink-secondary flex flex-wrap items-center gap-1">
+                            {(item.reference_no || item.referenceNo) && (
+                              <span>No. Ref: {item.reference_no || item.referenceNo}</span>
+                            )}
+                            {(item.reference_no || item.referenceNo) &&
+                            (item.transfer_date || item.transferDate) ? (
+                              <span>·</span>
+                            ) : null}
+                            {(item.transfer_date || item.transferDate) && (
+                              <span>Tanggal: {item.transfer_date || item.transferDate}</span>
+                            )}
+                            {(item.proof_url || item.proofUrl) && (
+                              <>
+                                <span>·</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setProofModal({
+                                      proofData: String(item.proof_url || item.proofUrl),
+                                      referenceNo: item.reference_no || item.referenceNo || undefined,
+                                      transferDate: item.transfer_date || item.transferDate || undefined,
+                                    })
+                                  }
+                                  className="text-brand-blue underline font-semibold hover:opacity-80 cursor-pointer"
+                                >
+                                  Lihat bukti
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
                         {item.cancelled_reason && (
                           <div className="text-[11px] text-rose-700">
                             Alasan: {item.cancelled_reason}
@@ -2523,7 +2710,16 @@ export default function ScanPage() {
                     : 'text-muted hover:text-ink hover:bg-frame-bg'
                 }`}
               >
-                <Icon className="w-5 h-5" strokeWidth={active ? 2.2 : 1.75} aria-hidden="true" />
+                <span className="relative inline-flex">
+                  <Icon className="w-5 h-5" strokeWidth={active ? 2.2 : 1.75} aria-hidden="true" />
+                  {id === 'payout' && pendingCounts.payouts_awaiting_confirm > 0 && (
+                    <span className="absolute -top-1.5 -right-2 min-w-[18px] h-[18px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center">
+                      {pendingCounts.payouts_awaiting_confirm > 9
+                        ? '9+'
+                        : pendingCounts.payouts_awaiting_confirm}
+                    </span>
+                  )}
+                </span>
                 <span>{label}</span>
               </button>
             )
@@ -2531,6 +2727,14 @@ export default function ScanPage() {
         </div>
       </nav>
 
+      {toast && (
+        <Toast
+          message={toast.message}
+          type={toast.type}
+          onClose={closeToast}
+          duration={3500}
+        />
+      )}
       {successToast && (
         <SuccessNotification result={successToast} onDismiss={dismissSuccessToast} />
       )}
@@ -2552,6 +2756,13 @@ export default function ScanPage() {
             onClose={closeScanAlert}
           />
         ))}
+      <ProofModal
+        isOpen={proofModal !== null}
+        onClose={() => setProofModal(null)}
+        proofData={proofModal?.proofData ?? ''}
+        referenceNo={proofModal?.referenceNo}
+        transferDate={proofModal?.transferDate}
+      />
     </div>
   )
 }

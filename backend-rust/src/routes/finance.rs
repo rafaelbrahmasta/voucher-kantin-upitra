@@ -258,12 +258,16 @@ pub async fn handle_finance_payouts(
                lp.status AS payout_status,
                lp.receipt_no AS receipt_no,
                lp.dispute_reason AS dispute_reason,
-               lp.cancelled_reason AS cancelled_reason
+               lp.cancelled_reason AS cancelled_reason,
+               COALESCE(lp.is_expired_pending, false) AS is_expired_pending,
+               lp.expired_at
         FROM tenants t
         LEFT JOIN vouchers v ON v.used_by_tenant_id = t.id AND v.voucher_date = $1::date AND v.status = 'used'
         LEFT JOIN settlements s ON s.tenant_id = t.id AND s.business_date = $1::date
         LEFT JOIN LATERAL (
-            SELECT p.id, p.status::text AS status, p.receipt_no, p.dispute_reason, p.cancelled_reason
+            SELECT p.id, p.status::text AS status, p.receipt_no, p.dispute_reason, p.cancelled_reason,
+                   (p.status = 'pending' AND p.created_at <= now() - interval '15 minutes') AS is_expired_pending,
+                   p.created_at + interval '15 minutes' AS expired_at
             FROM payouts p
             WHERE p.tenant_id = t.id
               AND (
@@ -292,7 +296,8 @@ pub async fn handle_finance_payouts(
         WHERE t.is_active
         GROUP BY t.id, t.name, t.stall_location, t.owner_name, t.bank_name, t.bank_account,
                  t.is_active, t.is_open, t.bank_change_pending, t.bank_changed_at,
-                 s.status, lp.id, lp.status, lp.receipt_no, lp.dispute_reason, lp.cancelled_reason
+                 s.status, lp.id, lp.status, lp.receipt_no, lp.dispute_reason, lp.cancelled_reason,
+                 lp.is_expired_pending, lp.expired_at
         ORDER BY t.name ASC
     "#;
 
@@ -329,6 +334,7 @@ pub async fn handle_finance_payouts(
     let mut total_amount: i64 = 0;
     let mut total_arrears_amount: i64 = 0;
     let mut pending_bank_changes_count: usize = 0;
+    let mut expired_pending_count: usize = 0;
 
     let payouts: Vec<serde_json::Value> = rows
         .iter()
@@ -346,10 +352,15 @@ pub async fn handle_finance_payouts(
             let receipt_no: Option<String> = r.get("receipt_no");
             let dispute_reason: Option<String> = r.get("dispute_reason");
             let cancelled_reason: Option<String> = r.get("cancelled_reason");
+            let is_expired_pending: bool = r.get("is_expired_pending");
+            let expired_at: Option<chrono::DateTime<chrono::Utc>> = r.get("expired_at");
             let bank_change_pending: bool = r.get("bank_change_pending");
             let bank_changed_at: Option<chrono::DateTime<chrono::Utc>> = r.get("bank_changed_at");
             if bank_change_pending {
                 pending_bank_changes_count += 1;
+            }
+            if is_expired_pending {
+                expired_pending_count += 1;
             }
             total_count += count;
             total_amount += amount;
@@ -388,6 +399,8 @@ pub async fn handle_finance_payouts(
                 "receiptNo": receipt_no,
                 "disputeReason": dispute_reason,
                 "cancelledReason": cancelled_reason,
+                "isExpiredPending": is_expired_pending,
+                "expiredAt": expired_at.map(|t| t.to_rfc3339()),
                 "arrears": arrears_json,
                 "totalWithArrears": total_with_arrears,
             })
@@ -402,6 +415,7 @@ pub async fn handle_finance_payouts(
         "totalAmount": total_amount,
         "totalWithArrears": total_amount + total_arrears_amount,
         "pendingBankChangesCount": pending_bank_changes_count,
+        "expiredPendingCount": expired_pending_count,
     })))
 }
 
@@ -440,6 +454,26 @@ pub async fn handle_finance_tenant_detail(
         .await
         .map_err(internal_error)?
         .ok_or_else(|| not_found("Stan kantin tidak ditemukan."))?;
+
+    let old_bank: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT detail->>'old_bank_name', detail->>'old_bank_account'
+        FROM audit_log
+        WHERE action = 'TENANT_BANK_UPDATE'
+          AND detail->>'tenant_id' = $1
+          AND detail->>'bank_changed' = 'true'
+        ORDER BY id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(tenant_id.to_string())
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let (old_bank_name, old_bank_account) = match old_bank {
+        Some((name, account)) => (name, account),
+        None => (None, None),
+    };
 
     // Tunggakan per tanggal (fungsi bersama, jangan menulis query tunggakan baru).
     let arrears_rows = load_arrears_rows(&state.pool, reference_date, Some(tenant_id))
@@ -490,7 +524,9 @@ pub async fn handle_finance_tenant_detail(
                GREATEST(
                    0,
                    EXTRACT(EPOCH FROM (created_at + interval '15 minutes' - now()))
-               )::bigint AS remaining_seconds
+               )::bigint AS remaining_seconds,
+               (created_at <= now() - interval '15 minutes') AS is_expired,
+               created_at + interval '15 minutes' AS expired_at
         FROM payouts
         WHERE tenant_id = $1 AND status = 'pending'
         ORDER BY created_at DESC, id DESC
@@ -536,6 +572,16 @@ pub async fn handle_finance_tenant_detail(
                 "amount": p.get::<i32, _>("amount"),
                 "created_at": created_at.with_timezone(&wib).to_rfc3339(),
                 "remaining_seconds": p.get::<i64, _>("remaining_seconds"),
+                "is_expired": p.get::<bool, _>("is_expired"),
+                "isExpiredPending": p.get::<bool, _>("is_expired"),
+                "expired_at": p
+                    .get::<chrono::DateTime<chrono::Utc>, _>("expired_at")
+                    .with_timezone(&wib)
+                    .to_rfc3339(),
+                "expiredAt": p
+                    .get::<chrono::DateTime<chrono::Utc>, _>("expired_at")
+                    .with_timezone(&wib)
+                    .to_rfc3339(),
                 "dates": dates,
             }))
         }
@@ -548,6 +594,7 @@ pub async fn handle_finance_tenant_detail(
         SELECT p.id, p.receipt_no, p.amount, p.adjustment_amount, p.adjustment_note,
                p.status::text AS status, p.created_at, p.confirmed_at,
                p.tenant_confirmed_at, p.dispute_reason, p.cancelled_reason,
+               p.reference_no, p.transfer_date, p.proof_data, p.proof_mime,
                creator.display_name AS created_by_name,
                confirmer.display_name AS confirmed_by_name
         FROM payouts p
@@ -614,6 +661,18 @@ pub async fn handle_finance_tenant_detail(
                 "confirmed_by": r.get::<Option<String>, _>("confirmed_by_name"),
                 "dispute_reason": r.get::<Option<String>, _>("dispute_reason"),
                 "cancelled_reason": r.get::<Option<String>, _>("cancelled_reason"),
+                "reference_no": r.get::<Option<String>, _>("reference_no"),
+                "transfer_date": r
+                    .get::<Option<chrono::NaiveDate>, _>("transfer_date")
+                    .map(|d| d.format("%Y-%m-%d").to_string()),
+                "proof_url": proof_data_url(
+                    r.get::<Option<String>, _>("proof_data"),
+                    r.get::<Option<String>, _>("proof_mime"),
+                ),
+                "proofUrl": proof_data_url(
+                    r.get::<Option<String>, _>("proof_data"),
+                    r.get::<Option<String>, _>("proof_mime"),
+                ),
                 "dates": dates,
             })
         })
@@ -628,6 +687,8 @@ pub async fn handle_finance_tenant_detail(
             "owner": tenant.owner_name,
             "bankName": tenant.bank_name.clone().unwrap_or_else(|| "-".to_string()),
             "bankAccount": tenant.bank_account.clone().unwrap_or_else(|| "-".to_string()),
+            "oldBankName": old_bank_name,
+            "oldBankAccount": old_bank_account,
             "bankChangePending": tenant.bank_change_pending,
             "bankChangedAt": tenant.bank_changed_at.map(|t| t.with_timezone(&wib).to_rfc3339()),
             "active": tenant.is_active,
@@ -751,6 +812,35 @@ pub struct PayoutDisputeRequest {
 pub struct PayoutCancelRequest {
     #[serde(default)]
     pub reason: String,
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct PayoutConfirmRequest {
+    #[serde(default)]
+    pub reference_no: String,
+    #[serde(default)]
+    pub transfer_date: Option<String>,
+    #[serde(default)]
+    pub proof_data: Option<String>,
+    #[serde(default)]
+    pub proof_mime: Option<String>,
+}
+
+fn proof_data_url(proof_data: Option<String>, proof_mime: Option<String>) -> Option<String> {
+    let data = proof_data?;
+    let data = data.trim();
+    if data.is_empty() {
+        return None;
+    }
+    if data.starts_with("data:") {
+        return Some(data.to_string());
+    }
+    let mime = proof_mime
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("image/jpeg");
+    Some(format!("data:{};base64,{}", mime, data))
 }
 
 fn validate_cancel_reason(raw: &str) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
@@ -2839,6 +2929,274 @@ pub async fn handle_finance_payout_cancel(
     })))
 }
 
+/// POST /api/finance/payouts/:id/approve-manual
+/// Menyetujui payout pending setelah konfirmasi transfer + bukti oleh Biro Keuangan.
+pub async fn handle_finance_payout_approve_manual(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(payout_id): Path<i64>,
+    payload: Option<Json<PayoutConfirmRequest>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use sqlx::Row;
+
+    let Some((user_id, finance_name, role)) = finance_session_identity(&state, &jar) else {
+        return Err(unauthorized(
+            "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali.",
+        ));
+    };
+    if role != "finance" {
+        return Err(forbidden(
+            "Akses ditolak: hanya Biro Keuangan yang dapat menyetujui payout manual.",
+        ));
+    }
+
+    let payload = payload.map(|j| j.0).unwrap_or_default();
+    let reference_no = payload.reference_no.trim().to_string();
+    if reference_no.is_empty() {
+        return Err(bad_request("Nomor referensi transfer wajib diisi."));
+    }
+    if reference_no.chars().count() > 120 {
+        return Err(bad_request("Nomor referensi transfer maksimal 120 karakter."));
+    }
+
+    let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+    let today_wib = chrono::Utc::now().with_timezone(&wib).date_naive();
+    let transfer_date = match payload
+        .transfer_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => parse_strict_date(raw).map_err(|e| {
+            bad_request(&format!(
+                "Tanggal transfer tidak valid ({}). Gunakan format YYYY-MM-DD.",
+                e
+            ))
+        })?,
+        None => today_wib,
+    };
+
+    let proof_data = payload
+        .proof_data
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref p) = proof_data {
+        if p.len() > 4_000_000 {
+            return Err(bad_request("Bukti transfer terlalu besar. Gunakan gambar maksimal 2 MB."));
+        }
+    }
+    let proof_mime = if proof_data.is_some() {
+        let explicit = payload
+            .proof_mime
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| m.to_string());
+        let inferred = proof_data.as_deref().and_then(|d| {
+            d.strip_prefix("data:image/png")
+                .map(|_| "image/png".to_string())
+                .or_else(|| {
+                    d.strip_prefix("data:image/jpeg")
+                        .map(|_| "image/jpeg".to_string())
+                })
+                .or_else(|| {
+                    d.strip_prefix("data:image/webp")
+                        .map(|_| "image/webp".to_string())
+                })
+        });
+        let mime = explicit.or(inferred).unwrap_or_else(|| "image/jpeg".to_string());
+        if !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp") {
+            return Err(bad_request(
+                "Format bukti transfer harus PNG, JPG/JPEG, atau WebP.",
+            ));
+        }
+        Some(mime)
+    } else {
+        None
+    };
+
+    let client_ip =
+        crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
+
+    let mut tx = state.pool.begin().await.map_err(internal_error)?;
+
+    let payout_row = sqlx::query(
+        r#"
+        SELECT p.id, p.tenant_id, p.amount,
+               p.status::text AS status,
+               COALESCE(p.receipt_no, '') AS receipt_no,
+               (p.created_at <= now() - interval '15 minutes') AS expired,
+               t.name AS tenant_name,
+               COALESCE(t.bank_name, '-') AS bank_name,
+               COALESCE(t.bank_account, '-') AS bank_account
+        FROM payouts p
+        JOIN tenants t ON t.id = p.tenant_id
+        WHERE p.id = $1
+        FOR UPDATE OF p
+        "#,
+    )
+    .bind(payout_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+
+    let Some(row) = payout_row else {
+        return Err(not_found("Payout tidak ditemukan."));
+    };
+
+    let status: String = row.get("status");
+    if status != "pending" {
+        return Err(conflict(&format!(
+            "Hanya payout berstatus 'pending' yang dapat disetujui manual. Status payout ini: '{}'.",
+            status
+        )));
+    }
+
+    let tenant_id: i64 = row.get("tenant_id");
+    let tenant_name: String = row.get("tenant_name");
+    let bank_name: String = row.get("bank_name");
+    let bank_account: String = row.get("bank_account");
+    let amount: i32 = row.get("amount");
+    let existing_receipt_no: String = row.get("receipt_no");
+
+    let receipt_no = if !existing_receipt_no.is_empty() {
+        existing_receipt_no
+    } else {
+        let receipt_date = today_wib;
+        let receipt_seq: i32 = sqlx::query_scalar("SELECT next_payout_receipt_seq($1)")
+            .bind(receipt_date)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal_error)?;
+        format!("KW-{}-{:03}", receipt_date.format("%Y%m%d"), receipt_seq)
+    };
+
+    let upd = sqlx::query(
+        r#"
+        UPDATE payouts
+        SET status = 'transferred'::payout_status,
+            confirmed_at = now(),
+            receipt_no = $2,
+            approved_by_finance_manual = true,
+            reference_no = $3,
+            transfer_date = $4,
+            proof_data = $5,
+            proof_mime = $6
+        WHERE id = $1
+          AND status = 'pending'
+        "#,
+    )
+    .bind(payout_id)
+    .bind(&receipt_no)
+    .bind(&reference_no)
+    .bind(transfer_date)
+    .bind(&proof_data)
+    .bind(&proof_mime)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+
+    if upd.rows_affected() != 1 {
+        return Err(conflict(
+            "Payout tidak dapat disetujui manual karena statusnya sudah berubah.",
+        ));
+    }
+
+    let settlement_rows: Vec<(i64, chrono::NaiveDate, i32, i32)> = sqlx::query_as(
+        r#"
+        UPDATE settlements
+        SET status = 'paid'::settlement_status,
+            closed_at = now()
+        WHERE payout_id = $1
+          AND status = 'ready'::settlement_status
+        RETURNING id, business_date, voucher_count, total_amount
+        "#,
+    )
+    .bind(payout_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(internal_error)?;
+
+    if settlement_rows.is_empty() {
+        return Err(conflict(
+            "Settlement terkait payout ini tidak ditemukan atau sudah dibayar; persetujuan manual dibatalkan.",
+        ));
+    }
+
+    let settlement_ids: Vec<i64> = settlement_rows.iter().map(|(id, ..)| *id).collect();
+    let settlement_dates: Vec<String> = settlement_rows
+        .iter()
+        .map(|(_, d, ..)| d.to_string())
+        .collect();
+    let settlements_json: Vec<serde_json::Value> = settlement_rows
+        .iter()
+        .map(|(id, business_date, voucher_count, total_amount)| {
+            serde_json::json!({
+                "settlement_id": id,
+                "business_date": business_date.to_string(),
+                "voucher_count": voucher_count,
+                "amount": total_amount,
+            })
+        })
+        .collect();
+
+    let transfer_date_str = transfer_date.format("%Y-%m-%d").to_string();
+    let audit_message = format!(
+        "Admin Finance {} konfirmasi pencairan {} Rp {} ke {} {} · Ref: {} · Tanggal: {}",
+        finance_name,
+        receipt_no,
+        amount,
+        bank_name,
+        bank_account,
+        reference_no,
+        transfer_date_str
+    );
+
+    crate::db::write_audit_log_tx(
+        &mut tx,
+        Some(user_id),
+        "TENANT_PAYOUT_CONFIRMED",
+        None,
+        serde_json::json!({
+            "payout_id": payout_id,
+            "tenant_id": tenant_id,
+            "tenant_name": tenant_name.clone(),
+            "receipt_no": receipt_no.clone(),
+            "amount": amount,
+            "finance_name": finance_name.clone(),
+            "bank_name": bank_name,
+            "bank_account": bank_account,
+            "reference_no": reference_no.clone(),
+            "transfer_date": transfer_date_str.clone(),
+            "proof_mime": proof_mime,
+            "has_proof": proof_data.is_some(),
+            "manual_approved": true,
+            "settlement_ids": settlement_ids,
+            "settlement_dates": settlement_dates,
+            "settlements": settlements_json,
+            "message": audit_message,
+            "window_minutes": PAYOUT_CONFIRM_WINDOW_MINUTES,
+        }),
+        Some(&audit_message),
+        Some(&client_ip),
+    )
+    .await
+    .map_err(internal_error)?;
+
+    tx.commit().await.map_err(internal_error)?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "payoutId": payout_id,
+        "receiptNo": receipt_no,
+        "manualApproved": true,
+        "referenceNo": reference_no,
+        "transferDate": transfer_date_str,
+    })))
+}
+
 pub async fn handle_finance_payout_reset_timer(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
@@ -3160,6 +3518,8 @@ fn ledger_action_label(action: &str) -> &'static str {
     match action {
         "PAYOUT_CLAIM" => "Pengajuan pencairan",
         "PAYOUT_CONFIRM" => "Konfirmasi diterima",
+        "TENANT_PAYOUT_MANUAL_APPROVED" => "Persetujuan manual",
+        "TENANT_PAYOUT_CONFIRMED" => "Konfirmasi pencairan",
         "PAYOUT_DISPUTE" => "Sanggahan pencairan",
         "PAYOUT_CANCEL_MANUAL" => "Batal manual",
         "PAYOUT_CANCEL_STALE" => "Batal otomatis (15 mnt)",
@@ -3208,6 +3568,7 @@ pub async fn handle_finance_ledger(
            AND t.id = (a.detail->>'tenant_id')::bigint
         WHERE a.action IN (
             'PAYOUT_CLAIM', 'PAYOUT_CONFIRM', 'PAYOUT_DISPUTE',
+            'TENANT_PAYOUT_MANUAL_APPROVED', 'TENANT_PAYOUT_CONFIRMED',
             'PAYOUT_CANCEL_MANUAL', 'PAYOUT_CANCEL_STALE', 'PAYOUT_ADJUST',
             'TENANT_BANK_VERIFIED', 'TENANT_BANK_UPDATE',
             'FINANCE_CSV_EXPORT', 'CASH_REPORT_DOWNLOAD', 'MONTHLY_REPORT_DOWNLOAD'

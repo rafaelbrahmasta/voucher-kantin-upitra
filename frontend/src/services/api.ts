@@ -94,6 +94,12 @@ export const api = {
 
   // Admin IT
   admin: {
+    getPendingCount: () =>
+      request<{
+        tenants_with_pending_bank: number
+        new_master_devices: number
+        new_tenants_today: number
+      }>('/admin/pending-count'),
     getSummary: (tanggal?: string) =>
       request<AdminSummaryData>(`/admin/summary${tanggal ? `?tanggal=${tanggal}` : ''}`),
     getDashboardStats: (tanggal?: string) =>
@@ -388,6 +394,8 @@ export const api = {
           owner: string
           bankName: string
           bankAccount: string
+          bankChangePending?: boolean
+          bankChangedAt?: string | null
           count: number
           amount: number
           active: boolean
@@ -397,9 +405,13 @@ export const api = {
           receiptNo?: string | null
           disputeReason?: string | null
           cancelledReason?: string | null
+          isExpiredPending?: boolean
+          expiredAt?: string | null
         }>
         totalCount: number
         totalAmount: number
+        pendingBankChangesCount?: number
+        expiredPendingCount?: number
       }>(`/finance/payouts${tanggal ? `?tanggal=${tanggal}` : ''}`),
 
     downloadPayoutReceipt: async (payoutId: number): Promise<Blob> => {
@@ -443,6 +455,27 @@ export const api = {
         `/finance/payouts/${payoutId}/cancel`,
         { method: 'POST', body: JSON.stringify({ reason }) }
       ),
+
+    approveManual: (
+      payoutId: number,
+      payload?: {
+        reference_no: string
+        transfer_date?: string
+        proof_data?: string
+        proof_mime?: string
+      }
+    ) =>
+      request<{
+        ok: boolean
+        payoutId: number
+        receiptNo?: string
+        manualApproved?: boolean
+        referenceNo?: string
+        transferDate?: string
+      }>(`/finance/payouts/${payoutId}/approve-manual`, {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }),
 
     resetPayoutTimer: (payoutId: number) =>
       request<{ ok: boolean; payoutId: number; remainingSeconds: number }>(
@@ -663,6 +696,15 @@ export const api = {
       request<{ ok: boolean }>('/scan/logout', {
         method: 'POST',
         body: scope ? JSON.stringify({ scope }) : undefined,
+      }),
+
+    getPendingCount: () =>
+      request<{ payouts_awaiting_confirm: number; bank_change_rejected: number }>(
+        '/scan/pending-count'
+      ),
+    ackBankReject: () =>
+      request<{ ok: boolean; acknowledged: boolean }>('/scan/pending-count/ack-bank-reject', {
+        method: 'POST',
       }),
 
     // Pencairan (payout) milik tenant yang sedang login

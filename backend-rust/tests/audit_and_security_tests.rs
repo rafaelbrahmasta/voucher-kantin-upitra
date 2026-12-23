@@ -13911,3 +13911,363 @@ async fn test_profile_image_upload_rejects_over_5mb(
 
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_finance_manual_approve_expired_pending_succeeds_and_audits(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::post;
+    use voucher_kantin_backend::routes::{auth, finance};
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let business_date = NaiveDate::from_ymd_opt(2019, 8, 5).unwrap();
+
+    let finance_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Admin Finance Manual', true) RETURNING id",
+    )
+    .bind(format!("fin_manual_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active) VALUES ($1, 'Manual', 'Owner Manual', 'BCA', '444', true) RETURNING id",
+    )
+    .bind(format!("Stan Manual {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let payout_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by, created_at) VALUES (NULL, $1, 15000, 'pending'::payout_status, $2, now() - interval '20 minutes') RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let settlement_id: i64 = sqlx::query_scalar(
+        "INSERT INTO settlements (tenant_id, business_date, voucher_count, total_amount, status, payout_id) VALUES ($1, $2, 3, 15000, 'ready'::settlement_status, $3) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(business_date)
+    .bind(payout_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let state = test_app_state(pool.clone(), cfg.clone());
+
+    let app = axum::Router::new()
+        .nest(
+            "/api/finance",
+            axum::Router::new()
+                .route(
+                    "/payouts/:id/approve-manual",
+                    post(finance::handle_finance_payout_approve_manual),
+                )
+                .route_layer(from_fn_with_state(
+                    state.clone(),
+                    auth::finance_auth_middleware,
+                )),
+        )
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let now_unix = Utc::now().timestamp();
+    let finance_cookie = format!(
+        "finance_sess={}",
+        crypto::encode_admin_session_with_abs(
+            &cfg.qr_key,
+            &crypto::AdminSession {
+                user_id: finance_user_id,
+                display_name: "Admin Finance Manual".to_string(),
+                role: "finance".to_string(),
+                session_version: 1,
+            },
+            now_unix + 900,
+            now_unix + 3600,
+        )
+    );
+
+    let res = reqwest::Client::new()
+        .post(format!(
+            "http://{}/api/finance/payouts/{}/approve-manual",
+            addr, payout_id
+        ))
+        .header(reqwest::header::COOKIE, &finance_cookie)
+        .json(&serde_json::json!({
+            "reference_no": "TRX-TEST-001",
+            "transfer_date": "2026-12-23",
+            "proof_data": "data:image/png;base64,AAAA",
+            "proof_mime": "image/png",
+        }))
+        .send()
+        .await?;
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    let json: serde_json::Value = res.json().await?;
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["payoutId"], payout_id);
+    assert_eq!(json["manualApproved"], true);
+
+    let (status, receipt_no, manual, ref_no, transfer_date, proof_data): (
+        String,
+        Option<String>,
+        bool,
+        Option<String>,
+        Option<chrono::NaiveDate>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT status::text, receipt_no, approved_by_finance_manual, reference_no, transfer_date, proof_data FROM payouts WHERE id = $1",
+    )
+    .bind(payout_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(status, "transferred");
+    assert!(receipt_no.unwrap_or_default().starts_with("KW-"));
+    assert!(manual);
+    assert_eq!(ref_no.as_deref(), Some("TRX-TEST-001"));
+    assert_eq!(transfer_date.unwrap().to_string(), "2026-12-23");
+    assert_eq!(proof_data.as_deref(), Some("data:image/png;base64,AAAA"));
+
+    let settlement_status: String =
+        sqlx::query_scalar("SELECT status::text FROM settlements WHERE id = $1")
+            .bind(settlement_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(settlement_status, "paid");
+
+    let audit_message: String = sqlx::query_scalar(
+        "SELECT COALESCE(detail->>'message', '') FROM audit_log WHERE action = 'TENANT_PAYOUT_CONFIRMED' AND user_id = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(audit_message.contains("Admin Finance Manual konfirmasi pencairan"));
+    assert!(audit_message.contains("TRX-TEST-001"));
+
+    srv.abort();
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        .bind(finance_user_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM settlements WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM payouts WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(finance_user_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_scan_pending_count_and_ack_bank_rejection() -> Result<(), Box<dyn std::error::Error>>
+{
+    use axum::routing::{get, post};
+    use voucher_kantin_backend::routes::scan;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let finance_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Finance Pending Count', true) RETURNING id",
+    )
+    .bind(format!("fin_pending_count_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active, bank_change_rejected_at) VALUES ($1, 'Pending', 'Owner', 'BCA', '777', true, now()) RETURNING id",
+    )
+    .bind(format!("Stan Pending Count {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let payout_id: i64 = sqlx::query_scalar(
+        "INSERT INTO payouts (receipt_no, tenant_id, amount, status, created_by) VALUES (NULL, $1, 12500, 'pending'::payout_status, $2) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(finance_user_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let state = test_app_state(pool.clone(), cfg.clone());
+    let app = axum::Router::new()
+        .route("/api/scan/pending-count", get(scan::handle_scan_pending_count))
+        .route(
+            "/api/scan/pending-count/ack-bank-reject",
+            post(scan::handle_scan_ack_bank_reject),
+        )
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cookie = format!(
+        "tenant_sess={}",
+        crypto::encode_tenant_session(
+            &cfg.qr_key,
+            &crypto::TenantSession {
+                tenant_id,
+                version: 1,
+            },
+            Utc::now().timestamp() + 3600,
+        )
+    );
+    let client = reqwest::Client::new();
+
+    let before: serde_json::Value = client
+        .get(format!("http://{}/api/scan/pending-count", addr))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(before["payouts_awaiting_confirm"], 1);
+    assert_eq!(before["bank_change_rejected"], 1);
+
+    let ack = client
+        .post(format!(
+            "http://{}/api/scan/pending-count/ack-bank-reject",
+            addr
+        ))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(ack.status(), reqwest::StatusCode::OK);
+    let ack_json: serde_json::Value = ack.json().await?;
+    assert_eq!(ack_json["ok"], true);
+    assert_eq!(ack_json["acknowledged"], true);
+
+    let after: serde_json::Value = client
+        .get(format!("http://{}/api/scan/pending-count", addr))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(after["payouts_awaiting_confirm"], 1);
+    assert_eq!(after["bank_change_rejected"], 0);
+
+    let rejected_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT bank_change_rejected_at FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(rejected_at.is_none());
+
+    srv.abort();
+    let _ = sqlx::query("DELETE FROM payouts WHERE id = $1")
+        .bind(payout_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(finance_user_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_admin_pending_count_increments_for_today_items(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::routing::get;
+    use voucher_kantin_backend::routes::admin;
+
+    let (pool, cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let state = test_app_state(pool.clone(), cfg);
+    let app = axum::Router::new()
+        .route(
+            "/api/admin/pending-count",
+            get(admin::handle_admin_pending_count),
+        )
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::new();
+
+    let before: serde_json::Value = client
+        .get(format!("http://{}/api/admin/pending-count", addr))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let before_bank = before["tenants_with_pending_bank"].as_i64().unwrap_or(-1);
+    let before_devices = before["new_master_devices"].as_i64().unwrap_or(-1);
+    let before_tenants = before["new_tenants_today"].as_i64().unwrap_or(-1);
+    assert!(before_bank >= 0 && before_devices >= 0 && before_tenants >= 0);
+
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active, bank_change_pending) VALUES ($1, 'Admin Notif', 'Owner', 'BCA', '888', true, true) RETURNING id",
+    )
+    .bind(format!("Stan Admin Notif {}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let device_hash = format!("admin-pending-device-{}", uid).into_bytes();
+    let device_id: i64 = sqlx::query_scalar(
+        "INSERT INTO master_devices (device_token_hash, label, approved_at, revoked_at) VALUES ($1, 'Perangkat Baru', now(), NULL) RETURNING id",
+    )
+    .bind(&device_hash)
+    .fetch_one(&pool)
+    .await?;
+
+    let after: serde_json::Value = client
+        .get(format!("http://{}/api/admin/pending-count", addr))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        after["tenants_with_pending_bank"].as_i64().unwrap(),
+        before_bank + 1
+    );
+    assert_eq!(
+        after["new_master_devices"].as_i64().unwrap(),
+        before_devices + 1
+    );
+    assert_eq!(
+        after["new_tenants_today"].as_i64().unwrap(),
+        before_tenants + 1
+    );
+
+    srv.abort();
+    let _ = sqlx::query("DELETE FROM master_devices WHERE id = $1")
+        .bind(device_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+
+    Ok(())
+}

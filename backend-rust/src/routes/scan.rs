@@ -1375,6 +1375,62 @@ pub async fn handle_payout_history(
     })))
 }
 
+/// GET /api/scan/pending-count — ringkasan notifikasi payout & rekening ditolak untuk kasir.
+pub async fn handle_scan_pending_count(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let now_unix = Utc::now().timestamp();
+    let tenant_id = extract_tenant_id(&state, &jar, now_unix).await;
+    if tenant_id <= 0 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Sesi kasir tidak sah atau kedaluwarsa." })),
+        ));
+    }
+
+    let (payouts_awaiting_confirm, bank_change_rejected) =
+        crate::db::get_tenant_pending_counts(&state.pool, tenant_id)
+            .await
+            .map_err(|e| {
+                tracing::error!("Gagal memuat notifikasi kasir {}: {}", tenant_id, e);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "Gagal memuat notifikasi." })),
+                )
+            })?;
+
+    Ok(Json(serde_json::json!({
+        "payouts_awaiting_confirm": payouts_awaiting_confirm,
+        "bank_change_rejected": bank_change_rejected,
+    })))
+}
+
+/// POST /api/scan/pending-count/ack-bank-reject — tandai notifikasi rekening ditolak sudah dibaca kasir.
+pub async fn handle_scan_ack_bank_reject(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let now_unix = Utc::now().timestamp();
+    let tenant_id = extract_tenant_id(&state, &jar, now_unix).await;
+    if tenant_id <= 0 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Sesi kasir tidak sah atau kedaluwarsa." })),
+        ));
+    }
+    let ok = crate::db::ack_tenant_bank_rejection(&state.pool, tenant_id)
+        .await
+        .map_err(|e| {
+            tracing::error!("Gagal menandai notifikasi rekening kasir {}: {}", tenant_id, e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Gagal memperbarui notifikasi." })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({ "ok": true, "acknowledged": ok })))
+}
+
 fn detect_image_mime_by_magic_bytes(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
         return Some("image/png");
