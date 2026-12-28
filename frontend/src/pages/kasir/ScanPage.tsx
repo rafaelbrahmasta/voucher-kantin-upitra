@@ -42,6 +42,7 @@ import { BrandLogo, Card, Badge } from '../../components/ui'
 import { CommandSearchModal, CommandSearchItem } from '../../components/ui/CommandSearchModal'
 import { Toast } from '../../components/Toast'
 import { ProofModal } from '../../components/ProofModal'
+import { RevenueSummaryCard } from '../../components/RevenueSummaryCard'
 import { dataUriToBlobUrl, isDataUri } from '../../utils/dataUriToBlob'
 
 // ─── Tipe tampilan utama ───────────────────────────────────────────────
@@ -1944,6 +1945,13 @@ export default function ScanPage() {
                 </div>
               </Card>
             </div>
+
+            {/* Rangkuman Pendapatan (Hari / Minggu) */}
+            <RevenueSummaryCard
+              days={historyData?.days ?? []}
+              selectedMonth={selectedMonth}
+              todayDateWib={todayDateWib}
+            />
 
             {/* Daftar Dikelompokkan per Tanggal */}
             <Card padding="sm" className="space-y-3">

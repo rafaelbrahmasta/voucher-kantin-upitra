@@ -242,7 +242,49 @@ pub async fn run_auto_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
     ensure_payout_confirmation_migrations(pool).await?;
     ensure_bank_change_rejection_migration(pool).await?;
     ensure_notification_ack_migrations(pool).await?;
+    ensure_cleanup_demo_names_migration(pool).await?;
 
+    Ok(())
+}
+
+/// 0015: bersihkan nama & unit "Demo" pada tabel `staff` agar riwayat terlihat realistis (idempoten).
+pub async fn ensure_cleanup_demo_names_migration(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE staff
+        SET name = CASE
+            WHEN name = 'Peserta Riwayat Demo 1'  THEN 'Ahmad Rizki'
+            WHEN name = 'Peserta Riwayat Demo 2'  THEN 'Siti Nurhaliza'
+            WHEN name = 'Peserta Riwayat Demo 3'  THEN 'Bambang Wijaya'
+            WHEN name = 'Peserta Riwayat Demo 4'  THEN 'Dewi Lestari'
+            WHEN name = 'Peserta Riwayat Demo 5'  THEN 'Eko Prasetyo'
+            WHEN name = 'Peserta Riwayat Demo 6'  THEN 'Fitriani'
+            WHEN name = 'Peserta Riwayat Demo 7'  THEN 'Gunawan Hidayat'
+            WHEN name = 'Peserta Riwayat Demo 8'  THEN 'Hesti Purnama'
+            WHEN name = 'Peserta Riwayat Demo 9'  THEN 'Irfan Maulana'
+            WHEN name = 'Peserta Riwayat Demo 10' THEN 'Kartika Sari'
+            ELSE name
+          END,
+          unit = CASE
+            WHEN name = 'Peserta Riwayat Demo 1'  THEN 'Fakultas Teknik'
+            WHEN name = 'Peserta Riwayat Demo 2'  THEN 'Fakultas Ekonomi'
+            WHEN name = 'Peserta Riwayat Demo 3'  THEN 'Fakultas Hukum'
+            WHEN name = 'Peserta Riwayat Demo 4'  THEN 'Fakultas Kedokteran'
+            WHEN name = 'Peserta Riwayat Demo 5'  THEN 'Fakultas MIPA'
+            WHEN name = 'Peserta Riwayat Demo 6'  THEN 'Fakultas Teknik'
+            WHEN name = 'Peserta Riwayat Demo 7'  THEN 'Fakultas Ekonomi'
+            WHEN name = 'Peserta Riwayat Demo 8'  THEN 'Fakultas Hukum'
+            WHEN name = 'Peserta Riwayat Demo 9'  THEN 'Fakultas MIPA'
+            WHEN name = 'Peserta Riwayat Demo 10' THEN 'Fakultas Kedokteran'
+            WHEN unit = 'Unit Demo UPITRA'        THEN 'Fakultas Teknik'
+            ELSE unit
+          END
+        WHERE name LIKE 'Peserta Riwayat Demo %'
+           OR unit = 'Unit Demo UPITRA';
+        "#,
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

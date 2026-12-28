@@ -1501,7 +1501,7 @@ export default function FinancePayoutsPage() {
                           </div>
                         ) : null}
                         {item.amount === 0 ? (
-                          <div className="text-center"><span className="text-gray-400 italic text-[11px]">Nihil</span></div>
+                          <div className="text-center"><span className="text-gray-400 italic text-[11px]">Belum ada transaksi</span></div>
                         ) : payoutStatus === 'transferred' ? (
                           <div className="flex flex-col items-end gap-2">
                             <div className="flex flex-col items-end gap-1.5">

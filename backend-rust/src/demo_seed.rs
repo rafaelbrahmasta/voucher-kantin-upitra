@@ -433,20 +433,33 @@ pub async fn ensure_demo_seed(pool: &PgPool, cfg: &Config) -> Result<(), String>
     }
 
     // 4. Staf riwayat khusus untuk simulasi tagihan "Siap cair" & "Menunggu konfirmasi"
+    let hist_staff_specs: [(&str, &str); 10] = [
+        ("Ahmad Rizki", "Fakultas Teknik"),
+        ("Siti Nurhaliza", "Fakultas Ekonomi"),
+        ("Bambang Wijaya", "Fakultas Hukum"),
+        ("Dewi Lestari", "Fakultas Kedokteran"),
+        ("Eko Prasetyo", "Fakultas MIPA"),
+        ("Fitriani", "Fakultas Teknik"),
+        ("Gunawan Hidayat", "Fakultas Ekonomi"),
+        ("Hesti Purnama", "Fakultas Hukum"),
+        ("Irfan Maulana", "Fakultas MIPA"),
+        ("Kartika Sari", "Fakultas Kedokteran"),
+    ];
     let mut hist_staff_a = Vec::new();
     let mut hist_staff_b = Vec::new();
     let mut hist_staff_c = Vec::new();
-    for i in 1..=10 {
+    for (idx, (hist_name, hist_unit)) in hist_staff_specs.iter().enumerate() {
+        let i = idx + 1;
         let sid = ensure_demo_staff(
             pool,
             &format!("DEMO-HIST-{:02}", i),
-            &format!("Peserta Riwayat Demo {}", i),
+            hist_name,
             &format!("demo.hist{}@upitra.ac.id", i),
-            "Unit Demo UPITRA",
+            hist_unit,
             false,
         )
         .await
-        .map_err(|e| format!("Gagal seed staf riwayat demo: {}", e))?;
+        .map_err(|e| format!("Gagal seed staf riwayat: {}", e))?;
         if i <= 4 {
             hist_staff_a.push(sid);
         } else if i <= 7 {

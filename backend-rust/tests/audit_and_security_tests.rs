@@ -14601,3 +14601,55 @@ async fn test_finance_pending_count_splits_pending_and_expired(
     let _ = sqlx::query("DELETE FROM users WHERE id = $1").bind(fin_id).execute(&pool).await;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_cleanup_demo_names_migration_replaces_and_is_idempotent(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use voucher_kantin_backend::db;
+
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let s1: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active, auto_issue) VALUES ($1, 'Peserta Riwayat Demo 1', $2, 'Unit Demo UPITRA', false, false) RETURNING id",
+    )
+    .bind(format!("CLN-1-{}", uid))
+    .bind(format!("cln1.{}@upitra.test", uid))
+    .fetch_one(&pool)
+    .await?;
+    let s2: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active, auto_issue) VALUES ($1, 'Peserta Riwayat Demo 2', $2, 'Unit Demo UPITRA', false, false) RETURNING id",
+    )
+    .bind(format!("CLN-2-{}", uid))
+    .bind(format!("cln2.{}@upitra.test", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    // Jalankan 2x untuk verifikasi idempotent
+    db::ensure_cleanup_demo_names_migration(&pool).await?;
+    db::ensure_cleanup_demo_names_migration(&pool).await?;
+
+    let (n1, u1): (String, String) =
+        sqlx::query_as("SELECT name, unit FROM staff WHERE id = $1")
+            .bind(s1)
+            .fetch_one(&pool)
+            .await?;
+    let (n2, u2): (String, String) =
+        sqlx::query_as("SELECT name, unit FROM staff WHERE id = $1")
+            .bind(s2)
+            .fetch_one(&pool)
+            .await?;
+
+    assert_eq!(n1, "Ahmad Rizki");
+    assert_eq!(u1, "Fakultas Teknik");
+    assert_eq!(n2, "Siti Nurhaliza");
+    assert_eq!(u2, "Fakultas Ekonomi");
+
+    let _ = sqlx::query("DELETE FROM staff WHERE id IN ($1, $2)")
+        .bind(s1)
+        .bind(s2)
+        .execute(&pool)
+        .await;
+    Ok(())
+}
