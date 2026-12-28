@@ -26,6 +26,7 @@ export default function KasirLoginPage() {
   const [tenants, setTenants] = useState<ScanTenantOption[]>([])
   const [selectingId, setSelectingId] = useState<number | null>(null)
   const [activeStall, setActiveStall] = useState<{ tenantId: number; stall: string } | null>(null)
+  const [masterPaired, setMasterPaired] = useState(false)
 
   const loadSelectableTenants = async () => {
     const res = await api.kasir.getSelectableTenants()
@@ -47,8 +48,7 @@ export default function KasirLoginPage() {
             })
           }
           if (me.masterPaired) {
-            navigate('/scan/tenant-select', { replace: true })
-            return
+            setMasterPaired(true)
           }
         }
       } finally {
@@ -92,7 +92,7 @@ export default function KasirLoginPage() {
       }
       if (res.mode === 'master') {
         setCode('')
-        navigate('/scan/tenant-select')
+        navigate('/scan/tenant-select', { replace: true })
         return
       }
       localStorage.setItem(
@@ -297,6 +297,17 @@ export default function KasirLoginPage() {
                 className="w-full min-h-[42px] flex items-center justify-between gap-2 px-4 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold hover:bg-emerald-100 transition-colors cursor-pointer"
               >
                 <span className="truncate">Buka scanner {activeStall.stall}</span>
+                <ArrowRight className="w-4 h-4 shrink-0" />
+              </button>
+            )}
+
+            {masterPaired && (
+              <button
+                type="button"
+                onClick={() => navigate('/scan/tenant-select')}
+                className="w-full min-h-[42px] flex items-center justify-between gap-2 px-4 py-2 rounded-xl bg-blue-50 border border-blue-200 text-blue-800 text-xs font-semibold hover:bg-blue-100 transition-colors cursor-pointer"
+              >
+                <span className="truncate">Perangkat sudah terpairing · Pilih Stan Kasir</span>
                 <ArrowRight className="w-4 h-4 shrink-0" />
               </button>
             )}

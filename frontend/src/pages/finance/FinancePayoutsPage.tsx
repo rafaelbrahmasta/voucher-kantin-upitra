@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { useOutletContext, useSearchParams } from 'react-router-dom'
 import {
   HandCoins,
@@ -94,6 +95,40 @@ const formatCountdown = (seconds: number) => {
   const m = Math.floor(s / 60)
   const r = s % 60
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+}
+
+type ViewTransitionDoc = Document & {
+  startViewTransition?: (updateCallback: () => void) => {
+    finished: Promise<void>
+  }
+}
+
+const runViewTransition = (update: () => void) => {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    update()
+    return
+  }
+  const prefersReducedMotion = window.matchMedia?.(
+    '(prefers-reduced-motion: reduce)'
+  ).matches
+  const doc = document as ViewTransitionDoc
+  if (prefersReducedMotion || typeof doc.startViewTransition !== 'function') {
+    update()
+    return
+  }
+  const root = document.documentElement
+  root.classList.add('vt-finance-payouts')
+  try {
+    const transition = doc.startViewTransition(() => {
+      flushSync(update)
+    })
+    transition.finished.finally(() => {
+      root.classList.remove('vt-finance-payouts')
+    })
+  } catch {
+    root.classList.remove('vt-finance-payouts')
+    update()
+  }
 }
 
 const historyStatusLabel = (status: string) => {
@@ -319,19 +354,28 @@ export default function FinancePayoutsPage() {
     }
   }
 
-  const selectTenant = (tenantId: number) => {
-    setSelectedTenantId(tenantId)
-    setDetail(null)
-    setSelectedDates([])
-    setDetailError(null)
+  const selectTenant = (tenantId: number, animate = false) => {
+    const apply = () => {
+      setSelectedTenantId(tenantId)
+      setDetail(null)
+      setSelectedDates([])
+      setDetailError(null)
+    }
+    if (animate) {
+      runViewTransition(apply)
+    } else {
+      apply()
+    }
     void loadDetail(tenantId, date, { resetSelection: true })
   }
 
   const closeDetail = () => {
-    setSelectedTenantId(null)
-    setDetail(null)
-    setDetailError(null)
-    setSelectedDates([])
+    runViewTransition(() => {
+      setSelectedTenantId(null)
+      setDetail(null)
+      setDetailError(null)
+      setSelectedDates([])
+    })
   }
 
   useEffect(() => {
@@ -582,13 +626,15 @@ export default function FinancePayoutsPage() {
         proof_mime: confirmProof.mime,
       })
       const completedAt = formatDateTimeWib(new Date().toISOString()).replace(/\./g, ':')
-      setConfirmSuccess({
-        tenantName: confirmTarget.tenantName,
-        amount: confirmTarget.amount,
-        referenceNo: ref,
-        completedAt,
+      runViewTransition(() => {
+        setConfirmSuccess({
+          tenantName: confirmTarget.tenantName,
+          amount: confirmTarget.amount,
+          referenceNo: ref,
+          completedAt,
+        })
+        setConfirmStep(2)
       })
-      setConfirmStep(2)
       setSuccessToast(`Dana berhasil ditransfer ke ${confirmTarget.tenantName}`)
       setTimeout(() => setSuccessToast(''), 4000)
       await loadPayouts(date, true)
@@ -1099,25 +1145,30 @@ export default function FinancePayoutsPage() {
   }, [loading, data])
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5 sm:space-y-6">
       {/* Toast Notification */}
       {successToast && (
-        <div className="fixed top-20 right-6 z-50 bg-emerald-600 text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-2.5">
-          <CheckCircle2 className="w-5 h-5" strokeWidth={1.5} />
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-20 right-6 z-50 bg-emerald-600 text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-2.5 animate-scan-pop"
+        >
+          <CheckCircle2 className="w-5 h-5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
           <span className="text-xs font-semibold">{successToast}</span>
         </div>
       )}
 
       {/* Banner notifikasi item yang menunggu proses */}
       {pendingBankCount > 0 && (
-        <div className="bg-red-600 text-white px-4 py-3.5 rounded-2xl flex flex-wrap items-center justify-between gap-3 text-xs shadow-card">
-          <div className="flex items-start gap-2.5">
-            <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" strokeWidth={1.5} />
+        <div className="bg-red-600 text-white px-5 py-4 rounded-2xl flex flex-wrap items-center justify-between gap-3 text-xs shadow-card">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" strokeWidth={1.75} aria-hidden="true" />
             <div>
-              <div className="font-bold text-sm">
-                🔴 {pendingBankCount} STAN MENUNGGU VERIFIKASI REKENING
+              <div className="font-bold text-[13px] tracking-tight leading-snug">
+                <span aria-hidden="true">🔴 </span>
+                <span className="tabular-nums">{pendingBankCount}</span> STAN MENUNGGU VERIFIKASI REKENING
               </div>
-              <div className="text-white/90 mt-0.5">
+              <div className="text-white/90 mt-1 leading-relaxed">
                 Ada perubahan rekening yang perlu Anda proses.
               </div>
             </div>
@@ -1125,7 +1176,7 @@ export default function FinancePayoutsPage() {
           <button
             type="button"
             onClick={scrollToPayoutList}
-            className="min-h-[36px] px-4 py-2 rounded-xl bg-white text-red-700 font-bold text-xs hover:bg-red-50 transition-colors cursor-pointer"
+            className="min-h-[36px] px-4 py-2 rounded-xl bg-white text-red-700 font-bold text-xs hover:bg-red-50 active:scale-[0.98] transition-[background-color,transform] duration-150 cursor-pointer touch-manipulation"
           >
             Lihat Semua
           </button>
@@ -1133,14 +1184,15 @@ export default function FinancePayoutsPage() {
       )}
 
       {pendingApprovalCount > 0 && (
-        <div className="bg-orange-50 border border-orange-300 text-orange-800 px-4 py-3.5 rounded-2xl flex flex-wrap items-center justify-between gap-3 text-xs shadow-card">
-          <div className="flex items-start gap-2.5">
-            <Clock className="w-5 h-5 shrink-0 mt-0.5 text-orange-600" strokeWidth={1.5} />
+        <div className="bg-orange-50 border border-orange-300 text-orange-800 px-5 py-4 rounded-2xl flex flex-wrap items-center justify-between gap-3 text-xs shadow-card">
+          <div className="flex items-start gap-3">
+            <Clock className="w-5 h-5 shrink-0 mt-0.5 text-orange-600" strokeWidth={1.75} aria-hidden="true" />
             <div>
-              <div className="font-bold text-sm">
-                🟠 {pendingApprovalCount} PENCAIRAN MENUNGGU APPROVE
+              <div className="font-bold text-[13px] tracking-tight leading-snug">
+                <span aria-hidden="true">🟠 </span>
+                <span className="tabular-nums">{pendingApprovalCount}</span> PENCAIRAN MENUNGGU APPROVE
               </div>
-              <div className="text-orange-700 mt-0.5">
+              <div className="text-orange-700 mt-1 leading-relaxed">
                 Ada pengajuan pencairan yang perlu ditindaklanjuti.
               </div>
             </div>
@@ -1148,7 +1200,7 @@ export default function FinancePayoutsPage() {
           <button
             type="button"
             onClick={scrollToPayoutList}
-            className="min-h-[36px] px-4 py-2 rounded-xl bg-orange-500 text-white font-bold text-xs hover:bg-orange-600 transition-colors cursor-pointer"
+            className="min-h-[36px] px-4 py-2 rounded-xl bg-orange-500 text-white font-bold text-xs hover:bg-orange-600 active:scale-[0.98] transition-[background-color,transform] duration-150 cursor-pointer touch-manipulation"
           >
             Lihat Semua
           </button>
@@ -1157,18 +1209,20 @@ export default function FinancePayoutsPage() {
 
       {/* Info Pemisahan Tugas: Admin hanya dapat melihat laporan */}
       {isAdmin && (
-        <div className="bg-frame-bg border border-line text-ink-secondary px-4 py-3.5 rounded-2xl text-xs shadow-card">
+        <div className="bg-frame-bg border border-line text-ink-secondary px-5 py-3.5 rounded-2xl text-xs shadow-card">
           <span className="font-semibold text-ink">Hanya Biro Keuangan yang dapat mencairkan</span>
         </div>
       )}
 
       {/* Warning Banner: Cut-off Waktu Pencairan Jam 16:00 */}
       {isTodayBeforeClosing && (
-        <div className="bg-amber-50 border border-amber-200 text-amber-900 px-4 py-3.5 rounded-2xl flex items-start gap-3 text-xs shadow-card">
-          <Clock className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" strokeWidth={1.5} />
+        <div className="bg-amber-50 border border-amber-200 text-amber-900 px-5 py-4 rounded-2xl flex items-start gap-3 text-xs shadow-card">
+          <Clock className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" strokeWidth={1.75} aria-hidden="true" />
           <div>
-            <span className="font-bold text-amber-950">Pencairan Hari Ini Dibuka Pukul 16:00 WIB</span>
-            <p className="text-xs text-amber-800 mt-0.5 leading-relaxed">
+            <span className="font-bold text-[13px] tracking-tight text-amber-950">
+              Pencairan Hari Ini Dibuka Pukul 16:00 WIB
+            </span>
+            <p className="text-xs text-amber-800 mt-1 leading-relaxed max-w-3xl">
               Untuk mencegah voucher kasir tertinggal sebelum operasional makan siang berakhir, pencairan kas transaksi hari ini diproses setelah pukul 16:00 WIB. Tanggal sebelumnya dapat dicairkan kapan saja.
             </p>
           </div>
@@ -1176,35 +1230,82 @@ export default function FinancePayoutsPage() {
       )}
 
       {/* Sub-Navigasi Tab Finance */}
-      <div className="flex flex-wrap items-center gap-2">
+      <div
+        role="tablist"
+        aria-label="Tampilan keuangan"
+        className="inline-flex flex-wrap items-center gap-1 p-1.5 rounded-2xl bg-surface border border-line shadow-xs"
+      >
         {[
           { id: 'payouts', label: 'Rekap pencairan' },
           { id: 'breakdown', label: 'Rincian per stan' },
           { id: 'ledger', label: 'Buku besar / log keuangan' },
-        ].map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setActiveTab(t.id as 'payouts' | 'breakdown' | 'ledger')}
-            className={`min-h-[40px] px-4 rounded-[12px] text-xs font-semibold border transition-colors cursor-pointer ${
-              activeTab === t.id
-                ? 'bg-accent border-accent text-accent-ink'
-                : 'bg-surface border-line text-muted hover:text-ink hover:bg-accent-soft'
-            }`}
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <span>{t.label}</span>
-              {t.id === 'payouts' && pendingBankCount > 0 && (
-                <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold">
-                  {pendingBankCount}
-                </span>
+        ].map((t) => {
+          const isActive = activeTab === t.id
+          return (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => {
+                const next = t.id as 'payouts' | 'breakdown' | 'ledger'
+                if (next === activeTab) return
+                runViewTransition(() => setActiveTab(next))
+              }}
+              className={`relative min-h-[38px] px-4 py-2 rounded-xl text-xs font-semibold transition-colors duration-150 cursor-pointer touch-manipulation ${
+                isActive
+                  ? 'text-accent-ink'
+                  : 'text-muted hover:text-ink hover:bg-frame-bg/80'
+              }`}
+            >
+              {isActive && (
+                <span
+                  aria-hidden="true"
+                  style={{ viewTransitionName: 'finance-payouts-tab-pill' }}
+                  className="absolute inset-0 rounded-xl bg-accent shadow-xs"
+                />
               )}
-            </span>
-          </button>
-        ))}
+              <span className="relative z-10 inline-flex items-center gap-1.5">
+                <span>{t.label}</span>
+                {t.id === 'payouts' && pendingBankCount > 0 && (
+                  <span
+                    className={`inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold tabular-nums ${
+                      isActive ? 'bg-white text-red-700' : 'bg-red-600 text-white'
+                    }`}
+                  >
+                    {pendingBankCount}
+                  </span>
+                )}
+              </span>
+            </button>
+          )
+        })}
       </div>
 
+      <div style={{ viewTransitionName: 'finance-tab-content' }} className="space-y-5 sm:space-y-6">
       {activeTab !== 'payouts' && (
+        <>
+        <PageHeader
+          periodLabel={
+            activeTab === 'breakdown'
+              ? breakdownData
+                ? `${breakdownData.dari} s/d ${breakdownData.sampai}`
+                : formatDateLabel(date)
+              : ledgerData
+                ? `${ledgerData.dari} s/d ${ledgerData.sampai}`
+                : formatDateLabel(date)
+          }
+          title={
+            activeTab === 'breakdown'
+              ? 'Rincian Transaksi per Stan'
+              : 'Buku Besar & Log Keuangan'
+          }
+          subtitle={
+            activeTab === 'breakdown'
+              ? 'Rekapitulasi voucher masuk, nominal kotor, koreksi, dan status pencairan per stan pada periode terpilih.'
+              : 'Riwayat aktivitas pencairan, verifikasi rekening, dan koreksi kas yang tercatat secara kronologis.'
+          }
+        />
         <Card padding="sm" className="flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex flex-wrap items-center gap-1.5">
             {(
@@ -1218,11 +1319,14 @@ export default function FinancePayoutsPage() {
               <button
                 key={m.id}
                 type="button"
-                onClick={() => setPeriodMode(m.id)}
-                className={`min-h-[36px] px-3 rounded-[10px] font-semibold border cursor-pointer ${
+                onClick={() => {
+                  if (periodMode === m.id) return
+                  runViewTransition(() => setPeriodMode(m.id))
+                }}
+                className={`min-h-[36px] px-3.5 rounded-[10px] font-semibold border transition-[background-color,border-color,color] duration-150 cursor-pointer touch-manipulation ${
                   periodMode === m.id
                     ? 'bg-accent-soft border-accent/50 text-accent-text'
-                    : 'bg-surface border-line text-muted hover:text-ink'
+                    : 'bg-surface border-line text-muted hover:text-ink hover:bg-frame-bg/80 hover:border-line'
                 }`}
               >
                 {m.label}
@@ -1235,14 +1339,16 @@ export default function FinancePayoutsPage() {
                   type="date"
                   value={rangeStart}
                   onChange={(e) => setRangeStart(e.target.value)}
-                  className="min-h-[36px] px-2.5 rounded-[10px] bg-frame-bg border border-line text-ink font-semibold"
+                  aria-label="Tanggal mulai periode"
+                  className="min-h-[36px] px-2.5 rounded-[10px] bg-frame-bg hover:bg-surface border border-line hover:border-accent/40 text-ink font-semibold transition-[background-color,border-color] duration-150"
                 />
-                <span className="text-muted">s/d</span>
+                <span className="text-muted font-medium">s/d</span>
                 <input
                   type="date"
                   value={rangeEnd}
                   onChange={(e) => setRangeEnd(e.target.value)}
-                  className="min-h-[36px] px-2.5 rounded-[10px] bg-frame-bg border border-line text-ink font-semibold"
+                  aria-label="Tanggal akhir periode"
+                  className="min-h-[36px] px-2.5 rounded-[10px] bg-frame-bg hover:bg-surface border border-line hover:border-accent/40 text-ink font-semibold transition-[background-color,border-color] duration-150"
                 />
               </div>
             ) : (
@@ -1251,7 +1357,7 @@ export default function FinancePayoutsPage() {
                 value={date}
                 onChange={(e) => setDate(e.target.value)}
                 aria-label="Tanggal acuan periode"
-                className="min-h-[36px] px-2.5 rounded-[10px] bg-frame-bg border border-line text-ink font-semibold ml-1"
+                className="min-h-[36px] px-2.5 rounded-[10px] bg-frame-bg hover:bg-surface border border-line hover:border-accent/40 text-ink font-semibold ml-1 transition-[background-color,border-color] duration-150"
               />
             )}
           </div>
@@ -1263,18 +1369,18 @@ export default function FinancePayoutsPage() {
                   type="button"
                   onClick={handleCopySummary}
                   disabled={!breakdownData}
-                  className="min-h-[36px] px-3 rounded-[10px] bg-surface hover:bg-frame-bg border border-line text-ink font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                  className="min-h-[36px] px-3.5 rounded-[10px] bg-surface hover:bg-frame-bg hover:border-accent/40 border border-line text-ink font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 active:scale-[0.98] transition-[background-color,border-color,transform] duration-150 cursor-pointer touch-manipulation"
                 >
-                  <Copy className="w-3.5 h-3.5" />
+                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>Salin ringkasan</span>
                 </button>
                 <button
                   type="button"
                   onClick={handleExportBreakdownCsv}
                   disabled={!breakdownData}
-                  className="min-h-[36px] px-3 rounded-[10px] bg-accent hover:bg-accent-hover text-accent-ink font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                  className="min-h-[36px] px-3.5 rounded-[10px] bg-accent hover:bg-accent-hover text-accent-ink font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 active:scale-[0.98] transition-[background-color,transform] duration-150 cursor-pointer touch-manipulation"
                 >
-                  <FileDown className="w-3.5 h-3.5" />
+                  <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>Export CSV</span>
                 </button>
               </>
@@ -1284,20 +1390,21 @@ export default function FinancePayoutsPage() {
                 type="button"
                 onClick={handleExportLedgerCsv}
                 disabled={!ledgerData}
-                className="min-h-[36px] px-3 rounded-[10px] bg-accent hover:bg-accent-hover text-accent-ink font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                className="min-h-[36px] px-3.5 rounded-[10px] bg-accent hover:bg-accent-hover text-accent-ink font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 active:scale-[0.98] transition-[background-color,transform] duration-150 cursor-pointer touch-manipulation"
               >
-                <FileDown className="w-3.5 h-3.5" />
+                <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Export CSV</span>
               </button>
             )}
           </div>
         </Card>
+        </>
       )}
 
       {activeTab === 'breakdown' && (
-        <div className="space-y-4">
+        <div className="space-y-5">
           {breakdownData && (
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
               <KpiCard
                 label="Nominal kotor"
                 value={formatRupiah(breakdownData.totals.grossAmount)}
@@ -1348,7 +1455,7 @@ export default function FinancePayoutsPage() {
                   {breakdownLoading ? (
                     <tr>
                       <td colSpan={8} className="py-12 text-center text-muted">
-                        Memuat rincian transaksi per stan...
+                        Memuat rincian transaksi per stan…
                       </td>
                     </tr>
                   ) : !breakdownData || breakdownData.tenants.length === 0 ? (
@@ -1361,34 +1468,40 @@ export default function FinancePayoutsPage() {
                     breakdownData.tenants.map((t, idx) => (
                       <tr
                         key={t.id}
-                        className={idx % 2 === 1 ? 'bg-frame-bg/45' : 'bg-surface'}
+                        className={`transition-[background-color] duration-150 hover:bg-accent-soft/35 ${
+                          idx % 2 === 1 ? 'bg-frame-bg/45' : 'bg-surface'
+                        }`}
                       >
-                        <td className="py-3 px-4">
-                          <div className="font-semibold text-ink">{t.name}</div>
+                        <td className="py-3.5 px-4">
+                          <div className="font-semibold text-ink text-[13px] leading-snug">
+                            {t.name}
+                          </div>
                           {t.isOpen === false && (
-                            <StatusPill label="Tutup Sementara" variant="warning" />
+                            <div className="mt-1">
+                              <StatusPill label="Tutup Sementara" variant="warning" />
+                            </div>
                           )}
-                          <div className="text-[11px] text-muted">{t.stall || '-'}</div>
+                          <div className="text-[11px] text-muted mt-0.5">{t.stall || '-'}</div>
                         </td>
-                        <td className="py-3 px-3 text-right tabular-nums font-semibold text-ink">
+                        <td className="py-3.5 px-3 text-right tabular-nums font-semibold text-ink">
                           {t.voucherCount}
                         </td>
-                        <td className="py-3 px-3 text-right tabular-nums font-mono text-ink">
+                        <td className="py-3.5 px-3 text-right tabular-nums font-mono text-ink">
                           {formatRupiah(t.grossAmount)}
                         </td>
-                        <td className="py-3 px-3 text-right tabular-nums font-mono text-bad-text">
+                        <td className="py-3.5 px-3 text-right tabular-nums font-mono text-bad-text">
                           {formatRupiah(t.adjustmentAmount)}
                         </td>
-                        <td className="py-3 px-3 text-right tabular-nums font-mono text-cyan-text font-semibold">
+                        <td className="py-3.5 px-3 text-right tabular-nums font-mono text-cyan-text font-semibold">
                           {formatRupiah(t.readyAmount)}
                         </td>
-                        <td className="py-3 px-3 text-right tabular-nums font-mono text-good-text font-semibold">
+                        <td className="py-3.5 px-3 text-right tabular-nums font-mono text-good-text font-semibold">
                           {formatRupiah(t.paidAmount)}
                         </td>
-                        <td className="py-3 px-3 text-right tabular-nums font-mono text-warn-text">
+                        <td className="py-3.5 px-3 text-right tabular-nums font-mono text-warn-text">
                           {formatRupiah(t.pendingAmount)}
                         </td>
-                        <td className="py-3 px-4 text-right tabular-nums font-mono text-ink font-semibold">
+                        <td className="py-3.5 px-4 text-right tabular-nums font-mono text-ink font-semibold">
                           {formatRupiah(t.unclaimedAmount)}
                         </td>
                       </tr>
@@ -1420,7 +1533,7 @@ export default function FinancePayoutsPage() {
                 {ledgerLoading ? (
                   <tr>
                     <td colSpan={7} className="py-12 text-center text-muted">
-                      Memuat buku besar keuangan...
+                      Memuat buku besar keuangan…
                     </td>
                   </tr>
                 ) : !ledgerData || ledgerData.entries.length === 0 ? (
@@ -1433,12 +1546,14 @@ export default function FinancePayoutsPage() {
                   ledgerData.entries.map((entry, idx) => (
                     <tr
                       key={entry.id}
-                      className={idx % 2 === 1 ? 'bg-frame-bg/45' : 'bg-surface'}
+                      className={`transition-[background-color] duration-150 hover:bg-accent-soft/35 ${
+                        idx % 2 === 1 ? 'bg-frame-bg/45' : 'bg-surface'
+                      }`}
                     >
-                      <td className="py-3 px-4 font-mono text-[11px] text-muted whitespace-nowrap">
+                      <td className="py-3.5 px-4 font-mono text-[11px] text-muted tabular-nums whitespace-nowrap">
                         {formatDateTimeWib(entry.timestamp)}
                       </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
+                      <td className="py-3.5 px-3 whitespace-nowrap">
                         <StatusPill
                           label={entry.label}
                           variant={
@@ -1454,17 +1569,17 @@ export default function FinancePayoutsPage() {
                           }
                         />
                       </td>
-                      <td className="py-3 px-3 font-mono text-[11px] text-ink whitespace-nowrap">
+                      <td className="py-3.5 px-3 font-mono text-[11px] text-ink whitespace-nowrap">
                         {entry.receiptNo || '-'}
                       </td>
-                      <td className="py-3 px-3 font-medium text-ink whitespace-nowrap">
+                      <td className="py-3.5 px-3 font-semibold text-ink whitespace-nowrap">
                         {entry.tenantName || '-'}
                       </td>
-                      <td className="py-3 px-3 text-right font-mono font-semibold text-ink tabular-nums whitespace-nowrap">
+                      <td className="py-3.5 px-3 text-right font-mono font-semibold text-ink tabular-nums whitespace-nowrap">
                         {entry.amount !== null ? formatRupiah(entry.amount) : '-'}
                       </td>
-                      <td className="py-3 px-3 text-muted whitespace-nowrap">{entry.officer}</td>
-                      <td className="py-3 px-4 text-muted max-w-[260px] whitespace-normal">
+                      <td className="py-3.5 px-3 text-muted whitespace-nowrap">{entry.officer}</td>
+                      <td className="py-3.5 px-4 text-muted max-w-[280px] whitespace-normal break-words leading-relaxed">
                         {entry.note || '-'}
                       </td>
                     </tr>
@@ -1486,8 +1601,8 @@ export default function FinancePayoutsPage() {
         subtitle="Validasi klaim voucher makan harian untuk pencairan dana subsidi ke rekening bank mitra kantin UPITRA."
         actions={
           <>
-            <div className="min-h-[40px] flex items-center gap-2 bg-subtle border border-line px-3 py-2 rounded-xl">
-              <Calendar className="w-4 h-4 text-accent shrink-0" strokeWidth={1.5} />
+            <div className="min-h-[40px] flex items-center gap-2 bg-subtle hover:bg-surface border border-line hover:border-accent/45 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/25 px-3 py-2 rounded-xl transition-[background-color,border-color,box-shadow] duration-150">
+              <Calendar className="w-4 h-4 text-accent shrink-0" strokeWidth={1.75} aria-hidden="true" />
               <input
                 type="date"
                 value={date}
@@ -1501,9 +1616,14 @@ export default function FinancePayoutsPage() {
               type="button"
               onClick={() => loadPayouts(date)}
               aria-label="Muat ulang rekap pencairan"
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-frame-bg text-ink-secondary hover:text-accent rounded-xl border border-line transition-colors cursor-pointer"
+              title="Muat ulang rekap pencairan"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center bg-surface hover:bg-accent-soft/60 text-ink-secondary hover:text-accent hover:border-accent/45 rounded-xl border border-line active:scale-[0.97] transition-[background-color,border-color,color,transform] duration-150 cursor-pointer touch-manipulation"
             >
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.5} />
+              <RefreshCw
+                className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`}
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
             </button>
           </>
         }
@@ -1511,14 +1631,14 @@ export default function FinancePayoutsPage() {
 
       {/* Banner pencairan pending yang sudah melewati batas konfirmasi kasir */}
       {expiredPendingCount > 0 && (
-        <div className="bg-amber-100 border border-amber-400 text-amber-900 px-4 py-4 rounded-2xl flex flex-wrap items-center justify-between gap-3 text-xs shadow-card">
+        <div className="bg-amber-100 border border-amber-400 text-amber-900 px-5 py-4 rounded-2xl flex flex-wrap items-center justify-between gap-3 text-xs shadow-card">
           <div className="flex items-start gap-3">
-            <span className="text-3xl leading-none shrink-0" aria-hidden="true">
+            <span className="text-2xl leading-none shrink-0 mt-0.5" aria-hidden="true">
               ⚠️
             </span>
             <div>
-              <div className="font-bold text-sm">
-                {expiredPendingCount} PENCAIRAN BELUM DIKONFIRMASI KASIR
+              <div className="font-bold text-[13px] tracking-tight leading-snug">
+                <span className="tabular-nums">{expiredPendingCount}</span> PENCAIRAN BELUM DIKONFIRMASI KASIR
               </div>
               <div className="text-amber-800 mt-1 leading-relaxed">
                 Kasir tidak mengonfirmasi dalam batas waktu.
@@ -1530,7 +1650,7 @@ export default function FinancePayoutsPage() {
           <button
             type="button"
             onClick={scrollToExpiredPayouts}
-            className="min-h-[36px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs transition-colors cursor-pointer"
+            className="min-h-[36px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs active:scale-[0.98] transition-[background-color,transform] duration-150 cursor-pointer touch-manipulation"
           >
             Lihat Semua
           </button>
@@ -1577,19 +1697,21 @@ export default function FinancePayoutsPage() {
         const maxAmount = Math.max(...chartRows.map((r) => r.amount), 0)
         const safeMax = maxAmount > 0 ? maxAmount : 1
         return (
-          <div className="bg-white border border-gray-200 rounded-xl shadow-sm p-4 space-y-3">
-            <div className="flex flex-wrap items-baseline justify-between gap-2 pb-2 border-b border-gray-100">
-              <h3 className="text-sm font-bold text-gray-900">
-                📊 Distribusi Pencairan per Stan
-              </h3>
-              <span className="text-[11px] text-gray-500">
-                Tanggal terpilih: {data?.dateLabel || date}
+          <Card padding="md" className="space-y-3.5">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 pb-2.5 border-b border-line/70">
+              <h2 className="text-sm font-bold text-ink tracking-tight text-balance flex items-center gap-2">
+                <span aria-hidden="true">📊</span>
+                <span>Distribusi Pencairan per Stan</span>
+              </h2>
+              <span className="text-xs text-muted">
+                Tanggal terpilih:{' '}
+                <span className="font-semibold text-ink">{data?.dateLabel || date}</span>
               </span>
             </div>
             <div className="overflow-x-auto pb-1">
               <div className="min-w-max sm:min-w-0">
                 {/* Area batang vertikal + sumbu X */}
-                <div className="flex items-end justify-around gap-3 h-48 pt-6 px-2 border-b border-gray-300">
+                <div className="flex items-end justify-around gap-3 h-48 pt-6 px-2 border-b border-line">
                   {chartRows.map((row, idx) => {
                     const heightPct =
                       row.amount > 0
@@ -1600,11 +1722,13 @@ export default function FinancePayoutsPage() {
                       <div
                         key={row.id}
                         title={`${row.name}: ${row.amount > 0 ? formatRupiah(row.amount) : 'belum ada transaksi'}`}
-                        className="flex flex-col items-center justify-end flex-1 min-w-[72px] h-full"
+                        className="group flex flex-col items-center justify-end flex-1 min-w-[76px] h-full rounded-t-xl px-1 transition-[background-color] duration-150 hover:bg-frame-bg/60"
                       >
                         <span
-                          className={`text-xs font-semibold mb-1 tabular-nums whitespace-nowrap ${
-                            row.amount > 0 ? 'text-blue-700' : 'text-gray-400 font-medium'
+                          className={`text-xs font-semibold mb-1.5 tabular-nums whitespace-nowrap transition-colors duration-150 ${
+                            row.amount > 0
+                              ? 'text-blue-700 group-hover:text-blue-900'
+                              : 'text-gray-400 font-medium'
                           }`}
                         >
                           {row.amount > 0 ? formatRupiah(row.amount) : 'Rp 0'}
@@ -1613,12 +1737,14 @@ export default function FinancePayoutsPage() {
                           {row.amount > 0 ? (
                             <div
                               style={{ height: `${heightPct}%` }}
-                              className={`w-10 rounded-t-md transition-all duration-500 ${
-                                isTop ? 'bg-blue-600' : 'bg-blue-500'
+                              className={`w-10 rounded-t-md transition-[height,background-color] duration-500 ease-out ${
+                                isTop
+                                  ? 'bg-blue-600 group-hover:bg-blue-700'
+                                  : 'bg-blue-500 group-hover:bg-blue-600'
                               }`}
                             />
                           ) : (
-                            <div className="w-10 h-1 rounded-t bg-gray-200 transition-all duration-500" />
+                            <div className="w-10 h-1 rounded-t bg-gray-200 transition-[height,background-color] duration-500 ease-out" />
                           )}
                         </div>
                       </div>
@@ -1626,20 +1752,20 @@ export default function FinancePayoutsPage() {
                   })}
                 </div>
                 {/* Label nama stan di bawah sumbu X */}
-                <div className="flex items-start justify-around gap-3 pt-2 px-2">
+                <div className="flex items-start justify-around gap-3 pt-2.5 px-2">
                   {chartRows.map((row) => (
                     <div
                       key={row.id}
-                      className="flex flex-col items-center flex-1 min-w-[72px] text-center"
+                      className="flex flex-col items-center flex-1 min-w-[76px] text-center"
                     >
                       <span
-                        className="text-xs text-gray-600 leading-tight w-20 line-clamp-2 break-words"
+                        className="text-xs font-medium text-ink-secondary leading-snug w-20 line-clamp-2 break-words"
                         title={row.name}
                       >
                         {row.name}
                       </span>
                       {row.amount <= 0 && (
-                        <span className="text-[10px] text-gray-400 italic mt-0.5 leading-tight">
+                        <span className="text-[10px] text-ink-muted italic mt-0.5 leading-tight">
                           belum ada transaksi
                         </span>
                       )}
@@ -1648,7 +1774,7 @@ export default function FinancePayoutsPage() {
                 </div>
               </div>
             </div>
-          </div>
+          </Card>
         )
       })()}
 
@@ -1657,8 +1783,8 @@ export default function FinancePayoutsPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="bg-subtle border-b border-line text-ink-secondary font-semibold uppercase tracking-wider text-[11px]">
-                <th className="py-3.5 px-4">Stan & Lokasi</th>
+              <tr className="bg-surface-alt border-b border-line text-muted font-semibold uppercase tracking-wider text-[11px]">
+                <th className="py-3.5 px-4">Stan &amp; Lokasi</th>
                 <th className="py-3.5 px-4">Pemilik Stan</th>
                 <th className="py-3.5 px-4">Rekening Tujuan Pencairan</th>
                 <th className="py-3.5 px-4 text-center">Voucher Sah</th>
@@ -1666,18 +1792,18 @@ export default function FinancePayoutsPage() {
                 <th className="py-3.5 px-4 text-right min-w-[260px] w-[260px] whitespace-nowrap">Status Kas</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-line">
+            <tbody className="divide-y divide-line/70">
               {loading ? (
                 <tr>
                   <td colSpan={6} className="py-12 text-center text-ink-secondary">
-                    <div className="inline-block w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin mb-2"></div>
-                    <p>Memuat rekapitulasi pencairan kas...</p>
+                    <div className="inline-block w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin mb-2" />
+                    <p>Memuat rekapitulasi pencairan kas…</p>
                   </td>
                 </tr>
               ) : !data?.payouts || data.payouts.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-12 text-center text-ink-secondary">
-                    <HandCoins className="w-8 h-8 mx-auto text-muted/50 mb-2" strokeWidth={1.5} />
+                    <HandCoins className="w-8 h-8 mx-auto text-muted/50 mb-2" strokeWidth={1.5} aria-hidden="true" />
                     <p className="font-semibold text-ink">
                       Belum ada klaim stan kantin pada tanggal ini.
                     </p>
@@ -1688,37 +1814,45 @@ export default function FinancePayoutsPage() {
                   const payoutStatus: 'pending' | 'transferred' | 'cancelled' | 'disputed' | null =
                     item.payoutStatus ?? (item.transferred ? 'transferred' : null)
                   const isExpiredPending = Boolean(item.isExpiredPending)
+                  const isSelected = selectedTenantId === item.id
                   return (
                     <tr
                       key={item.id}
                       id={`tenant-row-${item.id}`}
+                      tabIndex={0}
                       data-payout-id={item.payoutId || undefined}
                       data-payout-status={payoutStatus || undefined}
                       data-pending-bank={item.bankChangePending ? 'true' : undefined}
                       data-expired-pending={isExpiredPending ? 'true' : undefined}
-                      onClick={() => selectTenant(item.id)}
-                      className={`hover:bg-accent-soft/55 transition-colors cursor-pointer ${
+                      onClick={() => selectTenant(item.id, true)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          selectTenant(item.id, true)
+                        }
+                      }}
+                      className={`hover:bg-accent-soft/55 transition-[background-color,box-shadow] duration-150 cursor-pointer ${
                         isExpiredPending
-                          ? `border-l-4 border-amber-500 bg-amber-50 hover:bg-amber-100/70 ${
-                              selectedTenantId === item.id ? 'ring-1 ring-amber-300' : ''
+                          ? `border-l-4 border-amber-500 bg-amber-50 hover:bg-amber-100/75 ${
+                              isSelected ? 'ring-1 ring-inset ring-amber-400' : ''
                             }`
                           : item.bankChangePending
-                            ? `border-l-4 border-red-500 bg-red-50 hover:bg-red-100/70 ${
-                                selectedTenantId === item.id ? 'ring-1 ring-red-300' : ''
+                            ? `border-l-4 border-red-500 bg-red-50 hover:bg-red-100/75 ${
+                                isSelected ? 'ring-1 ring-inset ring-red-400' : ''
                               }`
                             : isPendingApprovalStatus(payoutStatus) && item.amount > 0
-                              ? `border-l-4 border-orange-500 bg-orange-50 hover:bg-orange-100/70 ${
-                                  selectedTenantId === item.id ? 'ring-1 ring-orange-300' : ''
+                              ? `border-l-4 border-orange-500 bg-orange-50 hover:bg-orange-100/75 ${
+                                  isSelected ? 'ring-1 ring-inset ring-orange-400' : ''
                                 }`
-                              : selectedTenantId === item.id
-                                ? 'bg-accent-soft/75'
+                              : isSelected
+                                ? 'bg-accent-soft/80 ring-1 ring-inset ring-accent/40'
                                 : idx % 2 === 1
                                   ? 'bg-frame-bg/45'
                                   : 'bg-surface'
                       }`}
                     >
                       <td className="py-3.5 px-4">
-                        <div className="font-bold text-ink text-sm">{item.name}</div>
+                        <div className="font-bold text-ink text-sm leading-snug">{item.name}</div>
                         {item.isOpen === false && (
                           <div className="mt-1">
                             <StatusPill label="Tutup Sementara" variant="warning" />
@@ -1731,7 +1865,7 @@ export default function FinancePayoutsPage() {
 
                       <td className="py-3.5 px-4 text-ink-secondary">
                         <div className="flex items-center gap-1.5">
-                          <User className="w-3.5 h-3.5 text-ink-muted shrink-0" strokeWidth={1.5} />
+                          <User className="w-3.5 h-3.5 text-ink-muted shrink-0" strokeWidth={1.75} aria-hidden="true" />
                           <span>{item.owner || '-'}</span>
                         </div>
                       </td>
@@ -1739,7 +1873,7 @@ export default function FinancePayoutsPage() {
                       <td className="py-3.5 px-4 text-ink-secondary">
                         <div className="space-y-1">
                           <div className="flex items-center gap-1.5 font-mono text-[11px]">
-                            <CreditCard className="w-3.5 h-3.5 text-accent shrink-0" strokeWidth={1.5} />
+                            <CreditCard className="w-3.5 h-3.5 text-accent shrink-0" strokeWidth={1.75} aria-hidden="true" />
                             <span>
                               <strong className="text-ink">{item.bankName}</strong>{' '}
                               {item.bankAccount || '-'}
@@ -1748,7 +1882,7 @@ export default function FinancePayoutsPage() {
                           {item.bankChangePending && (
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-700 border border-red-300">
-                                <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
+                                <AlertTriangle className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
                                 Rekening baru
                               </span>
                             </div>
@@ -1756,9 +1890,9 @@ export default function FinancePayoutsPage() {
                         </div>
                       </td>
 
-                      <td className="py-3.5 px-4 text-center">
+                      <td className="py-3.5 px-4 text-center tabular-nums">
                         {item.count > 0 ? (
-                          <Badge tone="blue">{item.count} voucher</Badge>
+                          <Badge tone="blue" className="tabular-nums">{item.count} voucher</Badge>
                         ) : (
                           <span className="text-ink-muted font-normal">0</span>
                         )}
@@ -1770,9 +1904,9 @@ export default function FinancePayoutsPage() {
                         </span>
                       </td>
 
-                      <td className="min-w-[260px] w-[260px] p-3 text-right align-top">
+                      <td className="min-w-[260px] w-[260px] p-3.5 text-right align-top">
                         {item.bankChangePending && (
-                          <div className="flex items-center justify-end gap-2 mb-1.5">
+                          <div className="flex items-center justify-end gap-2 mb-2">
                             <button
                               type="button"
                               onClick={(e) => {
@@ -1782,12 +1916,12 @@ export default function FinancePayoutsPage() {
                               disabled={verifyingBankId === item.id}
                               title="Verifikasi rekening"
                               aria-label={`Verifikasi rekening ${item.name}`}
-                              className="min-w-[30px] min-h-[30px] inline-flex items-center justify-center rounded-lg bg-green-600 hover:bg-green-700 text-white transition-colors disabled:opacity-50 cursor-pointer"
+                              className="min-w-[32px] min-h-[32px] inline-flex items-center justify-center rounded-lg bg-green-600 hover:bg-green-700 text-white active:scale-[0.97] transition-[background-color,transform] duration-150 disabled:opacity-50 cursor-pointer touch-manipulation"
                             >
                               {verifyingBankId === item.id ? (
-                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
                               ) : (
-                                <CheckCircle2 className="w-4 h-4" strokeWidth={2} />
+                                <CheckCircle2 className="w-4 h-4" strokeWidth={2} aria-hidden="true" />
                               )}
                             </button>
                             <button
@@ -1799,14 +1933,14 @@ export default function FinancePayoutsPage() {
                               disabled={verifyingBankId === item.id}
                               title="Tolak perubahan rekening"
                               aria-label={`Tolak perubahan rekening ${item.name}`}
-                              className="min-w-[30px] min-h-[30px] inline-flex items-center justify-center rounded-lg bg-red-600 hover:bg-red-700 text-white transition-colors disabled:opacity-50 cursor-pointer"
+                              className="min-w-[32px] min-h-[32px] inline-flex items-center justify-center rounded-lg bg-red-600 hover:bg-red-700 text-white active:scale-[0.97] transition-[background-color,transform] duration-150 disabled:opacity-50 cursor-pointer touch-manipulation"
                             >
-                              <XCircle className="w-4 h-4" strokeWidth={2} />
+                              <XCircle className="w-4 h-4" strokeWidth={2} aria-hidden="true" />
                             </button>
                           </div>
                         )}
                         {isExpiredPending ? (
-                          <div className="flex items-center justify-end gap-1.5 mb-1.5 flex-wrap">
+                          <div className="flex items-center justify-end gap-1.5 mb-2 flex-wrap">
                             <button
                               type="button"
                               onClick={(e) => {
@@ -1822,12 +1956,14 @@ export default function FinancePayoutsPage() {
                                 !item.payoutId ||
                                 approvingManualId === item.payoutId
                               }
-                              className="min-h-[28px] px-2.5 py-1 rounded-lg bg-green-600 hover:bg-green-700 text-white text-[10px] font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                              className="min-h-[30px] px-2.5 py-1 rounded-lg bg-green-600 hover:bg-green-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 active:scale-[0.98] transition-[background-color,transform] duration-150 disabled:opacity-50 cursor-pointer touch-manipulation"
                             >
-                              <CheckCircle2 className="w-3 h-3" />
-                              {approvingManualId === item.payoutId
-                                ? 'Memproses...'
-                                : '✅ Setujui Manual'}
+                              <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                              <span>
+                                {approvingManualId === item.payoutId
+                                  ? 'Memproses…'
+                                  : 'Setujui Manual'}
+                              </span>
                             </button>
                             <button
                               type="button"
@@ -1839,26 +1975,28 @@ export default function FinancePayoutsPage() {
                                 )
                               }}
                               disabled={cancellingPayoutId === item.payoutId}
-                              className="min-h-[28px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[10px] font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                              className="min-h-[30px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 active:scale-[0.98] transition-[background-color,transform] duration-150 disabled:opacity-50 cursor-pointer touch-manipulation"
                             >
-                              <XCircle className="w-3 h-3" />
-                              {cancellingPayoutId === item.payoutId
-                                ? 'Memproses...'
-                                : '❌ Batalkan'}
+                              <XCircle className="w-3 h-3" aria-hidden="true" />
+                              <span>
+                                {cancellingPayoutId === item.payoutId
+                                  ? 'Memproses…'
+                                  : 'Batalkan'}
+                              </span>
                             </button>
                           </div>
                         ) : isPendingApprovalStatus(payoutStatus) && item.amount > 0 ? (
-                          <div className="flex items-center justify-end gap-1.5 mb-1.5">
+                          <div className="flex items-center justify-end gap-1.5 mb-2">
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation()
                                 handleApprovePendingPayout(item.id)
                               }}
-                              className="min-h-[28px] px-2.5 py-1 rounded-lg bg-green-600 hover:bg-green-700 text-white text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              className="min-h-[30px] px-2.5 py-1 rounded-lg bg-green-600 hover:bg-green-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 active:scale-[0.98] transition-[background-color,transform] duration-150 cursor-pointer touch-manipulation"
                             >
-                              <CheckCircle2 className="w-3 h-3" />
-                              Approve
+                              <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                              <span>Approve</span>
                             </button>
                             <button
                               type="button"
@@ -1870,26 +2008,26 @@ export default function FinancePayoutsPage() {
                                 )
                               }}
                               disabled={cancellingPayoutId === item.payoutId}
-                              className="min-h-[28px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[10px] font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                              className="min-h-[30px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 active:scale-[0.98] transition-[background-color,transform] duration-150 disabled:opacity-50 cursor-pointer touch-manipulation"
                             >
-                              <XCircle className="w-3 h-3" />
-                              {cancellingPayoutId === item.payoutId ? 'Memproses...' : 'Tolak'}
+                              <XCircle className="w-3 h-3" aria-hidden="true" />
+                              <span>
+                                {cancellingPayoutId === item.payoutId ? 'Memproses…' : 'Tolak'}
+                              </span>
                             </button>
                           </div>
                         ) : null}
                         {item.amount === 0 ? (
-                          <span className="text-gray-400 italic text-xs">
+                          <span className="text-ink-muted italic text-xs">
                             Belum ada transaksi
                           </span>
                         ) : payoutStatus === 'transferred' ? (
                           <div className="flex flex-col items-end gap-2">
-                            <span className="inline-flex items-center gap-1 bg-green-100 text-green-700 px-3 py-1 rounded-full text-xs font-medium whitespace-nowrap">
-                              ✅ Kas dicairkan
-                            </span>
+                            <StatusPill label="Kas dicairkan" variant="good" />
                             {item.receiptNo && (
-                              <span className="text-xs text-gray-500 whitespace-nowrap">
+                              <span className="text-xs text-muted whitespace-nowrap">
                                 Kwitansi:
-                                <span className="font-mono font-semibold text-gray-700 ml-1">
+                                <span className="font-mono font-semibold text-ink ml-1">
                                   {item.receiptNo}
                                 </span>
                               </span>
@@ -1903,12 +2041,12 @@ export default function FinancePayoutsPage() {
                                 }}
                                 disabled={downloadingId === item.payoutId}
                                 title="Unduh kuitansi PDF pencairan"
-                                className="inline-flex items-center justify-center gap-1.5 bg-orange-500 hover:bg-orange-600 text-white px-3 py-1.5 rounded-lg text-xs font-medium transition-colors w-full disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                                className="inline-flex items-center justify-center gap-1.5 bg-orange-500 hover:bg-orange-600 text-white px-3 py-1.5 min-h-[34px] rounded-lg text-xs font-semibold active:scale-[0.98] transition-[background-color,transform] duration-150 w-full disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap touch-manipulation"
                               >
-                                <Download className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+                                <Download className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                                 <span>
                                   {downloadingId === item.payoutId
-                                    ? 'Mengunduh...'
+                                    ? 'Mengunduh…'
                                     : 'Unduh kuitansi'}
                                 </span>
                               </button>
@@ -1918,9 +2056,9 @@ export default function FinancePayoutsPage() {
                           <div className="flex flex-col items-end gap-2">
                             {isExpiredPending ? (
                               <>
-                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-700 border border-amber-300">
-                                  <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
-                                  ⚠️ Belum Dikonfirmasi Kasir
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800 border border-amber-300">
+                                  <AlertTriangle className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
+                                  Belum Dikonfirmasi Kasir
                                 </span>
                                 <span className="text-[11px] font-bold text-red-600">
                                   Batas waktu: Habis
@@ -1952,7 +2090,7 @@ export default function FinancePayoutsPage() {
                               />
                             )}
                             {payoutStatus === 'disputed' && item.disputeReason && (
-                              <span className="text-[10px] text-rose-700 max-w-[220px] whitespace-normal text-right">
+                              <span className="text-[11px] text-rose-700 max-w-[220px] whitespace-normal text-right leading-snug">
                                 {item.disputeReason}
                               </span>
                             )}
@@ -1984,10 +2122,10 @@ export default function FinancePayoutsPage() {
                                     ? 'Pencairan hari ini baru dibuka setelah pukul 16:00 WIB'
                                     : 'Cairkan kas stan'
                                 }
-                                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-accent hover:bg-accent-hover text-accent-ink font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                                className="min-h-[40px] px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-accent-ink font-semibold text-xs active:scale-[0.98] transition-[background-color,transform] duration-150 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
                               >
                                 {claimingId === item.id
-                                  ? 'Memproses...'
+                                  ? 'Memproses…'
                                   : isTodayBeforeClosing
                                     ? 'Tunggu 16:00 WIB'
                                     : payoutStatus === 'disputed' || payoutStatus === 'cancelled'
@@ -2010,15 +2148,16 @@ export default function FinancePayoutsPage() {
       {/* Panel Rincian Stan */}
       {selectedTenantId !== null && (
         <Card
-          padding="sm"
+          padding="lg"
           id="tenant-detail-panel"
           data-stan-panel={selectedTenantId}
-          className="space-y-5 scroll-mt-4 transition-all"
+          style={{ viewTransitionName: 'finance-tenant-detail' }}
+          className="space-y-6 scroll-mt-4 transition-[box-shadow,border-color] duration-200"
         >
           {detailLoading && !detail ? (
             <div className="py-10 text-center text-xs text-ink-secondary">
-              <div className="inline-block w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin mb-2"></div>
-              <p>Memuat rincian stan...</p>
+              <div className="inline-block w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin mb-2" />
+              <p>Memuat rincian stan…</p>
             </div>
           ) : detailError && !detail ? (
             <div className="flex items-center justify-between gap-3 py-3 text-xs text-rose-700">
@@ -2026,7 +2165,7 @@ export default function FinancePayoutsPage() {
               <button
                 type="button"
                 onClick={closeDetail}
-                className="min-h-[36px] px-3 rounded-xl border border-line bg-surface text-ink font-semibold cursor-pointer"
+                className="min-h-[36px] px-3.5 rounded-xl border border-line bg-surface hover:bg-frame-bg text-ink font-semibold transition-[background-color] duration-150 cursor-pointer touch-manipulation"
               >
                 Tutup
               </button>
@@ -2035,13 +2174,13 @@ export default function FinancePayoutsPage() {
             <>
               <div
                 id={`stan-panel-${detail.tenant.id}`}
-                className={`flex items-start justify-between gap-3 ${
-                  detail.tenant.bankChangePending ? 'border-b-2 border-red-500 pb-3' : ''
+                className={`flex items-start justify-between gap-4 ${
+                  detail.tenant.bankChangePending ? 'border-b-2 border-red-500 pb-4' : 'pb-1'
                 }`}
               >
-                <div>
-                  <div className="text-sm font-bold text-ink flex items-center gap-2 flex-wrap">
-                    {detail.tenant.name}
+                <div className="min-w-0">
+                  <h2 className="text-base sm:text-lg font-bold tracking-tight text-ink text-balance flex items-center gap-2 flex-wrap">
+                    <span>{detail.tenant.name}</span>
                     {detail.tenant.active ? (
                       <Badge tone="emerald">Aktif</Badge>
                     ) : (
@@ -2052,41 +2191,43 @@ export default function FinancePayoutsPage() {
                     )}
                     {detail.tenant.bankChangePending && (
                       <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-700 border border-red-300">
-                        <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
+                        <AlertTriangle className="w-3 h-3" strokeWidth={1.75} aria-hidden="true" />
                         Rekening perlu verifikasi
                       </span>
                     )}
-                  </div>
-                  <div className="text-[11px] text-ink-secondary mt-0.5">
+                  </h2>
+                  <p className="text-xs text-ink-secondary mt-1">
                     {detail.tenant.stall || 'Pujasera'} • Pemilik: {detail.tenant.owner || '-'}
-                  </div>
+                  </p>
                 </div>
                 <button
                   type="button"
                   onClick={closeDetail}
                   aria-label="Tutup rincian stan"
-                  className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-frame-bg text-ink-secondary cursor-pointer"
+                  title="Tutup rincian stan"
+                  className="min-w-[36px] min-h-[36px] shrink-0 flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-frame-bg hover:text-ink text-ink-secondary transition-[background-color,color] duration-150 cursor-pointer touch-manipulation"
                 >
-                  <X className="w-4 h-4" strokeWidth={1.5} />
+                  <X className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
                 <div
-                  className={`rounded-xl px-4 py-3 flex items-start gap-2 ${
+                  className={`rounded-2xl px-4 py-3.5 flex items-start gap-2.5 border ${
                     detail.tenant.bankChangePending
-                      ? 'bg-red-50 border border-red-200'
-                      : 'bg-subtle'
+                      ? 'bg-red-50 border-red-200'
+                      : 'bg-subtle border-line/60'
                   }`}
                 >
                   <Landmark
                     className={`w-4 h-4 shrink-0 mt-0.5 ${
                       detail.tenant.bankChangePending ? 'text-red-600' : 'text-accent'
                     }`}
-                    strokeWidth={1.5}
+                    strokeWidth={1.75}
+                    aria-hidden="true"
                   />
                   <div className="min-w-0 flex-1">
-                    <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-muted mb-1">
                       Rekening Tujuan
                     </div>
                     {detail.tenant.bankChangePending ? (
@@ -2097,8 +2238,8 @@ export default function FinancePayoutsPage() {
                             {detail.tenant.oldBankAccount || '-'}
                           </div>
                         )}
-                        <div className="bg-yellow-100 border border-yellow-300 rounded-lg px-2 py-1.5">
-                          <div className="text-[9px] font-bold uppercase tracking-wider text-amber-800">
+                        <div className="bg-yellow-100 border border-yellow-300 rounded-lg px-2.5 py-1.5">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-amber-800">
                             Menunggu Verifikasi
                           </div>
                           <div className="font-mono font-semibold text-ink">
@@ -2108,49 +2249,49 @@ export default function FinancePayoutsPage() {
                         </div>
                       </div>
                     ) : (
-                      <div className="font-mono font-semibold text-ink">
+                      <div className="font-mono text-[13px] font-semibold text-ink">
                         {detail.tenant.bankName || '-'} {detail.tenant.bankAccount || '-'}
                       </div>
                     )}
                     {detail.tenant.bankChangedAt && (
-                      <div className="text-[10px] text-ink-muted mt-0.5">
+                      <div className="text-[11px] text-ink-muted mt-1">
                         Diubah: {formatDateTimeWib(detail.tenant.bankChangedAt)}
                       </div>
                     )}
                   </div>
                 </div>
-                <div className="bg-subtle rounded-xl px-4 py-3">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                <div className="bg-subtle border border-line/60 rounded-2xl px-4 py-3.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-muted mb-1">
                     Total Bulan {detail.month.month}
                   </div>
-                  <div className="font-semibold text-ink">
+                  <div className="text-[13px] font-semibold text-ink tabular-nums">
                     {detail.month.count} voucher •{' '}
                     <span className="font-mono text-emerald-700">
                       {formatRupiah(detail.month.total)}
                     </span>
                   </div>
-                  <div className="text-[10px] text-ink-muted mt-0.5">
+                  <div className="text-[11px] text-ink-muted mt-1 tabular-nums">
                     {detail.month.voidCount} voucher dibatalkan
                   </div>
                 </div>
               </div>
 
               {detail.tenant.bankChangePending && (
-                <div className="flex flex-row items-center gap-2 flex-wrap">
+                <div className="flex flex-row items-center gap-2.5 flex-wrap">
                   <button
                     type="button"
                     onClick={() => handleVerifyBank(detail.tenant.id, detail.tenant.name)}
                     disabled={verifyingBankId === detail.tenant.id}
-                    className="min-h-[40px] px-4 py-2 rounded-xl bg-green-600 hover:bg-green-700 text-white font-semibold text-xs inline-flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-green-600 hover:bg-green-700 text-white font-semibold text-xs inline-flex items-center gap-2 active:scale-[0.98] transition-[background-color,transform] duration-150 disabled:opacity-50 cursor-pointer touch-manipulation"
                   >
                     {verifyingBankId === detail.tenant.id ? (
-                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      <RefreshCw className="w-4 h-4 animate-spin" aria-hidden="true" />
                     ) : (
-                      <CheckCircle2 className="w-4 h-4" strokeWidth={2} />
+                      <CheckCircle2 className="w-4 h-4" strokeWidth={2} aria-hidden="true" />
                     )}
                     <span>
                       {verifyingBankId === detail.tenant.id
-                        ? 'Memproses...'
+                        ? 'Memproses…'
                         : 'Verifikasi Rekening'}
                     </span>
                   </button>
@@ -2158,9 +2299,9 @@ export default function FinancePayoutsPage() {
                     type="button"
                     onClick={() => handleRejectBank(detail.tenant.id, detail.tenant.name)}
                     disabled={verifyingBankId === detail.tenant.id}
-                    className="min-h-[40px] px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-semibold text-xs inline-flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-semibold text-xs inline-flex items-center gap-2 active:scale-[0.98] transition-[background-color,transform] duration-150 disabled:opacity-50 cursor-pointer touch-manipulation"
                   >
-                    <XCircle className="w-4 h-4" strokeWidth={2} />
+                    <XCircle className="w-4 h-4" strokeWidth={2} aria-hidden="true" />
                     <span>Tolak Perubahan</span>
                   </button>
                 </div>
@@ -2170,7 +2311,7 @@ export default function FinancePayoutsPage() {
               {detail.pending && (
                 <div
                   id={`payout-panel-${detail.pending.id}`}
-                  className={`rounded-2xl border px-4 py-3 space-y-2 text-xs transition-all ${
+                  className={`rounded-2xl border px-4 py-3.5 space-y-2.5 text-xs transition-[background-color,border-color,box-shadow] duration-200 ${
                     detailPendingExpired
                       ? 'border-amber-400 bg-amber-100'
                       : 'border-amber-200 bg-amber-50'
@@ -2180,10 +2321,10 @@ export default function FinancePayoutsPage() {
                     <div className="flex items-center gap-2">
                       <Badge tone="amber" dot>
                         {detailPendingExpired
-                          ? '⚠️ Belum Dikonfirmasi Kasir'
+                          ? 'Belum Dikonfirmasi Kasir'
                           : 'Menunggu konfirmasi tenant'}
                       </Badge>
-                      <span className="font-mono font-bold text-ink">
+                      <span className="font-mono font-bold text-ink tabular-nums">
                         {formatRupiah(detail.pending.amount)}
                       </span>
                     </div>
@@ -2192,18 +2333,18 @@ export default function FinancePayoutsPage() {
                         detailPendingExpired ? 'text-red-600' : 'text-amber-900'
                       }`}
                     >
-                      <Clock className="w-3.5 h-3.5" strokeWidth={1.5} />
+                      <Clock className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
                       {detailPendingExpired
                         ? 'Batas waktu: Habis'
                         : formatCountdown(pendingRemaining)}
                     </div>
                   </div>
                   {detailPendingExpired && (
-                    <div className="rounded-xl bg-amber-50 border border-amber-300 px-3 py-2 space-y-1">
-                      <div className="text-[11px] font-semibold text-amber-900">
+                    <div className="rounded-xl bg-amber-50 border border-amber-300 px-3.5 py-2.5 space-y-1">
+                      <div className="text-xs font-semibold text-amber-900">
                         Kasir tidak konfirmasi dalam 15 menit
                       </div>
-                      <div className="text-[11px] text-amber-800">
+                      <div className="text-xs text-amber-800 tabular-nums">
                         {formatRupiah(detail.pending.amount)} ·{' '}
                         {detailPendingVoucherCount} voucher
                         {detail.pending.dates.length > 0 &&
@@ -2213,7 +2354,7 @@ export default function FinancePayoutsPage() {
                       </div>
                     </div>
                   )}
-                  <div className="text-[11px] text-amber-800">
+                  <div className="text-xs text-amber-800">
                     Diajukan {formatDateTimeWib(detail.pending.created_at)}
                     {detail.pending.dates.length > 0 && (
                       <span>
@@ -2235,12 +2376,14 @@ export default function FinancePayoutsPage() {
                         })
                       }
                       disabled={approvingManualId === detail.pending.id}
-                      className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-green-600 hover:bg-green-700 text-white font-bold text-xs inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-green-600 hover:bg-green-700 text-white font-bold text-xs inline-flex items-center justify-center gap-2 active:scale-[0.99] transition-[background-color,transform] duration-150 disabled:opacity-50 cursor-pointer touch-manipulation"
                     >
-                      <CheckCircle2 className="w-4 h-4" strokeWidth={2} />
-                      {approvingManualId === detail.pending.id
-                        ? 'Memproses...'
-                        : '✅ SETUJUI MANUAL & TANDAI CAIR'}
+                      <CheckCircle2 className="w-4 h-4" strokeWidth={2} aria-hidden="true" />
+                      <span>
+                        {approvingManualId === detail.pending.id
+                          ? 'Memproses…'
+                          : 'Setujui Manual & Tandai Cair'}
+                      </span>
                     </button>
                   )}
                   {!isAdmin && (
@@ -2250,10 +2393,10 @@ export default function FinancePayoutsPage() {
                           type="button"
                           onClick={handleResetPendingTimer}
                           disabled={pendingAction !== null}
-                          className="min-h-[36px] px-3 py-1.5 rounded-xl bg-surface hover:bg-frame-bg border border-amber-300 text-amber-900 font-semibold text-[11px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                          className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-surface hover:bg-frame-bg border border-amber-300 text-amber-900 font-semibold text-xs transition-[background-color] duration-150 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
                         >
                           {pendingAction === 'reset'
-                            ? 'Memproses...'
+                            ? 'Memproses…'
                             : 'Reset waktu 15 menit'}
                         </button>
                       )}
@@ -2261,9 +2404,9 @@ export default function FinancePayoutsPage() {
                         type="button"
                         onClick={handleCancelPending}
                         disabled={pendingAction !== null}
-                        className="min-h-[36px] px-3 py-1.5 rounded-xl bg-surface hover:bg-rose-50 border border-rose-300 text-rose-700 font-semibold text-[11px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                        className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-surface hover:bg-rose-50 border border-rose-300 text-rose-700 font-semibold text-xs transition-[background-color] duration-150 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
                       >
-                        {pendingAction === 'cancel' ? 'Memproses...' : 'Batalkan'}
+                        {pendingAction === 'cancel' ? 'Memproses…' : 'Batalkan'}
                       </button>
                     </div>
                   )}
@@ -2271,19 +2414,21 @@ export default function FinancePayoutsPage() {
               )}
 
               {/* Tunggakan + pilih tanggal bayar tunai */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-xs font-bold text-ink">Tunggakan & Pembayaran Tunai</h3>
-                  <span className="text-[11px] text-ink-secondary">
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="text-sm font-bold tracking-tight text-ink">
+                    Tunggakan &amp; Pembayaran Tunai
+                  </h3>
+                  <span className="text-xs text-ink-secondary tabular-nums">
                     Tunggakan {detail.arrearsTotalCount} voucher •{' '}
-                    <span className="font-mono text-ink">
+                    <span className="font-mono font-semibold text-ink">
                       {formatRupiah(detail.arrearsTotalAmount)}
                     </span>
                   </span>
                 </div>
 
                 {detailCandidates.length === 0 ? (
-                  <div className="text-[11px] text-ink-muted italic bg-subtle rounded-xl px-4 py-3">
+                  <div className="text-xs text-ink-muted italic bg-subtle rounded-xl px-4 py-3.5">
                     Tidak ada tunggakan maupun transaksi pada tanggal ini.
                   </div>
                 ) : (
@@ -2298,13 +2443,13 @@ export default function FinancePayoutsPage() {
                       return (
                         <label
                           key={d}
-                          className={`flex items-center justify-between gap-3 px-4 py-2.5 text-xs ${
+                          className={`flex items-center justify-between gap-3 px-4 py-3 text-xs transition-[background-color] duration-150 ${
                             disabled
                               ? 'bg-frame-bg opacity-70 cursor-not-allowed'
-                              : 'hover:bg-subtle/70 cursor-pointer'
+                              : 'hover:bg-accent-soft/40 cursor-pointer'
                           }`}
                         >
-                          <span className="flex items-center gap-2.5">
+                          <span className="flex items-center gap-3">
                             <input
                               type="checkbox"
                               checked={checked}
@@ -2316,7 +2461,7 @@ export default function FinancePayoutsPage() {
                               <span className="font-semibold text-ink block">
                                 {formatDateLabel(d)}
                               </span>
-                              <span className="text-[10px] text-ink-muted">
+                              <span className="text-[11px] text-ink-muted tabular-nums">
                                 {isTodayRow ? 'Hari ini' : 'Tunggakan'} • {count} voucher
                                 {disabled ? ' • dibuka pukul 16:00 WIB' : ''}
                               </span>
@@ -2332,12 +2477,12 @@ export default function FinancePayoutsPage() {
                 )}
 
                 {isAdmin ? (
-                  <div className="text-[11px] text-ink-muted italic">
+                  <div className="text-xs text-ink-muted italic">
                     Hanya Biro Keuangan yang dapat mencairkan dana.
                   </div>
                 ) : (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <div className="text-[11px] text-ink-secondary">
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <div className="text-xs text-ink-secondary tabular-nums">
                       {selectedDates.length} tanggal dipilih •{' '}
                       <span className="font-mono font-bold text-ink">
                         {formatRupiah(selectedTotalAmount)}
@@ -2358,10 +2503,10 @@ export default function FinancePayoutsPage() {
                         selectedDates.length > 31 ||
                         !!detail.pending
                       }
-                      className="min-h-[40px] px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-accent-ink font-semibold text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-accent-ink font-semibold text-xs active:scale-[0.98] transition-[background-color,transform] duration-150 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
                     >
                       {claimingMulti
-                        ? 'Memproses...'
+                        ? 'Memproses…'
                         : `Bayar Tunai (${selectedDates.length} tanggal)`}
                     </button>
                   </div>
@@ -2369,32 +2514,32 @@ export default function FinancePayoutsPage() {
               </div>
 
               {/* Riwayat Pencairan Stan */}
-              <div className="space-y-2">
-                <h3 className="text-xs font-bold text-ink flex items-center gap-1.5">
-                  <History className="w-3.5 h-3.5 text-ink-secondary" strokeWidth={1.5} />
-                  Riwayat Pencairan
+              <div className="space-y-2.5">
+                <h3 className="text-sm font-bold tracking-tight text-ink flex items-center gap-2">
+                  <History className="w-4 h-4 text-ink-secondary" strokeWidth={1.75} aria-hidden="true" />
+                  <span>Riwayat Pencairan</span>
                 </h3>
                 {detail.history.length === 0 ? (
-                  <div className="text-[11px] text-ink-muted italic bg-subtle rounded-xl px-4 py-3">
+                  <div className="text-xs text-ink-muted italic bg-subtle rounded-xl px-4 py-3.5">
                     Belum ada riwayat pencairan untuk stan ini.
                   </div>
                 ) : (
-                  <div className="space-y-2">
+                  <div className="space-y-2.5">
                     {detail.history.map((h: FinanceTenantPayoutHistoryItem) => (
                       <div
                         key={h.id}
-                        className="rounded-2xl border border-line px-4 py-3 text-xs space-y-1.5"
+                        className="rounded-2xl border border-line bg-surface hover:bg-surface-alt/70 hover:border-line px-4 py-3.5 text-xs space-y-2 transition-[background-color,border-color] duration-150"
                       >
                         <div className="flex items-center justify-between gap-2 flex-wrap">
                           <div className="flex items-center gap-2 flex-wrap">
                             <Badge tone={historyStatusTone(h.status)}>
                               {historyStatusLabel(h.status)}
                             </Badge>
-                            <span className="font-mono font-bold text-emerald-700">
+                            <span className="font-mono font-bold text-emerald-700 tabular-nums">
                               {formatRupiah(h.amount)}
                             </span>
                             {h.receipt_no && (
-                              <span className="font-mono text-[10px] text-ink-muted">
+                              <span className="font-mono text-[11px] text-ink-muted">
                                 {h.receipt_no}
                               </span>
                             )}
@@ -2404,14 +2549,14 @@ export default function FinancePayoutsPage() {
                               type="button"
                               onClick={() => handleDownloadReceipt(h.id, h.receipt_no)}
                               disabled={downloadingId === h.id}
-                              className="min-h-[32px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent hover:opacity-90 text-white font-semibold text-[10px] disabled:opacity-50 cursor-pointer"
+                              className="min-h-[32px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-accent hover:bg-accent-hover text-white font-semibold text-[11px] active:scale-[0.98] transition-[background-color,transform] duration-150 disabled:opacity-50 cursor-pointer touch-manipulation"
                             >
-                              <Download className="w-3 h-3" strokeWidth={1.5} />
-                              {downloadingId === h.id ? 'Mengunduh...' : 'Kuitansi'}
+                              <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
+                              <span>{downloadingId === h.id ? 'Mengunduh…' : 'Kuitansi'}</span>
                             </button>
                           )}
                         </div>
-                        <div className="text-[11px] text-ink-secondary">
+                        <div className="text-xs text-ink-secondary leading-relaxed">
                           Diajukan {formatDateTimeWib(h.created_at)}
                           {h.confirmed_at && ` • Dikonfirmasi ${formatDateTimeWib(h.confirmed_at)}`}
                           {(h.officer || h.created_by) &&
@@ -2425,24 +2570,24 @@ export default function FinancePayoutsPage() {
                           )}
                         </div>
                         {h.dates.length > 0 && (
-                          <div className="text-[11px] text-ink-secondary">
+                          <div className="text-xs text-ink-secondary">
                             Tanggal dicakup: {h.dates.map((d) => formatDateLabel(d.date)).join(', ')}
                           </div>
                         )}
                         {(h.reference_no || h.referenceNo || h.transfer_date || h.transferDate || h.proof_url || h.proofUrl) && (
-                          <div className="text-[11px] text-ink-secondary flex flex-wrap items-center gap-1.5">
+                          <div className="text-xs text-ink-secondary flex flex-wrap items-center gap-1.5">
                             {h.reference_no || h.referenceNo ? (
-                              <span>No. Ref: {h.reference_no || h.referenceNo}</span>
+                              <span className="font-mono">No. Ref: {h.reference_no || h.referenceNo}</span>
                             ) : null}
                             {(h.reference_no || h.referenceNo) && (h.transfer_date || h.transferDate) ? (
-                              <span>·</span>
+                              <span aria-hidden="true">·</span>
                             ) : null}
                             {h.transfer_date || h.transferDate ? (
                               <span>Tanggal: {formatDateLabel(String(h.transfer_date || h.transferDate))}</span>
                             ) : null}
                             {(h.proof_url || h.proofUrl) ? (
                               <>
-                                <span>·</span>
+                                <span aria-hidden="true">·</span>
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -2455,7 +2600,7 @@ export default function FinancePayoutsPage() {
                                           : undefined,
                                     })
                                   }
-                                  className="text-accent underline font-semibold hover:opacity-80 cursor-pointer"
+                                  className="text-accent underline font-semibold hover:text-accent-hover transition-colors duration-150 cursor-pointer touch-manipulation"
                                 >
                                   Lihat Bukti
                                 </button>
@@ -2464,12 +2609,12 @@ export default function FinancePayoutsPage() {
                           </div>
                         )}
                         {h.dispute_reason && (
-                          <div className="text-[11px] text-rose-700">
+                          <div className="text-xs text-rose-700">
                             Sanggahan: {h.dispute_reason}
                           </div>
                         )}
                         {h.cancelled_reason && (
-                          <div className="text-[11px] text-ink-muted">
+                          <div className="text-xs text-ink-muted">
                             Alasan batal: {h.cancelled_reason}
                           </div>
                         )}
@@ -2484,11 +2629,12 @@ export default function FinancePayoutsPage() {
       )}
         </>
       )}
+      </div>
 
       {/* Modal Transfer Dana ke Stan (2 langkah: Form Transfer Bank -> Konfirmasi Sukses) */}
       {confirmTarget && (
         <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm overscroll-contain flex items-center justify-center p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="confirm-payout-title"
@@ -2496,12 +2642,18 @@ export default function FinancePayoutsPage() {
           <div className="w-full max-w-md bg-white rounded-2xl shadow-xl border border-gray-200 overflow-hidden max-h-[92vh] flex flex-col">
             <div className="px-5 py-4 border-b border-gray-200 flex items-start justify-between gap-3 bg-white">
               <div>
-                <h3 id="confirm-payout-title" className="text-sm font-bold text-gray-900">
-                  {confirmStep === 2 && confirmSuccess
-                    ? '✅ Transfer Berhasil'
-                    : '💳 Transfer Dana ke Stan'}
+                <h3 id="confirm-payout-title" className="text-sm font-bold tracking-tight text-gray-900">
+                  {confirmStep === 2 && confirmSuccess ? (
+                    <>
+                      <span aria-hidden="true">✅ </span>Transfer Berhasil
+                    </>
+                  ) : (
+                    <>
+                      <span aria-hidden="true">💳 </span>Transfer Dana ke Stan
+                    </>
+                  )}
                 </h3>
-                <p className="text-[11px] text-gray-500 mt-0.5">
+                <p className="text-xs text-gray-500 mt-0.5">
                   {confirmStep === 2 && confirmSuccess
                     ? `Dana telah dicatat cair untuk ${confirmSuccess.tenantName}`
                     : 'Konfirmasi pencairan voucher ke rekening stan'}
@@ -2512,19 +2664,23 @@ export default function FinancePayoutsPage() {
                 onClick={closeConfirmPayout}
                 disabled={confirmSubmitting}
                 aria-label="Tutup"
-                className="min-w-[32px] min-h-[32px] inline-flex items-center justify-center rounded-lg hover:bg-gray-100 text-gray-500 disabled:opacity-50 cursor-pointer"
+                className="min-w-[32px] min-h-[32px] inline-flex items-center justify-center rounded-lg hover:bg-gray-100 text-gray-500 hover:text-gray-800 transition-[background-color,color] duration-150 disabled:opacity-50 cursor-pointer touch-manipulation"
               >
-                <X className="w-4 h-4" />
+                <X className="w-4 h-4" aria-hidden="true" />
               </button>
             </div>
 
+            <div
+              style={{ viewTransitionName: 'finance-confirm-modal-body' }}
+              className="flex-1 overflow-y-auto overscroll-contain"
+            >
             {confirmStep === 2 && confirmSuccess ? (
-              <div className="px-5 py-6 flex flex-col items-center text-center gap-4 overflow-y-auto animate-scan-pop">
+              <div className="px-5 py-6 flex flex-col items-center text-center gap-4">
                 <div className="w-20 h-20 rounded-full bg-green-100 border-2 border-green-300 flex items-center justify-center animate-scan-pop">
-                  <CheckCircle2 className="w-12 h-12 text-green-600" strokeWidth={2.4} />
+                  <CheckCircle2 className="w-12 h-12 text-green-600" strokeWidth={2.4} aria-hidden="true" />
                 </div>
                 <div className="space-y-1">
-                  <div className="text-lg font-extrabold text-gray-900">Transfer Berhasil</div>
+                  <div className="text-lg font-extrabold tracking-tight text-gray-900">Transfer Berhasil</div>
                   <div className="text-2xl font-extrabold text-blue-600 tabular-nums">
                     {formatRupiah(confirmSuccess.amount)}
                   </div>
@@ -2550,20 +2706,20 @@ export default function FinancePayoutsPage() {
                 <button
                   type="button"
                   onClick={closeConfirmPayout}
-                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs transition-colors cursor-pointer"
+                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs active:scale-[0.99] transition-[background-color,transform] duration-150 cursor-pointer touch-manipulation"
                 >
                   Selesai
                 </button>
               </div>
             ) : (
-              <div className="px-5 py-4 space-y-3.5 overflow-y-auto">
+              <div className="px-5 py-4 space-y-4">
                 {/* Kartu Dari (Rekening Operasional UPITRA) */}
-                <div className="bg-gray-50 border border-gray-200 rounded-lg p-3 flex items-start gap-3">
+                <div className="bg-gray-50 border border-gray-200 rounded-xl p-3.5 flex items-start gap-3">
                   <div className="w-9 h-9 rounded-lg bg-white border border-gray-200 flex items-center justify-center shrink-0 text-gray-700">
-                    <Landmark className="w-4 h-4" strokeWidth={1.75} />
+                    <Landmark className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                   </div>
                   <div className="min-w-0 text-xs space-y-0.5">
-                    <div className="text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-gray-500">
                       Dari
                     </div>
                     <div className="font-bold text-gray-900">Rekening Operasional UPITRA</div>
@@ -2574,12 +2730,12 @@ export default function FinancePayoutsPage() {
                 </div>
 
                 {/* Kartu Ke (Rekening Stan) */}
-                <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 flex items-start gap-3">
+                <div className="bg-blue-50 border border-blue-200 rounded-xl p-3.5 flex items-start gap-3">
                   <div className="w-9 h-9 rounded-lg bg-white border border-blue-200 flex items-center justify-center shrink-0 text-blue-600">
-                    <CreditCard className="w-4 h-4" strokeWidth={1.75} />
+                    <CreditCard className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
                   </div>
                   <div className="min-w-0 text-xs space-y-0.5">
-                    <div className="text-[10px] font-semibold uppercase tracking-wider text-blue-600">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-blue-700">
                       Ke
                     </div>
                     <div className="font-bold text-gray-900 truncate">{confirmTarget.tenantName}</div>
@@ -2593,7 +2749,7 @@ export default function FinancePayoutsPage() {
                 </div>
 
                 {/* Nominal Transfer */}
-                <div className="rounded-lg border border-gray-200 bg-white px-3.5 py-2.5 flex items-center justify-between gap-2">
+                <div className="rounded-xl border border-gray-200 bg-white px-4 py-3 flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-gray-600">Nominal Transfer</span>
                   <span className="text-xl font-extrabold text-blue-600 font-mono tabular-nums">
                     {formatRupiah(confirmTarget.amount)}
@@ -2601,29 +2757,32 @@ export default function FinancePayoutsPage() {
                 </div>
 
                 {/* Berita Transfer */}
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <label className="block text-xs font-semibold text-gray-700" htmlFor="confirm-note">
                     Berita Transfer <span className="text-gray-400 font-normal">(opsional)</span>
                   </label>
                   <input
                     id="confirm-note"
+                    name="transfer_note"
                     type="text"
+                    autoComplete="off"
                     value={confirmNote}
                     onChange={(e) => setConfirmNote(e.target.value)}
                     maxLength={120}
-                    placeholder="Pencairan voucher Des 2026"
-                    className="w-full min-h-[38px] px-3 py-2 rounded-lg border border-gray-200 bg-white text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
+                    placeholder="Pencairan voucher Des 2026…"
+                    className="w-full min-h-[38px] px-3 py-2 rounded-lg border border-gray-200 hover:border-gray-300 bg-white text-xs text-gray-900 transition-[border-color,box-shadow] duration-150 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
                   />
                 </div>
 
                 {/* Upload Bukti Transfer (Drag & drop atau klik) */}
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold text-gray-700">
+                  <label htmlFor="confirm-proof" className="block text-xs font-semibold text-gray-700">
                     Upload Bukti Transfer <span className="text-rose-600">*</span>
                   </label>
                   <input
                     ref={proofInputRef}
                     id="confirm-proof"
+                    name="transfer_proof"
                     type="file"
                     accept="image/png,image/jpeg,image/webp"
                     onChange={(e) => {
@@ -2633,16 +2792,9 @@ export default function FinancePayoutsPage() {
                     className="hidden"
                   />
                   {!confirmProof ? (
-                    <div
-                      role="button"
-                      tabIndex={0}
+                    <button
+                      type="button"
                       onClick={() => proofInputRef.current?.click()}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault()
-                          proofInputRef.current?.click()
-                        }
-                      }}
                       onDragOver={(e) => {
                         e.preventDefault()
                         setConfirmDragOver(true)
@@ -2654,29 +2806,29 @@ export default function FinancePayoutsPage() {
                         const f = e.dataTransfer.files?.[0] ?? null
                         void handleConfirmProofChange(f)
                       }}
-                      className={`rounded-lg border-2 border-dashed p-4 text-center cursor-pointer transition-colors ${
+                      className={`w-full rounded-xl border-2 border-dashed p-4 text-center cursor-pointer transition-[background-color,border-color] duration-150 touch-manipulation ${
                         confirmDragOver
                           ? 'border-blue-600 bg-blue-50'
                           : 'border-gray-300 bg-gray-50 hover:border-blue-400 hover:bg-blue-50/40'
                       }`}
                     >
-                      <Paperclip className="w-5 h-5 mx-auto text-blue-600 mb-1" strokeWidth={1.75} />
+                      <Paperclip className="w-5 h-5 mx-auto text-blue-600 mb-1.5" strokeWidth={1.75} aria-hidden="true" />
                       <div className="text-xs font-semibold text-gray-800">
-                        Upload Bukti Transfer 📎
+                        Upload Bukti Transfer <span aria-hidden="true">📎</span>
                       </div>
                       <div className="text-[11px] text-gray-500 mt-0.5">
-                        Drag &amp; drop atau klik untuk pilih file (PNG/JPG/WebP, max 2MB)
+                        Drag &amp; drop atau klik untuk pilih file (PNG/JPG/WebP, max 2 MB)
                       </div>
-                    </div>
+                    </button>
                   ) : (
-                    <div className="rounded-lg border border-gray-200 overflow-hidden bg-gray-50">
+                    <div className="rounded-xl border border-gray-200 overflow-hidden bg-gray-50">
                       <img
                         src={confirmProof.dataUrl}
                         alt="Pratinjau bukti transfer"
                         className="w-full max-h-36 object-contain bg-white"
                       />
                       <div className="px-3 py-2 flex items-center justify-between gap-2 border-t border-gray-200">
-                        <span className="text-[11px] text-gray-600 truncate">
+                        <span className="text-[11px] text-gray-600 truncate min-w-0">
                           {confirmProof.name}
                         </span>
                         <button
@@ -2686,51 +2838,57 @@ export default function FinancePayoutsPage() {
                             setConfirmProofError('')
                             if (proofInputRef.current) proofInputRef.current.value = ''
                           }}
-                          className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-gray-300 hover:bg-rose-50 hover:border-rose-300 text-rose-600 text-[11px] font-semibold cursor-pointer"
+                          className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-gray-300 hover:bg-rose-50 hover:border-rose-300 text-rose-600 text-[11px] font-semibold transition-[background-color,border-color] duration-150 cursor-pointer touch-manipulation"
                         >
-                          <Trash2 className="w-3 h-3" />
+                          <Trash2 className="w-3 h-3" aria-hidden="true" />
                           <span>Hapus</span>
                         </button>
                       </div>
                     </div>
                   )}
                   {confirmProofError && (
-                    <div className="text-[11px] text-rose-600">{confirmProofError}</div>
+                    <div role="alert" aria-live="polite" className="text-[11px] text-rose-600">
+                      {confirmProofError}
+                    </div>
                   )}
                 </div>
 
                 {/* No. Referensi & Tanggal Transfer */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div className="space-y-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
                     <label className="block text-xs font-semibold text-gray-700" htmlFor="confirm-ref">
                       No. Referensi <span className="text-rose-600">*</span>
                     </label>
                     <input
                       id="confirm-ref"
+                      name="reference_no"
                       type="text"
+                      autoComplete="off"
+                      spellCheck={false}
                       value={confirmRef}
                       onChange={(e) => setConfirmRef(e.target.value)}
                       maxLength={120}
-                      placeholder="TRX-20261228-001"
-                      className="w-full min-h-[38px] px-3 py-2 rounded-lg border border-gray-200 bg-white font-mono text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
+                      placeholder="TRX-20261228-001…"
+                      className="w-full min-h-[38px] px-3 py-2 rounded-lg border border-gray-200 hover:border-gray-300 bg-white font-mono text-xs text-gray-900 transition-[border-color,box-shadow] duration-150 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
                     />
                   </div>
-                  <div className="space-y-1">
+                  <div className="space-y-1.5">
                     <label className="block text-xs font-semibold text-gray-700" htmlFor="confirm-date">
                       Tanggal Transfer <span className="text-rose-600">*</span>
                     </label>
                     <input
                       id="confirm-date"
+                      name="transfer_date"
                       type="date"
                       value={confirmDate}
                       onChange={(e) => setConfirmDate(e.target.value)}
-                      className="w-full min-h-[38px] px-3 py-2 rounded-lg border border-gray-200 bg-white text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
+                      className="w-full min-h-[38px] px-3 py-2 rounded-lg border border-gray-200 hover:border-gray-300 bg-white text-xs text-gray-900 transition-[border-color,box-shadow] duration-150 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
                     />
                   </div>
                 </div>
 
                 {/* Checklist Konfirmasi */}
-                <div className="space-y-2 pt-1 border-t border-gray-100">
+                <div className="space-y-2.5 pt-2 border-t border-gray-100">
                   <label className="flex items-start gap-2.5 text-xs text-gray-700 cursor-pointer">
                     <input
                       type="checkbox"
@@ -2756,12 +2914,12 @@ export default function FinancePayoutsPage() {
                 </div>
 
                 {/* Tombol Aksi */}
-                <div className="flex justify-end gap-2 pt-2 border-t border-gray-100">
+                <div className="flex justify-end gap-2.5 pt-3 border-t border-gray-100">
                   <button
                     type="button"
                     onClick={closeConfirmPayout}
                     disabled={confirmSubmitting}
-                    className="min-h-[40px] px-4 py-2 rounded-xl border border-gray-300 bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs disabled:opacity-50 cursor-pointer"
+                    className="min-h-[40px] px-4 py-2 rounded-xl border border-gray-300 bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs transition-[background-color] duration-150 disabled:opacity-50 cursor-pointer touch-manipulation"
                   >
                     Batal
                   </button>
@@ -2776,14 +2934,15 @@ export default function FinancePayoutsPage() {
                       !confirmDate ||
                       !confirmProof
                     }
-                    className="min-h-[40px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs inline-flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs inline-flex items-center gap-1.5 active:scale-[0.98] transition-[background-color,transform] duration-150 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer touch-manipulation"
                   >
-                    <CheckCircle2 className="w-4 h-4" strokeWidth={2} />
-                    {confirmSubmitting ? 'Memproses...' : 'Transfer Sekarang'}
+                    <CheckCircle2 className="w-4 h-4" strokeWidth={2} aria-hidden="true" />
+                    <span>{confirmSubmitting ? 'Memproses…' : 'Transfer Sekarang'}</span>
                   </button>
                 </div>
               </div>
             )}
+            </div>
           </div>
         </div>
       )}

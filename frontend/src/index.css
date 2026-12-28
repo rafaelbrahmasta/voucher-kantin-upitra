@@ -41,6 +41,101 @@
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+
+  ::view-transition-old(*),
+  ::view-transition-new(*),
+  ::view-transition-group(*) {
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
+  }
+}
+
+/* Native View Transitions recipes for smooth Finance Payouts UI state changes */
+:root {
+  --vt-duration-exit: 150ms;
+  --vt-duration-enter: 210ms;
+  --vt-duration-move: 240ms;
+}
+
+@keyframes vt-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes vt-slide-y {
+  from {
+    transform: translateY(8px);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+/* Keep persistent chrome live and interactive during scoped view transitions */
+html.vt-finance-payouts::view-transition {
+  pointer-events: none;
+}
+
+html.vt-finance-payouts::view-transition-old(root) {
+  display: none;
+}
+
+html.vt-finance-payouts::view-transition-new(root) {
+  animation: none;
+}
+
+/* Sliding active tab pill */
+::view-transition-group(finance-payouts-tab-pill) {
+  animation-duration: var(--vt-duration-move);
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-old(finance-payouts-tab-pill),
+::view-transition-new(finance-payouts-tab-pill) {
+  animation: none;
+  height: 100%;
+}
+
+/* Tab panel crossfade */
+::view-transition-old(finance-tab-content) {
+  animation: var(--vt-duration-exit) ease-in both vt-fade reverse;
+}
+
+::view-transition-new(finance-tab-content) {
+  animation: var(--vt-duration-enter) ease-out 40ms both vt-fade;
+}
+
+/* Tenant detail panel enter/exit/switch */
+::view-transition-group(finance-tenant-detail) {
+  animation-duration: var(--vt-duration-move);
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-old(finance-tenant-detail) {
+  animation:
+    var(--vt-duration-exit) ease-in both vt-fade reverse,
+    var(--vt-duration-exit) ease-in both vt-slide-y reverse;
+}
+
+::view-transition-new(finance-tenant-detail) {
+  animation:
+    var(--vt-duration-enter) ease-out 40ms both vt-fade,
+    var(--vt-duration-move) cubic-bezier(0.22, 1, 0.36, 1) both vt-slide-y;
+}
+
+/* Confirm payout modal step transition */
+::view-transition-old(finance-confirm-modal-body) {
+  animation: var(--vt-duration-exit) ease-in both vt-fade reverse;
+}
+
+::view-transition-new(finance-confirm-modal-body) {
+  animation:
+    var(--vt-duration-enter) ease-out 40ms both vt-fade,
+    var(--vt-duration-move) cubic-bezier(0.22, 1, 0.36, 1) both vt-slide-y;
 }
 
 /* Custom laser animation for QR camera scanner */
