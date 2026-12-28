@@ -10,10 +10,12 @@ export interface DonutChartProps {
   data: DonutSegment[]
   /** 'horizontal' menampilkan titik legenda di bawah, 'vertical-percent' di samping kanan */
   legendLayout?: 'horizontal' | 'vertical-percent'
+  showLegend?: boolean
   size?: number
   thickness?: number
   centerLabel?: string
   centerValue?: string
+  centerValueClassName?: string
   formatValue?: (val: number) => string
   ariaLabel?: string
   emptyText?: string
@@ -25,10 +27,12 @@ export interface DonutChartProps {
 export function DonutChart({
   data,
   legendLayout = 'horizontal',
-  size = 148,
-  thickness = 22,
+  showLegend = true,
+  size = 140,
+  thickness = 18,
   centerLabel,
   centerValue,
+  centerValueClassName,
   formatValue = (v) => v.toLocaleString('id-ID'),
   ariaLabel = 'Grafik proporsi donat',
   emptyText = 'Belum ada data proporsi.',
@@ -123,12 +127,17 @@ export function DonutChart({
         ) : (
           <>
             {centerValue && (
-              <span className="text-sm font-bold text-ink tabular-nums leading-tight">
+              <span
+                className={
+                  centerValueClassName ||
+                  'text-base font-extrabold text-gray-900 tabular-nums leading-tight'
+                }
+              >
                 {centerValue}
               </span>
             )}
             {centerLabel && (
-              <span className="text-[10px] text-muted leading-tight mt-0.5">
+              <span className="text-[11px] text-gray-500 leading-tight mt-0.5">
                 {centerLabel}
               </span>
             )}
@@ -137,6 +146,10 @@ export function DonutChart({
       </div>
     </div>
   )
+
+  if (!showLegend) {
+    return chartEl
+  }
 
   if (legendLayout === 'vertical-percent') {
     return (

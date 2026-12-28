@@ -47,12 +47,8 @@ export default function KasirLoginPage() {
             })
           }
           if (me.masterPaired) {
-            try {
-              await loadSelectableTenants()
-              if (active) setStep('select_stall')
-            } catch {
-              // Biarkan tetap di form kode bila gagal memuat daftar stan
-            }
+            navigate('/scan/tenant-select', { replace: true })
+            return
           }
         }
       } finally {
@@ -95,10 +91,8 @@ export default function KasirLoginPage() {
         return
       }
       if (res.mode === 'master') {
-        await loadSelectableTenants()
-        setActiveStall(null)
         setCode('')
-        setStep('select_stall')
+        navigate('/scan/tenant-select')
         return
       }
       localStorage.setItem(
@@ -110,7 +104,7 @@ export default function KasirLoginPage() {
           stall: res.stall || 'Stan Kantin',
         })
       )
-      navigate('/scan')
+      window.location.assign('/scan')
     } catch (err: any) {
       setError(
         err.message || 'Gagal terhubung ke server. Pastikan perangkat terhubung ke jaringan kampus.'

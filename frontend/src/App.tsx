@@ -33,6 +33,7 @@ const FinanceLoginPage = lazy(() => import('./pages/finance/FinanceLoginPage'))
 // Kasir Pages (dimuat secara lazy — tidak menarik kode admin atau finance)
 const ScanPage = lazy(() => import('./pages/kasir/ScanPage'))
 const KasirLoginPage = lazy(() => import('./pages/kasir/KasirLoginPage'))
+const TenantSelectPage = lazy(() => import('./pages/kasir/TenantSelectPage'))
 
 // Halaman beranda (dimuat secara lazy — tidak dimuat pada /scan atau /scan/masuk)
 const HomePage = lazy(() => import('./pages/home/HomePage'))
@@ -69,6 +70,7 @@ export default function App() {
 
       {/* Kasir / Scanner Routes (lazy) */}
       <Route path="/scan/masuk" element={<Suspense fallback={<Fallback />}><KasirLoginPage /></Suspense>} />
+      <Route path="/scan/tenant-select" element={<Suspense fallback={<Fallback />}><TenantSelectPage /></Suspense>} />
       <Route path="/scan" element={<Suspense fallback={<Fallback />}><ScanPage /></Suspense>} />
 
       {/* Fallback route */}

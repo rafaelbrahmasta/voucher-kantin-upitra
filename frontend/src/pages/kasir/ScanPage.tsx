@@ -435,9 +435,14 @@ function goToKasirLogin() {
   window.location.assign('/scan/masuk')
 }
 
+function goToTenantSelect() {
+  window.location.assign('/scan/tenant-select')
+}
+
 export default function ScanPage() {
   // State autentikasi & konfigurasi publik
   const [stallName, setStallName] = useState('')
+  const [canSwitchStall, setCanSwitchStall] = useState(false)
   const [authLoading, setAuthLoading] = useState(true)
   const [voucherValidHours, setVoucherValidHours] = useState('10:00 – 16:00 WIB')
   const [searchOpen, setSearchOpen] = useState(false)
@@ -597,6 +602,7 @@ export default function ScanPage() {
       if (session.authenticated) {
         const name = session.stall || session.displayName || 'Stan Kantin'
         setStallName(name)
+        setCanSwitchStall(Boolean(session.canSwitchStall || session.masterPaired))
         setIsOpen(session.isOpen !== false)
         setTenantLogoUrl(session.logoUrl || null)
         setLogoError(false)
@@ -609,6 +615,10 @@ export default function ScanPage() {
             stall: name,
           })
         )
+        return
+      }
+      if (session.masterPaired) {
+        goToTenantSelect()
         return
       }
       goToKasirLogin()
@@ -1501,13 +1511,21 @@ export default function ScanPage() {
     }
   }
 
-  // ── Logout kasir ────────────────────────────────────────────────────
+  // ── Keluar dari stan aktif (tetap simpan sesi pairing perangkat) ────
   const handleLogout = async () => {
     try {
       localStorage.removeItem('upitra_kasir_session')
-      await api.kasir.logout('all')
+      if (canSwitchStall) {
+        await api.kasir.logout('stall')
+      } else {
+        await api.kasir.logout('all')
+      }
     } finally {
-      goToKasirLogin()
+      if (canSwitchStall) {
+        goToTenantSelect()
+      } else {
+        goToKasirLogin()
+      }
     }
   }
 

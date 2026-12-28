@@ -17,6 +17,7 @@ import { AUTH_EXPIRED_EVENT, resetSessionUnauthorized } from '../../services/aut
 import { AuthSession, NotificationItem, Tenant } from '../../types'
 import { AppShell, AppShellNavGroup } from '../../components/ui/AppShell'
 import type { CommandSearchItem } from '../../components/ui/CommandSearchModal'
+import { FocusTargetType, setFocusTarget } from '../../utils/focusTarget'
 
 export interface AdminOutletContext {
   refreshSidebarStats: () => void
@@ -266,32 +267,43 @@ export default function AdminLayout() {
     },
   ]
 
-  const handleAckAdminNotif = (item: NotificationItem) => {
-    if (!item.acked) {
-      setAdminNotifItems((prev) =>
-        prev.map((x) =>
-          x.notifType === item.notifType && x.refId === item.refId
-            ? { ...x, acked: true, ackedAt: new Date().toISOString() }
-            : x
-        )
+  const ackAdminNotif = (item: NotificationItem) => {
+    if (item.acked) return
+    setAdminNotifItems((prev) =>
+      prev.map((x) =>
+        x.notifType === item.notifType && x.refId === item.refId
+          ? { ...x, acked: true, ackedAt: new Date().toISOString() }
+          : x
       )
-      setAdminPending((prev) => ({
-        tenants_with_pending_bank:
-          item.notifType === 'pending_bank'
-            ? Math.max(0, prev.tenants_with_pending_bank - 1)
-            : prev.tenants_with_pending_bank,
-        new_master_devices:
-          item.notifType === 'new_device'
-            ? Math.max(0, prev.new_master_devices - 1)
-            : prev.new_master_devices,
-        new_tenants_today:
-          item.notifType === 'new_tenant'
-            ? Math.max(0, prev.new_tenants_today - 1)
-            : prev.new_tenants_today,
-      }))
-      void api.admin.ackNotification(item.notifType, item.refId).catch(() => {})
-    }
+    )
+    setAdminPending((prev) => ({
+      tenants_with_pending_bank:
+        item.notifType === 'pending_bank'
+          ? Math.max(0, prev.tenants_with_pending_bank - 1)
+          : prev.tenants_with_pending_bank,
+      new_master_devices:
+        item.notifType === 'new_device'
+          ? Math.max(0, prev.new_master_devices - 1)
+          : prev.new_master_devices,
+      new_tenants_today:
+        item.notifType === 'new_tenant'
+          ? Math.max(0, prev.new_tenants_today - 1)
+          : prev.new_tenants_today,
+    }))
+    void api.admin.ackNotification(item.notifType, item.refId).catch(() => {})
+  }
+
+  const handleViewAdminNotif = (item: NotificationItem) => {
+    setNotifOpen(false)
+    const idPart = item.refId ? item.refId.split(':')[0] : undefined
+    setFocusTarget({ type: item.notifType as FocusTargetType, refId: idPart })
     navigate('/admin/tenant')
+    // Tandai dibaca otomatis setelah user sempat melihat item (1.5 detik)
+    if (!item.acked) {
+      window.setTimeout(() => {
+        ackAdminNotif(item)
+      }, 1500)
+    }
   }
 
   const adminPendingTotal =
@@ -348,26 +360,47 @@ export default function AdminLayout() {
           ) : (
             <div className="space-y-1.5">
               {adminNotifItems.map((item) => (
-                <button
+                <div
                   key={`${item.notifType}:${item.refId}`}
-                  type="button"
-                  onClick={() => handleAckAdminNotif(item)}
-                  className={`w-full text-left rounded-xl border px-3 py-2 text-[11px] transition-all cursor-pointer flex items-start justify-between gap-2 ${adminNotifTone(item.notifType, item.acked)}`}
+                  className={`w-full text-left rounded-xl border px-3 py-2 text-[11px] transition-all flex items-start justify-between gap-2 ${adminNotifTone(item.notifType, item.acked)}`}
                 >
-                  <div className="min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => handleViewAdminNotif(item)}
+                    className="flex-1 min-w-0 text-left cursor-pointer"
+                  >
                     <div className="font-semibold truncate">
                       {adminNotifEmoji(item.notifType)} {item.title}
                     </div>
                     <div className="text-[10px] opacity-80 truncate mt-0.5">{item.subtitle}</div>
+                  </button>
+                  <div className="shrink-0 flex flex-col items-end gap-1 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => handleViewAdminNotif(item)}
+                      className="font-bold whitespace-nowrap hover:underline cursor-pointer"
+                    >
+                      Lihat →
+                    </button>
+                    {item.acked ? (
+                      <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-emerald-700 whitespace-nowrap">
+                        ✓ dibaca
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          ackAdminNotif(item)
+                        }}
+                        className="text-[10px] font-medium opacity-75 hover:opacity-100 whitespace-nowrap cursor-pointer"
+                        title="Tandai sudah dibaca"
+                      >
+                        ✓ Tandai dibaca
+                      </button>
+                    )}
                   </div>
-                  {item.acked ? (
-                    <span className="shrink-0 inline-flex items-center gap-0.5 text-[10px] font-semibold text-emerald-700 whitespace-nowrap pt-0.5">
-                      ✓ dibaca
-                    </span>
-                  ) : (
-                    <span className="shrink-0 font-bold whitespace-nowrap pt-0.5">Lihat →</span>
-                  )}
-                </button>
+                </div>
               ))}
             </div>
           )}

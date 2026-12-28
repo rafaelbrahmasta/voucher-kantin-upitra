@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   RefreshCw,
   Search,
@@ -17,12 +17,22 @@ import { api } from '../../services/api'
 import { RevealedVoucherQr, VoucherHistoryItem } from '../../types'
 import { Card, Badge, BadgeTone, PageHeader } from '../../components/ui'
 
+const PAGE_SIZE = 10
+
 const statusMeta: Record<string, { label: string; tone: BadgeTone }> = {
-  issued: { label: 'Terbit', tone: 'emerald' },
+  issued: { label: 'Belum Dipakai', tone: 'emerald' },
   used: { label: 'Terpakai', tone: 'blue' },
-  void: { label: 'Dibatalkan', tone: 'rose' },
-  expired: { label: 'Kedaluwarsa', tone: 'slate' },
+  void: { label: 'Void', tone: 'rose' },
+  expired: { label: 'Expired', tone: 'slate' },
 }
+
+const STATUS_PILLS: Array<{ value: string; label: string }> = [
+  { value: '', label: 'Semua' },
+  { value: 'issued', label: 'Belum Dipakai' },
+  { value: 'used', label: 'Terpakai' },
+  { value: 'void', label: 'Void' },
+  { value: 'expired', label: 'Expired' },
+]
 
 export default function AdminVoucherPage() {
   const [vouchers, setVouchers] = useState<VoucherHistoryItem[]>([])
@@ -30,6 +40,7 @@ export default function AdminVoucherPage() {
   const [search, setSearch] = useState('')
   const [status, setStatus] = useState('')
   const [tanggal, setTanggal] = useState('')
+  const [page, setPage] = useState(1)
 
   // Modal Reveal QR
   const [qrModalOpen, setQrModalOpen] = useState(false)
@@ -43,8 +54,6 @@ export default function AdminVoucherPage() {
     try {
       setLoading(true)
       const data = await api.admin.getVouchers({
-        status: status || undefined,
-        q: search.trim() || undefined,
         tanggal: tanggal || undefined,
       })
       setVouchers(Array.isArray(data) ? data : [])
@@ -54,11 +63,59 @@ export default function AdminVoucherPage() {
     } finally {
       setLoading(false)
     }
-  }, [search, status, tanggal])
+  }, [tanggal])
 
   useEffect(() => {
     loadVouchers()
   }, [loadVouchers])
+
+  // Reset ke halaman 1 setiap kali filter/pencarian/tanggal berubah
+  useEffect(() => {
+    setPage(1)
+  }, [search, status, tanggal])
+
+  const statusCounts = useMemo(() => {
+    const counts: Record<string, number> = {
+      '': vouchers.length,
+      issued: 0,
+      used: 0,
+      void: 0,
+      expired: 0,
+    }
+    for (const v of vouchers) {
+      if (counts[v.status] !== undefined) {
+        counts[v.status] += 1
+      }
+    }
+    return counts
+  }, [vouchers])
+
+  const filteredVouchers = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return vouchers.filter((v) => {
+      if (status && v.status !== status) return false
+      if (!q) return true
+      const extra = v as VoucherHistoryItem & { unit?: string; short_code?: string }
+      const hay = [
+        v.staff_name || '',
+        extra.unit || '',
+        extra.short_code || '',
+        String(v.id),
+        `#${v.id}`,
+      ]
+        .join(' ')
+        .toLowerCase()
+      return hay.includes(q)
+    })
+  }, [vouchers, status, search])
+
+  const totalFiltered = filteredVouchers.length
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / PAGE_SIZE))
+  const safePage = Math.min(page, totalPages)
+  const startIdx = (safePage - 1) * PAGE_SIZE
+  const paginatedVouchers = filteredVouchers.slice(startIdx, startIdx + PAGE_SIZE)
+  const showFrom = totalFiltered === 0 ? 0 : startIdx + 1
+  const showTo = Math.min(startIdx + PAGE_SIZE, totalFiltered)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -149,53 +206,67 @@ export default function AdminVoucherPage() {
         }
       />
 
-      <Card padding="sm" className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-        <div>
-          <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-secondary mb-1.5">
-            Cari Penerima
-          </label>
-          <div className="relative">
-            <Search
-              className="w-4 h-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2"
-              strokeWidth={1.5}
-            />
+      <Card padding="sm" className="space-y-3 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="sm:col-span-2">
+            <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-secondary mb-1.5">
+              Cari Penerima / Kode Voucher
+            </label>
+            <div className="relative">
+              <Search
+                className="w-4 h-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2"
+                strokeWidth={1.5}
+              />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Cari nama pegawai atau kode voucher..."
+                className="w-full min-h-[40px] bg-subtle border border-line rounded-xl pl-9 pr-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-secondary mb-1.5">
+              Tanggal Voucher
+            </label>
             <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Nama staf..."
-              className="w-full min-h-[40px] bg-subtle border border-line rounded-xl pl-9 pr-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
+              type="date"
+              value={tanggal}
+              onChange={(e) => setTanggal(e.target.value)}
+              className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
             />
           </div>
         </div>
 
-        <div>
-          <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-secondary mb-1.5">
-            Status
-          </label>
-          <select
-            value={status}
-            onChange={(e) => setStatus(e.target.value)}
-            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
-          >
-            <option value="">Semua Status</option>
-            <option value="issued">Terbit</option>
-            <option value="used">Terpakai</option>
-            <option value="void">Dibatalkan</option>
-            <option value="expired">Kedaluwarsa</option>
-          </select>
-        </div>
-
-        <div>
-          <label className="block text-[11px] font-semibold uppercase tracking-wider text-ink-secondary mb-1.5">
-            Tanggal Voucher
-          </label>
-          <input
-            type="date"
-            value={tanggal}
-            onChange={(e) => setTanggal(e.target.value)}
-            className="w-full min-h-[40px] bg-subtle border border-line rounded-xl px-3 py-2 text-ink focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
-          />
+        {/* Pill Filter Status */}
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          {STATUS_PILLS.map((pill) => {
+            const active = status === pill.value
+            const count = statusCounts[pill.value] ?? 0
+            return (
+              <button
+                key={pill.value || 'all'}
+                type="button"
+                onClick={() => setStatus(pill.value)}
+                className={`px-3 py-1.5 rounded-full border text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+                  active
+                    ? 'bg-blue-600 border-blue-600 text-white shadow-sm'
+                    : 'bg-white border-gray-200 text-gray-700 hover:bg-blue-50 hover:border-blue-300'
+                }`}
+              >
+                <span>{pill.label}</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
+                    active ? 'bg-white/20 text-white' : 'bg-gray-100 text-gray-600'
+                  }`}
+                >
+                  {count}
+                </span>
+              </button>
+            )
+          })}
         </div>
       </Card>
 
@@ -220,15 +291,28 @@ export default function AdminVoucherPage() {
                     <p>Memuat riwayat voucher...</p>
                   </td>
                 </tr>
-              ) : vouchers.length === 0 ? (
+              ) : paginatedVouchers.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-12 text-center text-ink-secondary">
                     <Ticket className="w-8 h-8 mx-auto text-muted/50 mb-2" strokeWidth={1.5} />
-                    <p className="font-semibold text-ink">Belum ada voucher ditemukan.</p>
+                    <p className="font-semibold text-ink">Tidak ada voucher sesuai filter</p>
+                    {(search || status || tanggal) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearch('')
+                          setStatus('')
+                          setTanggal('')
+                        }}
+                        className="mt-2 px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 text-[11px] font-semibold cursor-pointer"
+                      >
+                        Reset filter
+                      </button>
+                    )}
                   </td>
                 </tr>
               ) : (
-                vouchers.map((v) => {
+                paginatedVouchers.map((v) => {
                   const meta = statusMeta[v.status] || {
                     label: v.status,
                     tone: 'slate' as BadgeTone,
@@ -287,6 +371,61 @@ export default function AdminVoucherPage() {
             </tbody>
           </table>
         </div>
+
+        {/* Pagination */}
+        {!loading && totalFiltered > 0 && (
+          <div className="px-4 py-3 border-t border-line bg-subtle/40 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="text-ink-secondary tabular-nums">
+              Menampilkan <strong className="text-ink">{showFrom}-{showTo}</strong> dari{' '}
+              <strong className="text-ink">{totalFiltered}</strong> voucher
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-gray-700 hover:bg-blue-50 disabled:opacity-40 disabled:cursor-not-allowed font-semibold cursor-pointer"
+              >
+                « Prev
+              </button>
+              {Array.from({ length: totalPages }, (_, idx) => idx + 1)
+                .filter((p) => {
+                  if (totalPages <= 7) return true
+                  return p === 1 || p === totalPages || Math.abs(p - safePage) <= 1
+                })
+                .map((p, idx, arr) => {
+                  const prev = arr[idx - 1]
+                  const showEllipsis = prev !== undefined && p - prev > 1
+                  return (
+                    <React.Fragment key={p}>
+                      {showEllipsis && (
+                        <span className="px-1 text-gray-400">…</span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setPage(p)}
+                        className={`min-w-[32px] px-2.5 py-1.5 rounded-lg border font-semibold tabular-nums transition-colors cursor-pointer ${
+                          p === safePage
+                            ? 'bg-blue-600 border-blue-600 text-white'
+                            : 'bg-white border-gray-200 text-gray-700 hover:bg-blue-50'
+                        }`}
+                      >
+                        {p}
+                      </button>
+                    </React.Fragment>
+                  )
+                })}
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-gray-700 hover:bg-blue-50 disabled:opacity-40 disabled:cursor-not-allowed font-semibold cursor-pointer"
+              >
+                Next »
+              </button>
+            </div>
+          </div>
+        )}
       </Card>
 
       {/* Modal Lihat / Regenerasi QR Voucher */}

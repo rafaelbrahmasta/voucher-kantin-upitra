@@ -13,10 +13,44 @@ import { AUTH_EXPIRED_EVENT, resetSessionUnauthorized } from '../../services/aut
 import { AuthSession } from '../../types'
 import { AppShell, AppShellNavGroup } from '../../components/ui/AppShell'
 import type { CommandSearchItem } from '../../components/ui/CommandSearchModal'
+import { FocusTargetType, setFocusTarget } from '../../utils/focusTarget'
 
 export interface FinanceOutletContext {
   role?: 'admin' | 'finance' | 'tenant' | ''
   demoMode?: boolean
+}
+
+interface FinanceNotifItem {
+  key: string
+  kind: 'pending_bank' | 'payout_pending' | 'payout_expired'
+  tenantId: number
+  tenantName: string
+  payoutId?: number
+  amount?: number
+  voucherCount?: number
+  remainingMinutes?: number | null
+  isExpired?: boolean
+}
+
+const FINANCE_ACK_STORAGE_KEY = 'finance_notif_ack_v1'
+
+function loadFinanceAckMap(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(FINANCE_ACK_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function saveFinanceAckMap(map: Record<string, string>): void {
+  try {
+    localStorage.setItem(FINANCE_ACK_STORAGE_KEY, JSON.stringify(map))
+  } catch {
+    /* ignore */
+  }
 }
 
 export default function FinanceLayout() {
@@ -33,6 +67,8 @@ export default function FinanceLayout() {
     payouts_pending: 0,
     payouts_expired_pending: 0,
   })
+  const [notifItems, setNotifItems] = useState<FinanceNotifItem[]>([])
+  const [ackedMap, setAckedMap] = useState<Record<string, string>>(() => loadFinanceAckMap())
   const [notifOpen, setNotifOpen] = useState(false)
 
   useEffect(() => {
@@ -68,29 +104,146 @@ export default function FinanceLayout() {
   useEffect(() => {
     if (!session) return
     let stopped = false
-    const run = () => {
+    const run = async () => {
       if (stopped || document.hidden) return
-      api.finance
-        .getPendingCount()
-        .then((r) => {
-          if (stopped) return
-          const bank = Number(r.tenants_with_pending_bank || 0)
-          const pending = Number(r.payouts_pending || 0)
-          const expired = Number(r.payouts_expired_pending || 0)
-          setFinancePending({
-            tenants_with_pending_bank: bank,
-            payouts_pending: pending,
-            payouts_expired_pending: expired,
-          })
-          setPendingBankCount(bank)
-          setPendingExpiredCount(expired)
+      try {
+        const [countsRes, payoutsRes] = await Promise.all([
+          api.finance.getPendingCount(),
+          api.finance.getPayouts().catch(() => null),
+        ])
+        if (stopped) return
+
+        const bank = Number(countsRes.tenants_with_pending_bank || 0)
+        const pending = Number(countsRes.payouts_pending || 0)
+        const expired = Number(countsRes.payouts_expired_pending || 0)
+        setFinancePending({
+          tenants_with_pending_bank: bank,
+          payouts_pending: pending,
+          payouts_expired_pending: expired,
         })
-        .catch(() => {})
+        setPendingBankCount(bank)
+        setPendingExpiredCount(expired)
+
+        const list = payoutsRes?.payouts || []
+        if (list.length > 0) {
+          setStalls(
+            list.map((x) => ({
+              id: x.id,
+              name: x.name,
+              stall: x.stall || '',
+            }))
+          )
+        }
+
+        const collected: FinanceNotifItem[] = []
+        const seenKeys = new Set<string>()
+        const pendingTenantIds = new Set<number>()
+        const bankTenantIds = new Set<number>()
+
+        for (const p of list) {
+          if (p.bankChangePending) {
+            const key = `bank:${p.id}`
+            seenKeys.add(key)
+            bankTenantIds.add(p.id)
+            collected.push({
+              key,
+              kind: 'pending_bank',
+              tenantId: p.id,
+              tenantName: p.name,
+            })
+          }
+          if (p.payoutStatus === 'pending' && p.payoutId) {
+            const isExp = Boolean(p.isExpiredPending)
+            const remMin = p.expiredAt
+              ? Math.max(0, Math.ceil((new Date(p.expiredAt).getTime() - Date.now()) / 60000))
+              : null
+            const key = `payout:${p.payoutId}`
+            seenKeys.add(key)
+            pendingTenantIds.add(p.id)
+            collected.push({
+              key,
+              kind: isExp ? 'payout_expired' : 'payout_pending',
+              tenantId: p.id,
+              tenantName: p.name,
+              payoutId: p.payoutId,
+              amount: Number(p.amount || 0),
+              voucherCount: Number(p.count || 0),
+              remainingMinutes: remMin,
+              isExpired: isExp,
+            })
+          }
+        }
+
+        // Jika ada payout pending dari tanggal sebelumnya (tidak muncul di GET /payouts hari ini),
+        // ambil rincian spesifik per stan dari GET /finance/tenants/:id/detail (endpoint existing).
+        const expectedPendingTotal = pending + expired
+        if (
+          (pendingTenantIds.size < expectedPendingTotal || bankTenantIds.size < bank) &&
+          list.length > 0
+        ) {
+          const candidates = list.filter(
+            (x) => !pendingTenantIds.has(x.id) || !bankTenantIds.has(x.id)
+          )
+          const details = await Promise.allSettled(
+            candidates.map((c) => api.finance.getTenantDetail(c.id))
+          )
+          if (stopped) return
+          for (const dRes of details) {
+            if (dRes.status !== 'fulfilled') continue
+            const d = dRes.value
+            if (d.tenant.bankChangePending) {
+              const key = `bank:${d.tenant.id}`
+              if (!seenKeys.has(key)) {
+                seenKeys.add(key)
+                collected.push({
+                  key,
+                  kind: 'pending_bank',
+                  tenantId: d.tenant.id,
+                  tenantName: d.tenant.name,
+                })
+              }
+            }
+            if (d.pending) {
+              const key = `payout:${d.pending.id}`
+              if (!seenKeys.has(key)) {
+                seenKeys.add(key)
+                const isExp = Boolean(
+                  d.pending.isExpiredPending ??
+                    d.pending.is_expired ??
+                    d.pending.remaining_seconds <= 0
+                )
+                const vCount = (d.pending.dates || []).reduce(
+                  (sum, dt) => sum + Number(dt.voucher_count || 0),
+                  0
+                )
+                collected.push({
+                  key,
+                  kind: isExp ? 'payout_expired' : 'payout_pending',
+                  tenantId: d.tenant.id,
+                  tenantName: d.tenant.name,
+                  payoutId: d.pending.id,
+                  amount: Number(d.pending.amount || 0),
+                  voucherCount: vCount,
+                  remainingMinutes: Math.max(
+                    0,
+                    Math.ceil(Number(d.pending.remaining_seconds || 0) / 60)
+                  ),
+                  isExpired: isExp,
+                })
+              }
+            }
+          }
+        }
+
+        setNotifItems(collected)
+      } catch {
+        /* non-kritis */
+      }
     }
-    run()
-    const intervalId = window.setInterval(run, 30000)
+    void run()
+    const intervalId = window.setInterval(() => void run(), 30000)
     const handleVisibility = () => {
-      if (!document.hidden) run()
+      if (!document.hidden) void run()
     }
     document.addEventListener('visibilitychange', handleVisibility)
     return () => {
@@ -281,17 +434,72 @@ export default function FinanceLayout() {
     financePending.payouts_pending +
     financePending.payouts_expired_pending
 
-  const financeBadgeClass =
-    financePending.tenants_with_pending_bank > 0
-      ? 'bg-red-500 text-white'
-      : financePending.payouts_expired_pending > 0
-        ? 'bg-amber-500 text-white'
-        : 'bg-yellow-400 text-yellow-950'
+  const unreadItems = notifItems.filter((it) => !ackedMap[it.key])
+  const unreadCount = notifItems.length > 0 ? unreadItems.length : financePendingTotal
 
-  const goToFinancePayouts = () => {
-    setNotifOpen(false)
-    navigate('/finance/pencairan')
+  const hasUnreadBank =
+    notifItems.length > 0
+      ? unreadItems.some((it) => it.kind === 'pending_bank')
+      : financePending.tenants_with_pending_bank > 0
+  const hasUnreadExpired =
+    notifItems.length > 0
+      ? unreadItems.some((it) => it.kind === 'payout_expired')
+      : financePending.payouts_expired_pending > 0
+
+  const financeBadgeClass = hasUnreadBank
+    ? 'bg-red-500 text-white'
+    : hasUnreadExpired
+      ? 'bg-amber-500 text-white'
+      : 'bg-yellow-400 text-yellow-950'
+
+  const ackFinanceNotif = (key: string) => {
+    setAckedMap((prev) => {
+      if (prev[key]) return prev
+      const next = { ...prev, [key]: new Date().toISOString() }
+      saveFinanceAckMap(next)
+      return next
+    })
   }
+
+  const formatRupiahShort = (val: number) =>
+    new Intl.NumberFormat('id-ID', {
+      style: 'currency',
+      currency: 'IDR',
+      maximumFractionDigits: 0,
+    }).format(val || 0)
+
+  const handleViewNotifItem = (item: FinanceNotifItem) => {
+    setNotifOpen(false)
+    if (item.payoutId) {
+      try {
+        sessionStorage.setItem('focusPayout', String(item.payoutId))
+        sessionStorage.setItem('focusPayoutTenant', String(item.tenantId))
+      } catch {
+        /* ignore */
+      }
+    }
+    setFocusTarget({
+      type: item.kind,
+      refId: String(item.payoutId ?? item.tenantId),
+      tenantId: item.tenantId,
+    })
+    navigate('/finance/pencairan')
+    // ACK otomatis setelah user melihat & scroll menuju item (disimpan di localStorage)
+    if (!ackedMap[item.key]) {
+      window.setTimeout(() => {
+        ackFinanceNotif(item.key)
+      }, 900)
+    }
+  }
+
+  const sortedNotifItems = [...notifItems].sort((a, b) => {
+    const aAck = Boolean(ackedMap[a.key])
+    const bAck = Boolean(ackedMap[b.key])
+    if (aAck !== bAck) return aAck ? 1 : -1
+    const rank = (k: FinanceNotifItem['kind']) =>
+      k === 'pending_bank' ? 0 : k === 'payout_expired' ? 1 : 2
+    return rank(a.kind) - rank(b.kind)
+  })
 
   const financeNotificationBell = (
     <div className="relative">
@@ -303,17 +511,17 @@ export default function FinanceLayout() {
         className="relative min-w-[38px] min-h-[38px] rounded-[10px] border border-line bg-surface hover:bg-frame-bg flex items-center justify-center text-ink transition-colors cursor-pointer"
       >
         <Bell className="w-4 h-4" strokeWidth={1.75} />
-        {financePendingTotal > 0 && (
+        {unreadCount > 0 && (
           <span
             className={`absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold flex items-center justify-center ${financeBadgeClass}`}
           >
-            {financePendingTotal}
+            {unreadCount}
           </span>
         )}
       </button>
       {notifOpen && (
-        <div className="absolute right-0 top-11 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-line bg-surface shadow-xl p-3 space-y-2 z-50">
-          <div className="flex items-center justify-between gap-2 pb-1 border-b border-line">
+        <div className="absolute right-0 top-11 w-96 max-w-[calc(100vw-2rem)] max-h-[70vh] overflow-y-auto rounded-2xl border border-line bg-surface shadow-xl p-3 space-y-2 z-50">
+          <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-line">
             <div className="text-xs font-bold text-ink flex items-center gap-1.5">
               <span>🔔 Notifikasi Finance</span>
             </div>
@@ -325,48 +533,81 @@ export default function FinanceLayout() {
               Tutup
             </button>
           </div>
-          {financePendingTotal === 0 ? (
-            <div className="text-[11px] text-ink-muted italic py-1.5">
+          {sortedNotifItems.length === 0 && financePendingTotal === 0 ? (
+            <div className="text-[11px] text-ink-muted italic py-2 text-center">
               Tidak ada notifikasi baru.
             </div>
           ) : (
-            <div className="space-y-1.5">
-              {financePending.tenants_with_pending_bank > 0 && (
-                <button
-                  type="button"
-                  onClick={goToFinancePayouts}
-                  className="w-full text-left rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 px-3 py-2 text-[11px] text-red-900 transition-colors cursor-pointer flex items-center justify-between gap-2"
-                >
-                  <span className="font-semibold">
-                    🔴 {financePending.tenants_with_pending_bank} Stan ubah rekening
-                  </span>
-                  <span className="shrink-0 font-bold text-red-800 whitespace-nowrap">Lihat →</span>
-                </button>
-              )}
-              {financePending.payouts_pending > 0 && (
-                <button
-                  type="button"
-                  onClick={goToFinancePayouts}
-                  className="w-full text-left rounded-xl border border-yellow-300 bg-yellow-50 hover:bg-yellow-100 px-3 py-2 text-[11px] text-yellow-900 transition-colors cursor-pointer flex items-center justify-between gap-2"
-                >
-                  <span className="font-semibold">
-                    🟡 {financePending.payouts_pending} Pencairan menunggu
-                  </span>
-                  <span className="shrink-0 font-bold text-yellow-800 whitespace-nowrap">Lihat →</span>
-                </button>
-              )}
-              {financePending.payouts_expired_pending > 0 && (
-                <button
-                  type="button"
-                  onClick={goToFinancePayouts}
-                  className="w-full text-left rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 px-3 py-2 text-[11px] text-amber-900 transition-colors cursor-pointer flex items-center justify-between gap-2"
-                >
-                  <span className="font-semibold">
-                    🟠 {financePending.payouts_expired_pending} Pencairan expired
-                  </span>
-                  <span className="shrink-0 font-bold text-amber-800 whitespace-nowrap">Lihat →</span>
-                </button>
-              )}
+            <div className="space-y-2">
+              {sortedNotifItems.map((item) => {
+                const isAcked = Boolean(ackedMap[item.key])
+                const tone = isAcked
+                  ? 'border-line bg-frame-bg/60 text-ink opacity-55'
+                  : item.kind === 'pending_bank'
+                    ? 'border-red-200 bg-red-50 hover:bg-red-100/80 text-red-950'
+                    : item.kind === 'payout_expired'
+                      ? 'border-amber-300 bg-amber-50 hover:bg-amber-100/80 text-amber-950'
+                      : 'border-yellow-300 bg-yellow-50 hover:bg-yellow-100/80 text-yellow-950'
+                const icon =
+                  item.kind === 'pending_bank'
+                    ? '🔴'
+                    : item.kind === 'payout_expired'
+                      ? '🟠'
+                      : '🟡'
+                return (
+                  <div
+                    key={item.key}
+                    className={`w-full rounded-xl border px-3 py-2.5 text-[11px] transition-all flex items-start justify-between gap-2.5 ${tone}`}
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="leading-snug">
+                        <span className="mr-1">{icon}</span>
+                        <span className="font-bold">{item.tenantName}</span>
+                        {item.kind === 'pending_bank' ? (
+                          <span className="font-medium"> — Perubahan Rekening</span>
+                        ) : (
+                          <span className="font-semibold tabular-nums">
+                            {' '}
+                            — {formatRupiahShort(item.amount || 0)}
+                            {item.voucherCount && item.voucherCount > 0
+                              ? ` (${item.voucherCount} voucher)`
+                              : ''}
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className={`text-[10px] ${
+                          item.kind === 'payout_expired' && !isAcked
+                            ? 'font-bold text-red-700'
+                            : 'opacity-80'
+                        }`}
+                      >
+                        {item.kind === 'pending_bank'
+                          ? 'Menunggu verifikasi Biro Keuangan'
+                          : item.isExpired
+                            ? 'Batas waktu: Habis'
+                            : item.remainingMinutes != null
+                              ? `Batas waktu: ${item.remainingMinutes} menit lagi`
+                              : 'Menunggu konfirmasi kasir'}
+                      </div>
+                    </div>
+                    <div className="shrink-0 flex flex-col items-end gap-1 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => handleViewNotifItem(item)}
+                        className="font-bold whitespace-nowrap hover:underline cursor-pointer"
+                      >
+                        Lihat →
+                      </button>
+                      {isAcked && (
+                        <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-emerald-700 whitespace-nowrap">
+                          ✓ dibaca
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
             </div>
           )}
         </div>

@@ -161,15 +161,17 @@ export default function FinanceDashboard() {
   const recentRows = stats?.recentPayouts || []
   const payouts7d = stats?.payouts7d || []
 
-  // Donut 1: Status tagihan
+  // Donut 1: Status tagihan (hijau untuk Lunas)
   const statusDonutData = [
-    { label: 'Lunas', value: paidAmount, color: 'var(--series-4)' },
-    { label: 'Menunggu konfirmasi', value: pendingAmount, color: 'var(--series-1)' },
-    { label: 'Belum diambil', value: unclaimedAmount, color: 'var(--series-2)' },
+    { label: 'Lunas', value: paidAmount, color: '#16a34a' },
+    { label: 'Menunggu konfirmasi', value: pendingAmount, color: '#3b82f6' },
+    { label: 'Belum diambil', value: unclaimedAmount, color: '#f97316' },
   ]
+  const totalBillNominal = paidAmount + pendingAmount + unclaimedAmount
+  const totalBillStalls = paidCountStalls + pendingCountStalls + unclaimedCountStalls
 
-  // Donut 2: Porsi per stan
-  const palette = ['var(--series-1)', 'var(--series-2)', 'var(--series-3)', 'var(--series-4)']
+  // Donut 2: Porsi per stan (orange utama untuk stan pertama)
+  const palette = ['#f97316', '#3b82f6', '#16a34a', '#8b5cf6']
   const tenantsLive: Array<{ Name: string; Amount: number }> = summary?.tenants || []
   const shareDonutData = tenantsLive
     .filter((t) => t.Amount > 0)
@@ -179,6 +181,7 @@ export default function FinanceDashboard() {
       value: t.Amount,
       color: palette[idx % palette.length],
     }))
+  const totalShareAmount = shareDonutData.reduce((s, d) => s + d.value, 0) || summary?.budgetUsed || 0
 
   return (
     <div className="space-y-5">
@@ -367,41 +370,110 @@ export default function FinanceDashboard() {
         </section>
       </div>
 
-      {/* Baris 3: Kiri (2 DonutChart) + Kanan (Tabel Pencairan terbaru) */}
-      <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-start">
-        <div className="space-y-4">
-          <section className="bg-surface rounded-[16px] border border-line shadow-sm p-5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-bold text-ink">Status tagihan</h3>
+      {/* Baris 3: 2 DonutChart berdampingan (responsive: 1 col mobile, 2 col desktop) */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+        {/* Kartu Status Tagihan */}
+        <section className="bg-white rounded-xl border border-gray-200 shadow-sm p-4 h-auto space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-bold text-gray-900">Status tagihan</h3>
+          </div>
+          <DonutChart
+            data={statusDonutData}
+            showLegend={false}
+            size={140}
+            thickness={18}
+            centerValue={String(totalBillStalls)}
+            centerValueClassName="text-xl font-extrabold text-gray-900 tabular-nums leading-tight"
+            centerLabel="stan bertagihan"
+            formatValue={(v) => formatRupiah(v)}
+            ariaLabel="Proporsi status tagihan pencairan"
+            emptyText="Belum ada tagihan pada tanggal ini."
+          />
+          {totalBillNominal > 0 && (
+            <div className="space-y-1.5 pt-1 border-t border-gray-100">
+              <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-xs">
+                <span className="inline-flex items-center gap-1.5 text-gray-700 font-medium">
+                  <span className="w-2.5 h-2.5 rounded-full bg-green-600 shrink-0" aria-hidden="true" />
+                  <span>Lunas: {paidCountStalls}</span>
+                </span>
+                {pendingCountStalls > 0 && (
+                  <span className="inline-flex items-center gap-1.5 text-gray-700 font-medium">
+                    <span className="w-2.5 h-2.5 rounded-full bg-blue-500 shrink-0" aria-hidden="true" />
+                    <span>Menunggu: {pendingCountStalls}</span>
+                  </span>
+                )}
+                <span className="inline-flex items-center gap-1.5 text-gray-700 font-medium">
+                  <span className="w-2.5 h-2.5 rounded-full bg-orange-500 shrink-0" aria-hidden="true" />
+                  <span>Belum: {unclaimedCountStalls}</span>
+                </span>
+              </div>
+              <div className="text-[11px] text-gray-500 text-center tabular-nums">
+                Total nominal: <span className="font-semibold text-gray-700">{formatRupiah(totalBillNominal)}</span>
+              </div>
             </div>
-            <DonutChart
-              data={statusDonutData}
-              legendLayout="horizontal"
-              centerValue={String(paidCountStalls + pendingCountStalls + unclaimedCountStalls)}
-              centerLabel="stan bertagihan"
-              formatValue={(v) => formatRupiah(v)}
-              ariaLabel="Proporsi status tagihan pencairan"
-              emptyText="Belum ada tagihan pada tanggal ini."
-            />
-          </section>
+          )}
+        </section>
 
-          <section className="bg-surface rounded-[16px] border border-line shadow-sm p-5 space-y-3">
-            <h3 className="text-sm font-bold text-ink">Porsi per stan</h3>
-            <DonutChart
-              data={shareDonutData}
-              legendLayout="vertical-percent"
-              size={128}
-              thickness={20}
-              centerValue={formatRupiah(summary?.budgetUsed || 0).replace('Rp', '').trim()}
-              centerLabel="Rupiah"
-              formatValue={(v) => formatRupiah(v)}
-              ariaLabel="Porsi nominal penukaran per stan"
-              emptyText="Belum ada klaim voucher dari stan pada tanggal ini."
-            />
-          </section>
-        </div>
+        {/* Kartu Porsi per Stan */}
+        <section className="bg-white rounded-xl border border-gray-200 shadow-sm p-4 h-auto space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-bold text-gray-900">Porsi per stan</h3>
+          </div>
+          <DonutChart
+            data={shareDonutData}
+            showLegend={false}
+            size={140}
+            thickness={18}
+            centerValue={formatRupiah(totalShareAmount)}
+            centerValueClassName="text-sm font-extrabold text-gray-900 tabular-nums leading-tight"
+            centerLabel="total pencairan"
+            formatValue={(v) => formatRupiah(v)}
+            ariaLabel="Porsi nominal penukaran per stan"
+            emptyText="Belum ada klaim voucher dari stan pada tanggal ini."
+          />
+          {shareDonutData.length > 0 && (
+            <div className="space-y-1.5 pt-1 border-t border-gray-100">
+              {shareDonutData.length === 1 && (
+                <div className="text-[11px] text-gray-500 text-center">
+                  Hanya 1 stan dengan transaksi
+                </div>
+              )}
+              <ul className="space-y-1 text-xs">
+                {shareDonutData.map((d) => {
+                  const pct =
+                    totalShareAmount > 0
+                      ? Math.round((d.value / totalShareAmount) * 1000) / 10
+                      : 0
+                  return (
+                    <li
+                      key={d.label}
+                      className="flex items-center justify-between gap-2 text-gray-700"
+                    >
+                      <span className="inline-flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: d.color }}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate font-medium">{d.label}</span>
+                      </span>
+                      <span className="shrink-0 tabular-nums text-gray-900 font-semibold">
+                        {formatRupiah(d.value)}{' '}
+                        <span className="text-gray-500 font-normal">
+                          ({pct.toFixed(1).replace(/\.0$/, '')}%)
+                        </span>
+                      </span>
+                    </li>
+                  )
+                })}
+              </ul>
+            </div>
+          )}
+        </section>
+      </div>
 
-        <section className="xl:col-span-2 bg-surface rounded-[16px] border border-line shadow-sm overflow-hidden">
+      {/* Baris 4: Tabel Pencairan terbaru */}
+      <section className="bg-surface rounded-[16px] border border-line shadow-sm overflow-hidden">
           <div className="px-5 py-4 flex items-center justify-between gap-2 border-b border-line/70 flex-wrap">
             <div>
               <div className="flex items-center gap-2">
@@ -473,7 +545,6 @@ export default function FinanceDashboard() {
             </table>
           </div>
         </section>
-      </div>
 
       <p className="text-[11px] text-muted text-right">
         Seluruh angka dan grafik kas diambil langsung dari database PostgreSQL (zona waktu WIB).

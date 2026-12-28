@@ -27,6 +27,13 @@ import { MasterDeviceInfo, MasterPairingInfo, Tenant } from '../../types'
 import { Card, Badge, PageHeader } from '../../components/ui'
 import { StatusPill } from '../../components/ui/StatusPill'
 import { dataUriToBlobUrl, isDataUri } from '../../utils/dataUriToBlob'
+import {
+  FOCUS_TARGET_EVENT,
+  FocusTarget,
+  clearFocusTarget,
+  highlightAndScroll,
+  peekFocusTarget,
+} from '../../utils/focusTarget'
 
 function TenantCardAvatar({ tenant }: { tenant: Tenant }) {
   const [imgError, setImgError] = useState(false)
@@ -129,6 +136,39 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
   useEffect(() => {
     loadAll()
   }, [])
+
+  useEffect(() => {
+    const applyFocus = (target: FocusTarget | null) => {
+      if (!target) return
+      let el: Element | null = null
+      if (target.type === 'new_device') {
+        el = target.refId ? document.getElementById(`device-row-${target.refId}`) : null
+      } else if (target.type === 'pending_bank') {
+        el =
+          (target.refId ? document.getElementById(`tenant-row-${target.refId}`) : null) ||
+          document.querySelector('[data-pending-bank="true"]')
+      } else if (target.type === 'new_tenant' || target.type === 'tenant') {
+        el = target.refId ? document.getElementById(`tenant-row-${target.refId}`) : null
+      }
+      if (el) {
+        highlightAndScroll(el)
+        clearFocusTarget()
+      }
+    }
+
+    if (!loading && (tenants.length > 0 || masterDevices.length > 0)) {
+      applyFocus(peekFocusTarget())
+    }
+
+    const onFocusEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<FocusTarget>).detail
+      window.setTimeout(() => applyFocus(detail), 50)
+    }
+    window.addEventListener(FOCUS_TARGET_EVENT, onFocusEvent)
+    return () => {
+      window.removeEventListener(FOCUS_TARGET_EVENT, onFocusEvent)
+    }
+  }, [loading, tenants, masterDevices])
 
   const loadAll = async () => {
     try {
@@ -522,7 +562,7 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
                 </thead>
                 <tbody className="divide-y divide-line/60">
                   {masterDevices.slice(0, 10).map((d) => (
-                    <tr key={d.id} className="hover:bg-frame-bg/40">
+                    <tr key={d.id} id={`device-row-${d.id}`} className="hover:bg-frame-bg/40">
                       <td className="py-2.5 px-2">
                         <div className="font-semibold text-ink">{d.label}</div>
                         <div className="text-[10px] text-muted font-mono">{d.ip || '-'}</div>
@@ -590,6 +630,8 @@ export default function AdminTenantsPage({ embedded = false }: { embedded?: bool
           tenants.map((t) => (
             <Card
               key={t.id}
+              id={`tenant-row-${t.id}`}
+              data-pending-bank={t.bank_change_pending ? 'true' : undefined}
               hoverable
               padding="md"
               className="flex flex-col justify-between group cursor-pointer border-[#CBD5E1] shadow-sm hover:border-[#1D4ED8]/60 portal-focus"
