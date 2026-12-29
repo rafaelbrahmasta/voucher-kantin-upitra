@@ -16,6 +16,7 @@ import {
   MailX,
   Wifi,
   ChevronRight,
+  AlertCircle,
 } from 'lucide-react'
 import { api } from '../../services/api'
 import { employeesApi } from '../../services/employeesApi'
@@ -26,11 +27,36 @@ import { KpiCard } from '../../components/ui/KpiCard'
 import { ChangeBadge } from '../../components/ui/ChangeBadge'
 import { StatusPill } from '../../components/ui/StatusPill'
 import { AreaLineChart, WeekdayBars, GaugeSegmented } from '../../components/charts'
-import { AdminDashboardStats, Tenant } from '../../types'
+import { AdminDashboardStats, PublicAppConfig, Tenant } from '../../types'
 import type { AdminOutletContext } from './AdminLayout'
 
 const getWibDateStr = () =>
   new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date())
+
+const getWibNowMinutes = () => {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Jakarta',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date())
+  const hour = Number(parts.find((p) => p.type === 'hour')?.value ?? '0') % 24
+  const minute = Number(parts.find((p) => p.type === 'minute')?.value ?? '0')
+  return hour * 60 + minute
+}
+
+const parseCutoffMinutes = (cutoffWib: string | null | undefined, demoMode: boolean): number => {
+  if (demoMode && !cutoffWib) return 24 * 60
+  const raw = (cutoffWib || '16:00').trim()
+  const match = raw.match(/^(\d{1,2}):(\d{2})$/)
+  if (!match) return 16 * 60
+  const h = Number(match[1])
+  const m = Number(match[2])
+  if (Number.isNaN(h) || Number.isNaN(m) || h < 0 || h > 23 || m < 0 || m > 59) {
+    return 16 * 60
+  }
+  return h * 60 + m
+}
 
 const formatRupiah = (val: number) =>
   new Intl.NumberFormat('id-ID', {
@@ -48,6 +74,10 @@ export default function AdminDashboard() {
   const [empSummary, setEmpSummary] = useState<EmployeeSummaryResponse | null>(null)
   const [tenantsList, setTenantsList] = useState<Tenant[]>([])
   const [failedMailCount, setFailedMailCount] = useState<number>(0)
+  const [tenantsLoadState, setTenantsLoadState] = useState<'loading' | 'ok' | 'error'>('loading')
+  const [mailLoadState, setMailLoadState] = useState<'loading' | 'ok' | 'error'>('loading')
+  const [publicConfig, setPublicConfig] = useState<PublicAppConfig | null>(null)
+  const [nowWibMinutes, setNowWibMinutes] = useState<number>(() => getWibNowMinutes())
   const [loading, setLoading] = useState(true)
   const [issuing, setIssuing] = useState(false)
   const [issueResult, setIssueResult] = useState<{
@@ -76,22 +106,51 @@ export default function AdminDashboard() {
   const loadSummary = async (selectedDate: string, silent = false) => {
     try {
       if (!silent) setLoading(true)
+      setNowWibMinutes(getWibNowMinutes())
       const [statsRes, empRes, tenRes, mailRes] = await Promise.all([
-        api.admin.getDashboardStats(selectedDate),
+        api.admin.getDashboardStats(selectedDate).then(
+          (data) => ({ ok: true as const, data }),
+          (err) => ({ ok: false as const, err })
+        ),
         employeesApi.summary().catch(() => null),
-        api.admin.getTenants().catch(() => null),
-        mailApi.getStatus().catch(() => null),
+        api.admin.getTenants().then(
+          (data) => ({ ok: true as const, data }),
+          () => ({ ok: false as const })
+        ),
+        mailApi.getStatus().then(
+          (data) => ({ ok: true as const, data }),
+          () => ({ ok: false as const })
+        ),
       ])
-      setStats(statsRes)
+      if (statsRes.ok) {
+        setStats(statsRes.data)
+      } else {
+        console.error('Failed to load dashboard stats', statsRes.err)
+      }
       if (empRes) setEmpSummary(empRes)
-      if (tenRes?.tenants) setTenantsList(tenRes.tenants)
-      if (mailRes?.counts_24h) setFailedMailCount(mailRes.counts_24h.failed || 0)
-    } catch (err) {
-      console.error('Failed to load dashboard stats', err)
+      if (tenRes.ok && Array.isArray(tenRes.data?.tenants)) {
+        setTenantsList(tenRes.data.tenants)
+        setTenantsLoadState('ok')
+      } else {
+        setTenantsLoadState('error')
+      }
+      if (mailRes.ok && mailRes.data?.counts_24h) {
+        setFailedMailCount(mailRes.data.counts_24h.failed || 0)
+        setMailLoadState('ok')
+      } else {
+        setMailLoadState('error')
+      }
     } finally {
       if (!silent) setLoading(false)
     }
   }
+
+  useEffect(() => {
+    api.config
+      .get()
+      .then((cfg) => setPublicConfig(cfg))
+      .catch(() => {})
+  }, [])
 
   useEffect(() => {
     loadSummary(date)
@@ -169,9 +228,29 @@ export default function AdminDashboard() {
   const unusedTotal = stats?.unusedToday ?? 0
   const usedPct = stats?.usedPct ?? 0
 
+  const isDemoMode = publicConfig?.demoMode ?? outletCtx?.demoMode ?? false
+  const isTodaySelected = date === getWibDateStr()
+  const cutoffMinutes = parseCutoffMinutes(publicConfig?.payoutCutoffWib, isDemoMode)
+  const isCanteenStillOpen = isDemoMode ? true : nowWibMinutes < cutoffMinutes
+  const isDayInProgress = isTodaySelected && isCanteenStillOpen
+
+  const inProgressBadge = (
+    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-frame-bg text-ink-secondary whitespace-nowrap">
+      masih berjalan
+    </span>
+  )
+
   const tenantMap = new Map<number, Tenant>()
   tenantsList.forEach((t) => tenantMap.set(t.id, t))
   const unpairedTenantsCount = tenantsList.filter((t) => t.active && !t.has_device).length
+
+  const attentionLoadErrors = [
+    tenantsLoadState === 'error' && 'data stan',
+    mailLoadState === 'error' && 'status email',
+  ].filter(Boolean) as string[]
+  const attentionAllLoadedOk = tenantsLoadState === 'ok' && mailLoadState === 'ok'
+  const attentionStillLoading =
+    tenantsLoadState === 'loading' || mailLoadState === 'loading'
 
   // Daftar "Perlu perhatian": hanya tampilkan item operasional dengan jumlah > 0
   const attentionItems = [
@@ -215,6 +294,7 @@ export default function AdminDashboard() {
   const trend30d = stats?.trend30d || []
   const busiestDays = stats?.busiestDays || []
   const total30dRedemption = stats?.redemption30dTotal ?? 0
+  const prev30dRedemption = trend30d.reduce((sum, d) => sum + (d.previous ?? 0), 0)
   const activeEmployeesCount = empSummary?.aktif ?? 0
 
   return (
@@ -293,11 +373,14 @@ export default function AdminDashboard() {
               {usedPct}% realisasi
             </span>
           }
-          changePercent={stats?.deltas.used ?? undefined}
+          comparisonNode={isDayInProgress ? inProgressBadge : undefined}
+          changePercent={isDayInProgress ? undefined : (stats?.deltas.used ?? undefined)}
           comparisonText={
-            stats?.deltas.used !== null && stats?.deltas.used !== undefined
-              ? 'dibanding hari kerja sebelumnya'
-              : `Nominal ${formatRupiah(stats?.nominalToday ?? 0)}`
+            isDayInProgress
+              ? undefined
+              : stats?.deltas.used !== null && stats?.deltas.used !== undefined
+                ? 'dibanding hari kerja sebelumnya'
+                : `Nominal ${formatRupiah(stats?.nominalToday ?? 0)}`
           }
           to="/admin/transaksi"
         />
@@ -308,11 +391,14 @@ export default function AdminDashboard() {
           unit="lembar"
           icon={Clock}
           iconClassName="bg-warn-soft text-warn-text"
-          changePercent={stats?.deltas.unused ?? undefined}
+          comparisonNode={isDayInProgress ? inProgressBadge : undefined}
+          changePercent={isDayInProgress ? undefined : (stats?.deltas.unused ?? undefined)}
           comparisonText={
-            stats?.deltas.unused !== null && stats?.deltas.unused !== undefined
-              ? 'dibanding hari kerja sebelumnya'
-              : `${activeEmployeesCount.toLocaleString('id-ID')} pegawai aktif di UPITRA`
+            isDayInProgress
+              ? undefined
+              : stats?.deltas.unused !== null && stats?.deltas.unused !== undefined
+                ? 'dibanding hari kerja sebelumnya'
+                : `${activeEmployeesCount.toLocaleString('id-ID')} pegawai aktif di UPITRA`
           }
           invertChangeColor
           to="/admin/staf"
@@ -324,10 +410,15 @@ export default function AdminDashboard() {
           unit="stan"
           icon={Store}
           iconClassName="bg-cyan-soft text-cyan-text"
-          comparisonText={
-            unpairedTenantsCount > 0
-              ? `${unpairedTenantsCount} belum terhubung perangkat`
-              : 'Seluruh stan terhubung'
+          comparisonNode={
+            unpairedTenantsCount > 0 ? (
+              <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-cyan-text underline underline-offset-2 decoration-cyan-text/50 hover:text-accent-text hover:decoration-accent-text transition-colors">
+                <span>{unpairedTenantsCount} belum terhubung perangkat</span>
+                <ChevronRight className="w-3 h-3 shrink-0" strokeWidth={2} aria-hidden="true" />
+              </span>
+            ) : (
+              <span className="text-[11px] text-muted">Seluruh stan terhubung</span>
+            )
           }
           to="/admin/tenant"
         />
@@ -353,12 +444,16 @@ export default function AdminDashboard() {
                   voucher ditukar ({(stats?.issued30dTotal ?? 0).toLocaleString('id-ID')} terbit)
                 </span>
                 {stats?.deltas.redemption30d !== null &&
-                  stats?.deltas.redemption30d !== undefined && (
-                    <ChangeBadge
-                      percent={stats.deltas.redemption30d}
-                      comparison="dibanding 30 hari sebelumnya"
-                    />
-                  )}
+                stats?.deltas.redemption30d !== undefined ? (
+                  <ChangeBadge
+                    percent={stats.deltas.redemption30d}
+                    comparison={`dibanding 30 hari sebelumnya (${prev30dRedemption.toLocaleString('id-ID')} voucher)`}
+                  />
+                ) : stats ? (
+                  <span className="text-[11px] text-muted tabular-nums">
+                    30 hari sebelumnya: {prev30dRedemption.toLocaleString('id-ID')} voucher
+                  </span>
+                ) : null}
               </div>
             </div>
             <div className="flex items-center gap-3 text-[11px] text-muted shrink-0 pt-1">
@@ -476,37 +571,85 @@ export default function AdminDashboard() {
             </Link>
           </section>
 
-          {/* Perlu perhatian (hanya tampil bila ada item > 0) */}
-          {attentionItems.length > 0 && (
-            <section className="bg-surface rounded-[16px] border border-line shadow-sm p-5">
-              <h3 className="text-sm font-bold text-ink mb-3">Perlu perhatian</h3>
-              <ul className="space-y-2.5">
-                {attentionItems.map((item) => {
-                  const Icon = item.icon
-                  return (
-                    <li key={item.key}>
-                      <Link
-                        to={item.to}
-                        className="flex items-center justify-between gap-2 p-2.5 -mx-1 rounded-[12px] hover:bg-frame-bg transition-colors"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <Icon className="w-4 h-4 text-muted shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                          <span className="text-xs font-medium text-ink truncate">
-                            {item.label}
+          {/* Perlu perhatian */}
+          <section className="bg-surface rounded-[16px] border border-line shadow-sm p-5">
+            <h3 className="text-sm font-bold text-ink mb-3">Perlu perhatian</h3>
+            {attentionItems.length > 0 ? (
+              <div className="space-y-2.5">
+                <ul className="space-y-2.5">
+                  {attentionItems.map((item) => {
+                    const Icon = item.icon
+                    return (
+                      <li key={item.key}>
+                        <Link
+                          to={item.to}
+                          className="flex items-center justify-between gap-2 p-2.5 -mx-1 rounded-[12px] hover:bg-frame-bg transition-colors"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Icon className="w-4 h-4 text-muted shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                            <span className="text-xs font-medium text-ink truncate">
+                              {item.label}
+                            </span>
+                          </div>
+                          <span className="inline-flex items-center gap-1 shrink-0">
+                            <StatusPill
+                              label={`${item.count}`}
+                              variant={item.pillVariant}
+                              icon={Icon}
+                            />
+                            <ChevronRight className="w-3.5 h-3.5 text-muted" aria-hidden="true" />
                           </span>
-                        </div>
-                        <StatusPill
-                          label={`${item.count}`}
-                          variant={item.pillVariant}
-                          icon={Icon}
-                        />
-                      </Link>
-                    </li>
-                  )
-                })}
-              </ul>
-            </section>
-          )}
+                        </Link>
+                      </li>
+                    )
+                  })}
+                </ul>
+                {attentionLoadErrors.length > 0 && (
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-line/60 text-[11px] text-bad-text">
+                    <span className="inline-flex items-center gap-1.5 min-w-0">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span className="truncate">
+                        Gagal memuat {attentionLoadErrors.join(' dan ')}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void loadSummary(date, true)}
+                      className="font-semibold underline underline-offset-2 shrink-0 cursor-pointer"
+                    >
+                      Coba lagi
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : attentionLoadErrors.length > 0 ? (
+              <div className="rounded-[12px] bg-bad-soft/70 border border-bad/20 px-3 py-2.5 flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2 min-w-0 text-bad-text">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} aria-hidden="true" />
+                  <p className="text-xs font-medium leading-snug">
+                    Gagal memuat data perhatian ({attentionLoadErrors.join(' & ')}).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadSummary(date, true)}
+                  className="text-[11px] font-semibold text-bad-text underline underline-offset-2 shrink-0 cursor-pointer"
+                >
+                  Coba lagi
+                </button>
+              </div>
+            ) : attentionStillLoading ? (
+              <div className="flex items-center gap-2 text-xs text-muted py-1">
+                <Loader2 className="w-4 h-4 animate-spin text-accent shrink-0" aria-hidden="true" />
+                <span>Memuat status operasional...</span>
+              </div>
+            ) : attentionAllLoadedOk ? (
+              <div className="rounded-[12px] bg-good-soft/70 border border-good/20 px-3 py-2.5 flex items-center gap-2 text-good-text">
+                <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span className="text-xs font-semibold">Semua aman</span>
+              </div>
+            ) : null}
+          </section>
         </div>
       </div>
 

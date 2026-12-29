@@ -34,6 +34,7 @@ import {
   ScanResult,
   TenantHistoryData,
   PayoutPending,
+  PayoutUnpaidSummary,
   PayoutHistoryResponse,
   TenantProfileData,
   NotificationItem,
@@ -505,6 +506,7 @@ export default function ScanPage() {
 
   // State pencairan (payout)
   const [payoutPending, setPayoutPending] = useState<PayoutPending | null>(null)
+  const [payoutUnpaid, setPayoutUnpaid] = useState<PayoutUnpaidSummary | null>(null)
   const [payoutLoaded, setPayoutLoaded] = useState(false)
   const [payoutError, setPayoutError] = useState<string | null>(null)
   const [payoutSubmitting, setPayoutSubmitting] = useState<'confirm' | 'dispute' | null>(null)
@@ -791,6 +793,9 @@ export default function ScanPage() {
       const res = await api.kasir.getPendingPayout()
       const pending = res.pending ?? null
       setPayoutPending(pending)
+      if (res.unpaid) {
+        setPayoutUnpaid(res.unpaid)
+      }
       setRemainingSeconds(pending ? pending.remaining_seconds : 0)
       if (pending) {
         if (pending.remaining_seconds > 0) countdownExpiredRef.current = false
@@ -2098,6 +2103,77 @@ export default function ScanPage() {
                 <span>{payoutError}</span>
               </div>
             )}
+
+            {/* Total belum dicairkan milik stan sesi ini */}
+            <Card padding="sm" className="space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-secondary">
+                    Total Belum Dicairkan
+                  </div>
+                  <div className="text-2xl font-extrabold text-ink font-mono tabular-nums mt-0.5">
+                    {payoutUnpaid
+                      ? `Rp${payoutUnpaid.totalAmount.toLocaleString('id-ID')}`
+                      : payoutLoaded
+                        ? 'Rp0'
+                        : '—'}
+                  </div>
+                  {payoutUnpaid && (
+                    <div className="text-[11px] text-ink-secondary mt-0.5 tabular-nums">
+                      {payoutUnpaid.totalCount} voucher siap dicairkan
+                      {payoutUnpaid.dates.length > 0
+                        ? ` · ${payoutUnpaid.dates.length} tanggal`
+                        : ''}
+                    </div>
+                  )}
+                </div>
+                <Badge tone={payoutUnpaid && payoutUnpaid.totalAmount > 0 ? 'amber' : 'emerald'}>
+                  {payoutUnpaid && payoutUnpaid.totalAmount > 0 ? 'Belum cair' : 'Aman'}
+                </Badge>
+              </div>
+
+              {payoutUnpaid && payoutUnpaid.pendingAmount > 0 && (
+                <div className="text-[11px] text-blue-900 bg-blue-50/70 border border-blue-100 rounded-xl px-3 py-2 tabular-nums">
+                  Tidak termasuk Rp{payoutUnpaid.pendingAmount.toLocaleString('id-ID')} ({payoutUnpaid.pendingCount} voucher) yang sedang menunggu konfirmasi.
+                </div>
+              )}
+
+              {payoutUnpaid && payoutUnpaid.dates.length > 0 ? (
+                <div className="rounded-xl border border-line overflow-hidden">
+                  <div className="bg-subtle px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-ink-secondary">
+                    Rincian Tanggal Belum Dicairkan
+                  </div>
+                  <div className="divide-y divide-slate-100">
+                    {payoutUnpaid.dates.map((d) => (
+                      <div
+                        key={d.date}
+                        className="flex items-center justify-between gap-2 px-3 py-2 text-[11px]"
+                      >
+                        <div>
+                          <div className="font-semibold text-ink">
+                            {new Intl.DateTimeFormat('id-ID', {
+                              timeZone: 'Asia/Jakarta',
+                              weekday: 'short',
+                              day: 'numeric',
+                              month: 'short',
+                              year: 'numeric',
+                            }).format(new Date(`${d.date}T12:00:00+07:00`))}
+                          </div>
+                          <div className="text-ink-muted">{d.voucher_count} voucher</div>
+                        </div>
+                        <span className="font-mono font-bold text-ink tabular-nums">
+                          Rp{d.total_amount.toLocaleString('id-ID')}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : payoutLoaded ? (
+                <div className="text-[11px] text-ink-secondary">
+                  Tidak ada tunggakan pencairan untuk stan ini.
+                </div>
+              ) : null}
+            </Card>
 
             {payoutResult && (
               <Card

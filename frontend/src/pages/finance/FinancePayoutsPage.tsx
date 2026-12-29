@@ -165,7 +165,19 @@ export default function FinancePayoutsPage() {
   const [activeTab, setActiveTab] = useState<'payouts' | 'breakdown' | 'ledger'>('payouts')
   const [data, setData] = useState<any>(null)
   const [loading, setLoading] = useState(true)
-  const [date, setDate] = useState(() => getWibDateStr())
+  const [date, setDate] = useState(() => {
+    const qDate = searchParams.get('tanggal')
+    if (qDate && /^\d{4}-\d{2}-\d{2}$/.test(qDate)) {
+      const parsed = new Date(`${qDate}T12:00:00+07:00`)
+      if (
+        !Number.isNaN(parsed.getTime()) &&
+        new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(parsed) === qDate
+      ) {
+        return qDate
+      }
+    }
+    return getWibDateStr()
+  })
   const [claimingId, setClaimingId] = useState<number | null>(null)
   const [downloadingId, setDownloadingId] = useState<number | null>(null)
   const [verifyingBankId, setVerifyingBankId] = useState<number | null>(null)
@@ -354,7 +366,7 @@ export default function FinancePayoutsPage() {
     }
   }
 
-  const selectTenant = (tenantId: number, animate = false) => {
+  const selectTenant = (tenantId: number, animate = false, targetDate?: string) => {
     const apply = () => {
       setSelectedTenantId(tenantId)
       setDetail(null)
@@ -366,7 +378,7 @@ export default function FinancePayoutsPage() {
     } else {
       apply()
     }
-    void loadDetail(tenantId, date, { resetSelection: true })
+    void loadDetail(tenantId, targetDate || date, { resetSelection: true })
   }
 
   const closeDetail = () => {
@@ -379,9 +391,21 @@ export default function FinancePayoutsPage() {
   }
 
   useEffect(() => {
+    const qDate = searchParams.get('tanggal')
+    let resolvedDate: string | undefined
+    if (qDate && /^\d{4}-\d{2}-\d{2}$/.test(qDate)) {
+      const parsed = new Date(`${qDate}T12:00:00+07:00`)
+      if (
+        !Number.isNaN(parsed.getTime()) &&
+        new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(parsed) === qDate
+      ) {
+        resolvedDate = qDate
+        setDate(qDate)
+      }
+    }
     const qTenant = Number(searchParams.get('tenant'))
     if (qTenant > 0 && !Number.isNaN(qTenant)) {
-      selectTenant(qTenant)
+      selectTenant(qTenant, false, resolvedDate)
     }
   }, [searchParams])
 

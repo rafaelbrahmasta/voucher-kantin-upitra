@@ -116,6 +116,22 @@ export interface AdminDashboardStats {
   }>
 }
 
+export interface FinanceUnpaidItem {
+  tenantId: number
+  tenantName: string
+  date: string
+  count: number
+  amount: number
+}
+
+export interface FinanceUnpaidAllDates {
+  totalAmount: number
+  totalCount: number
+  pendingAmount: number
+  pendingCount: number
+  items: FinanceUnpaidItem[]
+}
+
 export interface FinanceDashboardStats {
   date: string
   payouts7d: Array<{
@@ -139,6 +155,7 @@ export interface FinanceDashboardStats {
     status: 'transferred' | 'confirmed' | 'pending' | 'unpaid' | 'disputed' | 'cancelled' | string
     total: number
   }>
+  unpaidAllDates?: FinanceUnpaidAllDates
 }
 
 export interface PortalAccount {
@@ -650,8 +667,23 @@ export interface PayoutPending {
   dates?: Array<{ date: string; voucher_count: number; total_amount: number; status?: string }>
 }
 
+export interface PayoutUnpaidDate {
+  date: string
+  voucher_count: number
+  total_amount: number
+}
+
+export interface PayoutUnpaidSummary {
+  totalAmount: number
+  totalCount: number
+  pendingAmount: number
+  pendingCount: number
+  dates: PayoutUnpaidDate[]
+}
+
 export interface PayoutPendingResponse {
   pending: PayoutPending | null
+  unpaid?: PayoutUnpaidSummary
 }
 
 export interface PayoutConfirmResult {

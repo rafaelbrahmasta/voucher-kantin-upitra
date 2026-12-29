@@ -31,6 +31,16 @@ const formatRupiah = (val: number) =>
     maximumFractionDigits: 0,
   }).format(val || 0)
 
+const formatDateShort = (dateStr: string) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr
+  return new Intl.DateTimeFormat('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  }).format(new Date(`${dateStr}T12:00:00+07:00`))
+}
+
 function payoutPill(status: string): {
   label: string
   variant: StatusPillVariant
@@ -160,6 +170,10 @@ export default function FinanceDashboard() {
 
   const recentRows = stats?.recentPayouts || []
   const payouts7d = stats?.payouts7d || []
+  const unpaidAllDates = stats?.unpaidAllDates
+  const unpaidItems = unpaidAllDates?.items || []
+  const selectedDateLabel = formatDateShort(date)
+  const deltaPeriodLabel = '7 hari kalender vs 7 hari sebelumnya'
 
   // Donut 1: Status tagihan (hijau untuk Lunas)
   const statusDonutData = [
@@ -245,50 +259,145 @@ export default function FinanceDashboard() {
         </div>
       )}
 
-      {/* Baris 1: 4 Kartu KPI */}
+      {/* Baris 1: 4 Kartu KPI Harian */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <KpiCard
-          label="Uang keluar hari ini"
+          label={`Uang keluar (${selectedDateLabel})`}
           value={formatRupiah(paidAmount)}
           icon={Wallet}
           iconClassName="bg-accent-soft text-accent"
           changePercent={stats?.deltas.outToday ?? undefined}
-          comparisonText="7 hari terakhir"
-          to="/finance/pencairan"
+          comparisonText={deltaPeriodLabel}
+          to={`/finance/pencairan?tanggal=${encodeURIComponent(date)}`}
         />
 
         <KpiCard
-          label="Menunggu konfirmasi"
+          label={`Menunggu konfirmasi (${selectedDateLabel})`}
           value={formatRupiah(pendingAmount)}
           icon={Clock}
           iconClassName="bg-cyan-soft text-cyan-text"
           changePercent={stats?.deltas.pendingConfirm ?? undefined}
-          comparisonText="7 hari terakhir"
+          comparisonText={deltaPeriodLabel}
           invertChangeColor
-          to="/finance/pencairan"
+          to={`/finance/pencairan?tanggal=${encodeURIComponent(date)}`}
         />
 
         <KpiCard
-          label="Belum diambil"
+          label={`Belum diambil (${selectedDateLabel})`}
           value={formatRupiah(unclaimedAmount)}
           icon={HandCoins}
           iconClassName="bg-accent-soft text-accent"
           changePercent={stats?.deltas.unclaimed ?? undefined}
-          comparisonText="7 hari terakhir"
+          comparisonText={deltaPeriodLabel}
           invertChangeColor
-          to="/finance/pencairan"
+          to={`/finance/pencairan?tanggal=${encodeURIComponent(date)}`}
         />
 
         <KpiCard
-          label="Voucher terpakai hari ini"
+          label={`Voucher terpakai (${selectedDateLabel})`}
           value={usedCountToday.toLocaleString('id-ID')}
           unit="lembar"
           icon={Ticket}
           iconClassName="bg-good-soft text-good-text"
           changePercent={stats?.deltas.usedToday ?? undefined}
-          comparisonText="7 hari terakhir"
+          comparisonText={deltaPeriodLabel}
           to="/finance/transaksi"
         />
+      </div>
+
+      {/* Baris 1b: Total belum dicairkan lintas semua tanggal + daftar per stan & tanggal */}
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-start">
+        <KpiCard
+          label="Total belum dicairkan (semua tanggal)"
+          value={
+            unpaidAllDates
+              ? formatRupiah(unpaidAllDates.totalAmount)
+              : loading
+                ? 'Memuat...'
+                : '—'
+          }
+          icon={AlertTriangle}
+          iconClassName="bg-warn-soft text-warn-text"
+          comparisonNode={
+            unpaidAllDates ? (
+              <div className="space-y-0.5 text-[11px] text-muted tabular-nums">
+                <div>
+                  {unpaidAllDates.totalCount.toLocaleString('id-ID')} voucher siap dicairkan dari{' '}
+                  {unpaidItems.length.toLocaleString('id-ID')} baris stan/tanggal
+                </div>
+                {unpaidAllDates.pendingAmount > 0 && (
+                  <div className="text-cyan-text font-medium">
+                    Di luar {formatRupiah(unpaidAllDates.pendingAmount)} ({unpaidAllDates.pendingCount.toLocaleString('id-ID')} voucher) menunggu konfirmasi
+                  </div>
+                )}
+              </div>
+            ) : (
+              <span className="text-[11px] text-muted">
+                Termasuk seluruh tanggal yang belum diklaim atau dilepas dari sanggahan/batal
+              </span>
+            )
+          }
+          to={
+            unpaidItems.length > 0
+              ? `/finance/pencairan?tanggal=${encodeURIComponent(unpaidItems[0].date)}&tenant=${unpaidItems[0].tenantId}`
+              : '/finance/pencairan'
+          }
+        />
+
+        <section className="xl:col-span-2 bg-surface rounded-[16px] border border-line shadow-sm overflow-hidden">
+          <div className="px-5 py-3.5 flex items-center justify-between gap-2 border-b border-line/70 flex-wrap">
+            <div>
+              <h3 className="text-sm font-bold text-ink">Rincian belum dicairkan (per stan & tanggal)</h3>
+              <p className="text-[11px] text-muted mt-0.5">
+                Diurutkan dari tanggal terlama. Klik baris untuk membuka rekap pencairan tanggal tersebut.
+              </p>
+            </div>
+            {unpaidAllDates && (
+              <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-warn-soft text-warn-text tabular-nums shrink-0">
+                {unpaidItems.length} baris
+              </span>
+            )}
+          </div>
+
+          {!unpaidAllDates ? (
+            <div className="px-5 py-6 text-xs text-muted text-center">
+              {loading ? 'Memuat daftar tunggakan pencairan...' : 'Data tunggakan belum tersedia.'}
+            </div>
+          ) : unpaidItems.length === 0 ? (
+            <div className="px-5 py-6 text-xs text-good-text font-semibold flex items-center justify-center gap-2 bg-good-soft/40">
+              <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              <span>Seluruh voucher sudah dicairkan atau sedang menunggu konfirmasi.</span>
+            </div>
+          ) : (
+            <div className="max-h-60 overflow-y-auto divide-y divide-line/60">
+              {unpaidItems.map((item) => (
+                <Link
+                  key={`${item.tenantId}-${item.date}`}
+                  to={`/finance/pencairan?tanggal=${encodeURIComponent(item.date)}&tenant=${item.tenantId}`}
+                  className="px-5 py-2.5 flex items-center justify-between gap-3 hover:bg-accent-soft/40 transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="text-xs font-mono font-semibold text-muted whitespace-nowrap shrink-0">
+                      {formatDateShort(item.date)}
+                    </span>
+                    <span className="text-sm font-semibold text-ink truncate">
+                      {item.tenantName}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 shrink-0 tabular-nums">
+                    <span className="text-[11px] text-muted hidden sm:inline">
+                      {item.count.toLocaleString('id-ID')} voucher
+                    </span>
+                    <span className="text-sm font-bold text-ink">
+                      {formatRupiah(item.amount)}
+                    </span>
+                    <ChevronRight className="w-4 h-4 text-muted" aria-hidden="true" />
+                  </div>
+                </Link>
+              ))}
+            </div>
+          )}
+        </section>
       </div>
 
       {/* Baris 2: Kiri Lebar (GroupedBarChart) + Kanan (Tagihan terbesar) */}

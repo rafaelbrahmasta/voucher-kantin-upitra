@@ -116,7 +116,12 @@ export function AppShell({
     }
   }, [mobileOpen])
 
-  const renderNavLink = (item: AppShellNavItem, iconOnly: boolean, onNavigate?: () => void) => {
+  const renderNavLink = (
+    item: AppShellNavItem,
+    iconOnly: boolean,
+    onNavigate?: () => void,
+    compact = false
+  ) => {
     const Icon = item.icon
     const hasBadge = item.badge !== undefined && item.badge !== ''
     const hasSecondaryBadge =
@@ -129,8 +134,16 @@ export function AppShell({
         title={iconOnly ? item.label : undefined}
         onClick={onNavigate}
         className={({ isActive }) =>
-          `group relative flex items-center gap-3 rounded-[12px] text-sm transition-colors duration-150 portal-focus ${
-            iconOnly ? 'justify-center px-0 py-2.5' : 'px-3.5 py-2.5'
+          `group relative flex items-center rounded-[12px] transition-colors duration-150 portal-focus ${
+            compact ? 'gap-2.5 text-[13px]' : 'gap-3 text-sm'
+          } ${
+            iconOnly
+              ? compact
+                ? 'justify-center px-0 py-2'
+                : 'justify-center px-0 py-2.5'
+              : compact
+                ? 'px-3 py-1.5 min-h-[34px]'
+                : 'px-3.5 py-2.5'
           } ${
             isActive
               ? 'bg-accent-soft text-accent-text font-semibold'
@@ -142,7 +155,7 @@ export function AppShell({
           <>
             <span className="relative inline-flex shrink-0">
               <Icon
-                className={`w-[18px] h-[18px] ${
+                className={`${compact ? 'w-[17px] h-[17px]' : 'w-[18px] h-[18px]'} ${
                   isActive ? 'text-accent' : 'text-muted group-hover:text-ink'
                 }`}
                 strokeWidth={1.75}
@@ -204,20 +217,29 @@ export function AppShell({
     )
   }
 
-  const renderNavGroups = (iconOnly: boolean, onNavigate?: () => void) => (
-    <div className="space-y-4">
+  const renderNavGroups = (iconOnly: boolean, onNavigate?: () => void, compact = false) => (
+    <div className={compact ? 'space-y-2.5' : 'space-y-4'}>
       {navGroups.map((group) => (
-        <div key={group.id} className="space-y-1">
+        <div key={group.id} className={compact ? 'space-y-0.5' : 'space-y-1'}>
           {group.title &&
             (iconOnly ? (
-              <div className="mx-2 my-2 border-t border-line/70" aria-hidden="true" />
+              <div
+                className={`mx-2 border-t border-line/70 ${compact ? 'my-1.5' : 'my-2'}`}
+                aria-hidden="true"
+              />
             ) : (
-              <div className="px-3.5 pt-1 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted">
+              <div
+                className={`font-semibold uppercase tracking-wider text-muted ${
+                  compact
+                    ? 'px-3 pt-0.5 pb-1 text-[10px]'
+                    : 'px-3.5 pt-1 pb-1.5 text-[11px]'
+                }`}
+              >
                 {group.title}
               </div>
             ))}
-          <div className="space-y-1">
-            {group.items.map((item) => renderNavLink(item, iconOnly, onNavigate))}
+          <div className={compact ? 'space-y-0.5' : 'space-y-1'}>
+            {group.items.map((item) => renderNavLink(item, iconOnly, onNavigate, compact))}
           </div>
         </div>
       ))}
@@ -253,7 +275,7 @@ export function AppShell({
             }`}
             aria-label="Sidebar navigasi"
           >
-            <div className="h-[72px] shrink-0 border-b border-line/70 flex items-center justify-center px-3">
+            <div className="h-[64px] shrink-0 border-b border-line/70 flex items-center justify-center px-3">
               {!collapsed ? (
                 <div className="flex w-full items-center justify-between gap-2">
                   {brandBlock}
@@ -284,19 +306,19 @@ export function AppShell({
 
             <nav
               aria-label="Navigasi utama"
-              className={`flex-1 overflow-y-auto py-3 ${collapsed ? 'px-2' : 'px-3'}`}
+              className={`flex-1 overflow-y-auto py-2 ${collapsed ? 'px-2' : 'px-3'}`}
             >
-              {renderNavGroups(collapsed)}
+              {renderNavGroups(collapsed, undefined, true)}
             </nav>
 
             {!collapsed && sidebarFooter && (
-              <div className="shrink-0 border-t border-line/70 p-3">{sidebarFooter}</div>
+              <div className="shrink-0 border-t border-line/70 p-2.5">{sidebarFooter}</div>
             )}
           </aside>
 
           {/* Kolom konten: header tetap + area konten scroll */}
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-            <header className="h-[72px] shrink-0 bg-surface border-b border-line px-3 sm:px-6 flex items-center justify-between gap-3">
+            <header className="h-[72px] lg:h-[64px] shrink-0 bg-surface border-b border-line px-3 sm:px-6 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 min-w-0">
                 <button
                   type="button"

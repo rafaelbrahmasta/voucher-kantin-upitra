@@ -11,6 +11,7 @@ export interface KpiCardProps {
   iconClassName?: string
   changePercent?: number
   comparisonText?: string
+  comparisonNode?: React.ReactNode
   badgeNode?: React.ReactNode
   invertChangeColor?: boolean
   to?: string
@@ -28,6 +29,7 @@ export function KpiCard({
   iconClassName = 'bg-accent-soft text-accent-icon',
   changePercent,
   comparisonText,
+  comparisonNode,
   badgeNode,
   invertChangeColor = false,
   to,
@@ -58,9 +60,11 @@ export function KpiCard({
           {badgeNode}
         </div>
 
-        {(changePercent !== undefined || comparisonText) && (
+        {(comparisonNode !== undefined || changePercent !== undefined || comparisonText) && (
           <div className="mt-2.5 flex items-center gap-1.5 flex-wrap">
-            {changePercent !== undefined ? (
+            {comparisonNode !== undefined ? (
+              comparisonNode
+            ) : changePercent !== undefined ? (
               <ChangeBadge
                 percent={changePercent}
                 comparison={comparisonText}

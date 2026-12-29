@@ -227,6 +227,111 @@ pub async fn load_arrears_rows(
         .collect())
 }
 
+/// Baris tunggakan (belum dicairkan) untuk semua tanggal tanpa batas 31 hari.
+#[derive(Debug, Clone)]
+pub struct UnpaidRow {
+    pub tenant_id: i64,
+    pub tenant_name: String,
+    pub business_date: chrono::NaiveDate,
+    pub count: i64,
+    pub amount: i64,
+}
+
+/// Ringkasan tunggakan lintas tanggal beserta total payout `pending` (terpisah, tidak dihitung dua kali).
+#[derive(Debug, Clone)]
+pub struct UnpaidSummary {
+    pub total_amount: i64,
+    pub total_count: i64,
+    pub pending_amount: i64,
+    pub pending_count: i64,
+    pub items: Vec<UnpaidRow>,
+}
+
+/// Ambil seluruh voucher `used` yang belum dicairkan lintas semua tanggal (termasuk hari ini
+/// dan lebih dari 31 hari lalu, tanpa memfilter `tenants.is_active`), disamakan dengan definisi
+/// `ready_amount` pada `handle_finance_tenant_breakdown`:
+/// - `s.id IS NULL`, atau
+/// - `s.status = 'ready' AND s.payout_id IS NULL` (termasuk payout disputed/cancelled yang dilepas).
+/// Payout `pending` tidak ikut ke `total_amount`/`items`, tetapi dikembalikan terpisah
+/// di `pending_amount`/`pending_count` agar tidak dihitung dua kali.
+pub async fn load_all_unpaid_summary(
+    pool: &sqlx::PgPool,
+    tenant_id: Option<i64>,
+) -> Result<UnpaidSummary, sqlx::Error> {
+    use sqlx::Row;
+
+    let unpaid_sql = r#"
+        SELECT v.used_by_tenant_id AS tenant_id,
+               t.name AS tenant_name,
+               v.voucher_date AS business_date,
+               COUNT(*)::bigint AS count,
+               COALESCE(SUM(v.amount), 0)::bigint AS amount
+        FROM vouchers v
+        JOIN tenants t ON t.id = v.used_by_tenant_id
+        LEFT JOIN settlements s
+            ON s.id = v.settlement_id
+            OR (v.settlement_id IS NULL AND s.tenant_id = v.used_by_tenant_id AND s.business_date = v.voucher_date)
+        WHERE v.status = 'used'
+          AND v.used_by_tenant_id IS NOT NULL
+          AND ($1::bigint IS NULL OR v.used_by_tenant_id = $1)
+          AND (
+              s.id IS NULL
+              OR (s.status = 'ready'::settlement_status AND s.payout_id IS NULL)
+          )
+        GROUP BY v.used_by_tenant_id, t.name, v.voucher_date
+        ORDER BY v.voucher_date ASC, t.name ASC, v.used_by_tenant_id ASC
+    "#;
+
+    let rows = sqlx::query(unpaid_sql)
+        .bind(tenant_id)
+        .fetch_all(pool)
+        .await?;
+
+    let mut total_amount: i64 = 0;
+    let mut total_count: i64 = 0;
+    let mut items = Vec::with_capacity(rows.len());
+    for r in rows {
+        let count: i64 = r.get("count");
+        let amount: i64 = r.get("amount");
+        total_count += count;
+        total_amount += amount;
+        items.push(UnpaidRow {
+            tenant_id: r.get("tenant_id"),
+            tenant_name: r.get("tenant_name"),
+            business_date: r.get("business_date"),
+            count,
+            amount,
+        });
+    }
+
+    let pending_sql = r#"
+        SELECT COUNT(*)::bigint AS pending_count,
+               COALESCE(SUM(v.amount), 0)::bigint AS pending_amount
+        FROM vouchers v
+        JOIN settlements s
+            ON s.id = v.settlement_id
+            OR (v.settlement_id IS NULL AND s.tenant_id = v.used_by_tenant_id AND s.business_date = v.voucher_date)
+        JOIN payouts p ON p.id = s.payout_id
+        WHERE v.status = 'used'
+          AND v.used_by_tenant_id IS NOT NULL
+          AND ($1::bigint IS NULL OR v.used_by_tenant_id = $1)
+          AND p.status = 'pending'::payout_status
+    "#;
+
+    let pending_row = sqlx::query(pending_sql)
+        .bind(tenant_id)
+        .fetch_one(pool)
+        .await?;
+
+    Ok(UnpaidSummary {
+        total_amount,
+        total_count,
+        pending_amount: pending_row.get("pending_amount"),
+        pending_count: pending_row.get("pending_count"),
+        items,
+    })
+}
+
 pub async fn handle_finance_payouts(
     State(state): State<Arc<AppState>>,
     Query(query): Query<DateQuery>,
@@ -2004,6 +2109,28 @@ pub async fn handle_payout_pending(
     .await
     .map_err(internal_error)?;
 
+    let unpaid = load_all_unpaid_summary(&state.pool, Some(tenant_id))
+        .await
+        .map_err(internal_error)?;
+    let unpaid_dates: Vec<serde_json::Value> = unpaid
+        .items
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "date": item.business_date.format("%Y-%m-%d").to_string(),
+                "voucher_count": item.count,
+                "total_amount": item.amount,
+            })
+        })
+        .collect();
+    let unpaid_json = serde_json::json!({
+        "totalAmount": unpaid.total_amount,
+        "totalCount": unpaid.total_count,
+        "pendingAmount": unpaid.pending_amount,
+        "pendingCount": unpaid.pending_count,
+        "dates": unpaid_dates,
+    });
+
     match row {
         Some((id, receipt_no, amount, created_at, remaining_seconds)) => {
             use sqlx::Row;
@@ -2038,10 +2165,14 @@ pub async fn handle_payout_pending(
                     "created_at": created_at,
                     "remaining_seconds": remaining_seconds,
                     "dates": dates,
-                }
+                },
+                "unpaid": unpaid_json,
             })))
         }
-        None => Ok(Json(serde_json::json!({ "pending": null }))),
+        None => Ok(Json(serde_json::json!({
+            "pending": null,
+            "unpaid": unpaid_json,
+        }))),
     }
 }
 
@@ -3880,6 +4011,29 @@ pub async fn handle_finance_dashboard_stats(
         })
         .collect();
 
+    let unpaid_summary = load_all_unpaid_summary(&state.pool, None)
+        .await
+        .map_err(internal_error)?;
+    let unpaid_all_dates = serde_json::json!({
+        "totalAmount": unpaid_summary.total_amount,
+        "totalCount": unpaid_summary.total_count,
+        "pendingAmount": unpaid_summary.pending_amount,
+        "pendingCount": unpaid_summary.pending_count,
+        "items": unpaid_summary
+            .items
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "tenantId": item.tenant_id,
+                    "tenantName": item.tenant_name,
+                    "date": item.business_date.format("%Y-%m-%d").to_string(),
+                    "count": item.count,
+                    "amount": item.amount,
+                })
+            })
+            .collect::<Vec<_>>(),
+    });
+
     Ok(Json(serde_json::json!({
         "date": target_date.format("%Y-%m-%d").to_string(),
         "payouts7d": payouts_7d,
@@ -3890,6 +4044,7 @@ pub async fn handle_finance_dashboard_stats(
             "usedToday": fin_pct_change(v_delta_row.get("used_curr"), v_delta_row.get("used_prev")),
         },
         "recentPayouts": recent_payouts,
+        "unpaidAllDates": unpaid_all_dates,
     })))
 }
 

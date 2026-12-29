@@ -418,15 +418,17 @@ export default function AdminLayout() {
 
   const sidebarFooter = (
     <div
-      className="rounded-[16px] p-4 text-white shadow-sm"
+      className="rounded-[14px] p-3 text-white shadow-sm"
       style={{ background: 'linear-gradient(145deg, var(--accent) 0%, var(--accent-hover) 100%)' }}
     >
-      <div className="text-[11px] font-medium text-white/85">Penerbitan hari ini</div>
-      <div className="mt-1 flex items-baseline gap-1.5 tabular-nums">
-        <span className="text-2xl font-bold leading-none">{todayIssued}</span>
-        <span className="text-xs text-white/85">terbit</span>
+      <div className="flex items-baseline justify-between gap-2">
+        <div className="text-[11px] font-medium text-white/85 truncate">Penerbitan hari ini</div>
+        <div className="flex items-baseline gap-1 tabular-nums shrink-0">
+          <span className="text-xl font-bold leading-none">{todayIssued}</span>
+          <span className="text-[11px] text-white/85">terbit</span>
+        </div>
       </div>
-      <div className="mt-1.5 text-[11px] text-white/85 tabular-nums">
+      <div className="mt-1 text-[11px] text-white/85 tabular-nums truncate">
         {todayIssued > 0
           ? `${todayUsed} dari ${todayIssued} voucher terpakai`
           : 'Jadwal otomatis pukul 10:00 WIB'}
@@ -434,7 +436,7 @@ export default function AdminLayout() {
       <button
         type="button"
         onClick={handleSidebarIssueClick}
-        className="mt-3 w-full min-h-[38px] px-3 py-2 rounded-[10px] bg-surface hover:bg-accent-soft text-accent-text text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer portal-focus"
+        className="mt-2 w-full min-h-[34px] px-3 py-1.5 rounded-[10px] bg-surface hover:bg-accent-soft text-accent-text text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer portal-focus"
       >
         <Send className="w-3.5 h-3.5" strokeWidth={2} aria-hidden="true" />
         <span>Terbitkan voucher</span>

@@ -295,7 +295,7 @@ export function RevenueSummaryCard({
       {/* C. Total Pendapatan Besar */}
       <div className="text-center py-2">
         <div className="text-[11px] font-medium text-gray-500">
-          Total Pendapatan yang Diterima
+          Nilai voucher ditukar
         </div>
         <div className="text-3xl font-extrabold text-gray-900 font-mono tabular-nums tracking-tight mt-1">
           Rp{summary.total.toLocaleString('id-ID')}
