@@ -15112,3 +15112,1029 @@ async fn test_unpaid_summary_tenant_isolation_and_matches_breakdown_per_date(
         .await;
     Ok(())
 }
+
+async fn role_sep_test_state(
+    pool: &PgPool,
+    cfg: &Config,
+) -> Arc<voucher_kantin_backend::AppState> {
+    use voucher_kantin_backend::rate_limit::RateLimiter;
+    use voucher_kantin_backend::AppState;
+
+    Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg.clone(),
+        rate_limiter_code: RateLimiter::new(8, 60),
+        rate_limiter_short_code: RateLimiter::new(10, 60),
+        rate_limiter_pair: RateLimiter::new(8, 60),
+        rate_limiter_login: RateLimiter::new(5, 60),
+    })
+}
+
+fn role_sep_session_token(cfg: &Config, user_id: i64, role: &str, name: &str) -> String {
+    crypto::encode_admin_session(
+        &cfg.qr_key,
+        &crypto::AdminSession {
+            user_id,
+            role: role.to_string(),
+            display_name: name.to_string(),
+            session_version: 1,
+        },
+        Utc::now().timestamp() + 900,
+    )
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_verify_bank_rejects_admin_and_allows_finance_with_audit(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::body::Body;
+    use axum::extract::{Path, State};
+    use axum::http::{header, Method, Request, StatusCode};
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::post;
+    use axum::Router;
+    use axum_extra::extract::cookie::{Cookie, CookieJar};
+    use tower::ServiceExt;
+    use voucher_kantin_backend::routes::{auth, finance};
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin Bank Ver', true) RETURNING id",
+    )
+    .bind(format!("adm_vbank_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let fin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Finance Bank Ver', true) RETURNING id",
+    )
+    .bind(format!("fin_vbank_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active, bank_change_pending) VALUES ($1, 'Stan V', 'Pemilik V', 'BNI', '99887766', true, true) RETURNING id",
+    )
+    .bind(format!("Stan Verify {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let state = role_sep_test_state(&pool, &cfg).await;
+    let app = Router::new()
+        .route(
+            "/api/finance/tenants/:id/verify-bank",
+            post(finance::handle_finance_verify_bank),
+        )
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::strict_finance_auth_middleware,
+        ))
+        .with_state(state.clone());
+
+    let tok_adm = role_sep_session_token(&cfg, admin_id, "admin", "Admin Bank Ver");
+    let tok_fin = role_sep_session_token(&cfg, fin_id, "finance", "Finance Bank Ver");
+
+    // 1. Tanpa sesi -> 401
+    let r_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/finance/tenants/{}/verify-bank", tenant_id))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Admin melalui middleware -> 403
+    let r_adm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/finance/tenants/{}/verify-bank", tenant_id))
+                .header(header::COOKIE, format!("admin_sess={}", tok_adm))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(r_adm.status(), StatusCode::FORBIDDEN);
+
+    // 3. Admin memanggil handler langsung (defense-in-depth) -> 403
+    let direct_jar = CookieJar::new().add(Cookie::new("admin_sess", tok_adm));
+    let direct_res = finance::handle_finance_verify_bank(
+        State(state),
+        direct_jar,
+        axum::http::HeaderMap::new(),
+        None,
+        Path(tenant_id),
+    )
+    .await;
+    assert_eq!(direct_res.unwrap_err().0, StatusCode::FORBIDDEN);
+
+    let still_pending: bool =
+        sqlx::query_scalar("SELECT bank_change_pending FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(still_pending);
+
+    // 4. Finance berhasil -> 200, status berubah, audit tercatat
+    let r_fin = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/finance/tenants/{}/verify-bank", tenant_id))
+                .header(header::COOKIE, format!("finance_sess={}", tok_fin))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(r_fin.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(r_fin.into_body(), usize::MAX).await?)?;
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["tenantId"], tenant_id);
+    assert_eq!(body["verified"], true);
+
+    let pending_after: bool =
+        sqlx::query_scalar("SELECT bank_change_pending FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(!pending_after);
+
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE user_id = $1 AND action = 'TENANT_BANK_VERIFIED' AND (detail->>'tenant_id')::bigint = $2",
+    )
+    .bind(fin_id)
+    .bind(tenant_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audit_count, 1);
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id IN ($1, $2)")
+        .bind(admin_id)
+        .bind(fin_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(admin_id)
+        .bind(fin_id)
+        .execute(&pool)
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_reject_bank_rejects_admin_and_allows_finance_with_audit(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::body::Body;
+    use axum::extract::{Path, State};
+    use axum::http::{header, Method, Request, StatusCode};
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::post;
+    use axum::Router;
+    use axum_extra::extract::cookie::{Cookie, CookieJar};
+    use tower::ServiceExt;
+    use voucher_kantin_backend::routes::{auth, finance};
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin Bank Rej', true) RETURNING id",
+    )
+    .bind(format!("adm_rbank_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let fin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Finance Bank Rej', true) RETURNING id",
+    )
+    .bind(format!("fin_rbank_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active, bank_change_pending) VALUES ($1, 'Stan R', 'Pemilik R', 'BRI', '11220099', true, true) RETURNING id",
+    )
+    .bind(format!("Stan Reject {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let state = role_sep_test_state(&pool, &cfg).await;
+    let app = Router::new()
+        .route(
+            "/api/finance/tenants/:id/reject-bank",
+            post(finance::handle_finance_reject_bank),
+        )
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::strict_finance_auth_middleware,
+        ))
+        .with_state(state.clone());
+
+    let tok_adm = role_sep_session_token(&cfg, admin_id, "admin", "Admin Bank Rej");
+    let tok_fin = role_sep_session_token(&cfg, fin_id, "finance", "Finance Bank Rej");
+
+    // 1. Tanpa sesi -> 401
+    let r_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/finance/tenants/{}/reject-bank", tenant_id))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Admin melalui middleware -> 403
+    let r_adm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/finance/tenants/{}/reject-bank", tenant_id))
+                .header(header::COOKIE, format!("admin_sess={}", tok_adm))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(r_adm.status(), StatusCode::FORBIDDEN);
+
+    // 3. Admin memanggil handler langsung -> 403
+    let direct_jar = CookieJar::new().add(Cookie::new("admin_sess", tok_adm));
+    let direct_res = finance::handle_finance_reject_bank(
+        State(state),
+        direct_jar,
+        axum::http::HeaderMap::new(),
+        None,
+        Path(tenant_id),
+    )
+    .await;
+    assert_eq!(direct_res.unwrap_err().0, StatusCode::FORBIDDEN);
+
+    let still_pending: bool =
+        sqlx::query_scalar("SELECT bank_change_pending FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(still_pending);
+
+    // 4. Finance berhasil -> 200, status berubah, rejected_at terisi, audit tercatat
+    let r_fin = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/finance/tenants/{}/reject-bank", tenant_id))
+                .header(header::COOKIE, format!("finance_sess={}", tok_fin))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(r_fin.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(r_fin.into_body(), usize::MAX).await?)?;
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["rejected"], true);
+
+    let (pending_after, rejected_set): (bool, bool) = sqlx::query_as(
+        "SELECT bank_change_pending, (bank_change_rejected_at IS NOT NULL) FROM tenants WHERE id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(!pending_after);
+    assert!(rejected_set);
+
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE user_id = $1 AND action = 'TENANT_BANK_REJECTED' AND (detail->>'tenant_id')::bigint = $2",
+    )
+    .bind(fin_id)
+    .bind(tenant_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audit_count, 1);
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id IN ($1, $2)")
+        .bind(admin_id)
+        .bind(fin_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(admin_id)
+        .bind(fin_id)
+        .execute(&pool)
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_verify_and_reject_bank_rollback_when_audit_log_fails(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let suffix = uid.unsigned_abs();
+    let fn_name = format!("tmp_fail_bank_audit_{}", suffix);
+    let trg_name = format!("tmp_trg_fail_bank_audit_{}", suffix);
+
+    let fin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Finance Rollback', true) RETURNING id",
+    )
+    .bind(format!("fin_rb_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let tenant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tenants (name, stall_location, owner_name, bank_name, bank_account, is_active, bank_change_pending) VALUES ($1, 'Stan RB', 'Pemilik RB', 'BCA', '55443322', true, true) RETURNING id",
+    )
+    .bind(format!("Stan Rollback {}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let create_fn_sql = format!(
+        "CREATE OR REPLACE FUNCTION {}() RETURNS trigger AS $$ BEGIN IF NEW.user_id = {} AND NEW.action IN ('TENANT_BANK_VERIFIED', 'TENANT_BANK_REJECTED') THEN RAISE EXCEPTION 'simulated audit failure'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql;",
+        fn_name, fin_id
+    );
+    let create_trg_sql = format!(
+        "CREATE TRIGGER {} BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION {}();",
+        trg_name, fn_name
+    );
+
+    let inner_res: Result<(), Box<dyn std::error::Error>> = async {
+        sqlx::query(&create_fn_sql).execute(&pool).await?;
+        sqlx::query(&create_trg_sql).execute(&pool).await?;
+
+        let verify_res = db::verify_tenant_bank_change_with_audit(
+            &pool,
+            tenant_id,
+            fin_id,
+            "Finance Rollback",
+            "127.0.0.1",
+        )
+        .await;
+        if verify_res.is_ok() {
+            return Err("verify_tenant_bank_change_with_audit harus gagal saat audit gagal".into());
+        }
+
+        let (pending_after_v, rej_after_v): (bool, bool) = sqlx::query_as(
+            "SELECT bank_change_pending, (bank_change_rejected_at IS NOT NULL) FROM tenants WHERE id = $1",
+        )
+        .bind(tenant_id)
+        .fetch_one(&pool)
+        .await?;
+        if !pending_after_v || rej_after_v {
+            return Err("Perubahan verify-bank tidak ter-rollback saat audit gagal".into());
+        }
+
+        let reject_res = db::reject_tenant_bank_change_with_audit(
+            &pool,
+            tenant_id,
+            fin_id,
+            "Finance Rollback",
+            "127.0.0.1",
+        )
+        .await;
+        if reject_res.is_ok() {
+            return Err("reject_tenant_bank_change_with_audit harus gagal saat audit gagal".into());
+        }
+
+        let (pending_after_r, rej_after_r): (bool, bool) = sqlx::query_as(
+            "SELECT bank_change_pending, (bank_change_rejected_at IS NOT NULL) FROM tenants WHERE id = $1",
+        )
+        .bind(tenant_id)
+        .fetch_one(&pool)
+        .await?;
+        if !pending_after_r || rej_after_r {
+            return Err("Perubahan reject-bank tidak ter-rollback saat audit gagal".into());
+        }
+
+        let audit_cnt: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE user_id = $1",
+        )
+        .bind(fin_id)
+        .fetch_one(&pool)
+        .await?;
+        if audit_cnt != 0 {
+            return Err(format!("Seharusnya 0 baris audit_log, ditemukan {}", audit_cnt).into());
+        }
+
+        Ok(())
+    }
+    .await;
+
+    // Bersihkan trigger & fungsi sementara secara mutlak walaupun tes gagal.
+    let drop_trg_sql = format!("DROP TRIGGER IF EXISTS {} ON audit_log;", trg_name);
+    let drop_fn_sql = format!("DROP FUNCTION IF EXISTS {}();", fn_name);
+    let _ = sqlx::query(&drop_trg_sql).execute(&pool).await;
+    let _ = sqlx::query(&drop_fn_sql).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        .bind(fin_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(fin_id)
+        .execute(&pool)
+        .await;
+
+    inner_res
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_admin_cannot_create_finance_account() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::get;
+    use axum::Router;
+    use tower::ServiceExt;
+    use voucher_kantin_backend::routes::{admin, auth};
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin NoFin', true) RETURNING id",
+    )
+    .bind(format!("adm_cf_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let target_username = format!("fin_blocked_{}", uid);
+
+    let state = role_sep_test_state(&pool, &cfg).await;
+    let app = Router::new()
+        .route(
+            "/api/admin/accounts",
+            get(admin::handle_admin_accounts_list).post(admin::handle_admin_account_create),
+        )
+        .route_layer(from_fn_with_state(state.clone(), auth::admin_auth_middleware))
+        .with_state(state);
+
+    let tok_adm = role_sep_session_token(&cfg, admin_id, "admin", "Admin NoFin");
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/accounts")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("admin_sess={}", tok_adm))
+                .body(Body::from(
+                    serde_json::json!({
+                        "username": target_username,
+                        "display_name": "Finance Blocked",
+                        "password": "PasswordKuat#123",
+                        "role": "finance",
+                        "is_active": true
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username = $1)")
+            .bind(&target_username)
+            .fetch_one(&pool)
+            .await?;
+    assert!(!exists);
+
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(admin_id)
+        .execute(&pool)
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_admin_cannot_change_role_to_finance() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::put;
+    use axum::Router;
+    use tower::ServiceExt;
+    use voucher_kantin_backend::routes::{admin, auth};
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin Actor', true) RETURNING id",
+    )
+    .bind(format!("adm_rf1_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let target_admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin Target', true) RETURNING id",
+    )
+    .bind(format!("adm_rf2_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let state = role_sep_test_state(&pool, &cfg).await;
+    let app = Router::new()
+        .route(
+            "/api/admin/accounts/:id",
+            put(admin::handle_admin_account_update).delete(admin::handle_admin_account_delete),
+        )
+        .route_layer(from_fn_with_state(state.clone(), auth::admin_auth_middleware))
+        .with_state(state);
+
+    let tok_adm = role_sep_session_token(&cfg, admin_id, "admin", "Admin Actor");
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/admin/accounts/{}", target_admin_id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("admin_sess={}", tok_adm))
+                .body(Body::from(
+                    serde_json::json!({
+                        "display_name": "Admin Escalate",
+                        "role": "finance",
+                        "is_active": true
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    let role_after: String =
+        sqlx::query_scalar("SELECT role::text FROM users WHERE id = $1")
+            .bind(target_admin_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(role_after, "admin");
+
+    let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(admin_id)
+        .bind(target_admin_id)
+        .execute(&pool)
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_admin_cannot_modify_or_reset_password_of_finance_account(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::put;
+    use axum::Router;
+    use tower::ServiceExt;
+    use voucher_kantin_backend::routes::{admin, auth};
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin Reset', true) RETURNING id",
+    )
+    .bind(format!("adm_rst_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let fin_hash = crypto::hash_password("FinanceAsli#123")?;
+    let fin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, $2, 'Finance Asli', true) RETURNING id",
+    )
+    .bind(format!("fin_rst_{}", uid))
+    .bind(&fin_hash)
+    .fetch_one(&pool)
+    .await?;
+
+    let state = role_sep_test_state(&pool, &cfg).await;
+    let app = Router::new()
+        .route(
+            "/api/admin/accounts/:id",
+            put(admin::handle_admin_account_update).delete(admin::handle_admin_account_delete),
+        )
+        .route_layer(from_fn_with_state(state.clone(), auth::admin_auth_middleware))
+        .with_state(state);
+
+    let tok_adm = role_sep_session_token(&cfg, admin_id, "admin", "Admin Reset");
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/admin/accounts/{}", fin_id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("admin_sess={}", tok_adm))
+                .body(Body::from(
+                    serde_json::json!({
+                        "display_name": "Finance Diubah Admin",
+                        "password": "PasswordAdmin#999",
+                        "is_active": true
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    let (hash_after, name_after): (String, String) =
+        sqlx::query_as("SELECT password_hash, display_name FROM users WHERE id = $1")
+            .bind(fin_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(hash_after, fin_hash);
+    assert_eq!(name_after, "Finance Asli");
+
+    // Admin juga ditolak 403 saat mencoba menonaktifkan akun finance.
+    let del_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/admin/accounts/{}", fin_id))
+                .header(header::COOKIE, format!("admin_sess={}", tok_adm))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(del_res.status(), StatusCode::FORBIDDEN);
+
+    let is_active_after: bool = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
+        .bind(fin_id)
+        .fetch_one(&pool)
+        .await?;
+    assert!(is_active_after);
+
+    let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(admin_id)
+        .bind(fin_id)
+        .execute(&pool)
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_admin_accounts_list_keeps_admin_and_finance_readonly(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::get;
+    use axum::Router;
+    use tower::ServiceExt;
+    use voucher_kantin_backend::routes::{admin, auth};
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin List', true) RETURNING id",
+    )
+    .bind(format!("adm_lst_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let fin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Finance List', true) RETURNING id",
+    )
+    .bind(format!("fin_lst_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let state = role_sep_test_state(&pool, &cfg).await;
+    let app = Router::new()
+        .route("/api/admin/accounts", get(admin::handle_admin_accounts_list))
+        .route_layer(from_fn_with_state(state.clone(), auth::admin_auth_middleware))
+        .with_state(state);
+
+    let tok_adm = role_sep_session_token(&cfg, admin_id, "admin", "Admin List");
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/admin/accounts")
+                .header(header::COOKIE, format!("admin_sess={}", tok_adm))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await?)?;
+    let ids: Vec<i64> = body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_i64())
+        .collect();
+    assert!(ids.contains(&admin_id));
+    assert!(ids.contains(&fin_id));
+
+    let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(admin_id)
+        .bind(fin_id)
+        .execute(&pool)
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_finance_can_reset_password_and_update_finance_account(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::put;
+    use axum::Router;
+    use tower::ServiceExt;
+    use voucher_kantin_backend::routes::{auth, finance};
+
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.env = "dev".to_string();
+    let uid = unique_id();
+
+    let actor_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Finance Actor', true) RETURNING id",
+    )
+    .bind(format!("fin_act_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+    let old_hash = crypto::hash_password("FinanceLama#123")?;
+    let target_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, $2, 'Finance Target', true) RETURNING id",
+    )
+    .bind(format!("fin_tgt_{}", uid))
+    .bind(&old_hash)
+    .fetch_one(&pool)
+    .await?;
+
+    let state = role_sep_test_state(&pool, &cfg).await;
+    let app = Router::new()
+        .route(
+            "/api/finance/accounts/:id",
+            put(finance::handle_finance_account_update)
+                .delete(finance::handle_finance_account_delete),
+        )
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::strict_finance_auth_middleware,
+        ))
+        .with_state(state);
+
+    let tok_fin = role_sep_session_token(&cfg, actor_id, "finance", "Finance Actor");
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/finance/accounts/{}", target_id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("finance_sess={}", tok_fin))
+                .body(Body::from(
+                    serde_json::json!({
+                        "display_name": "Finance Target Updated",
+                        "password": "FinanceBaru#456",
+                        "is_active": true
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let (new_hash, new_name): (String, String) =
+        sqlx::query_as("SELECT password_hash, display_name FROM users WHERE id = $1")
+            .bind(target_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(new_name, "Finance Target Updated");
+    assert_ne!(new_hash, old_hash);
+    assert!(crypto::verify_password("FinanceBaru#456", &new_hash));
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        .bind(actor_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(actor_id)
+        .bind(target_id)
+        .execute(&pool)
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_list_portal_accounts_handles_null_username_without_panic(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let normal_user = format!("adm_nonnull_{}", uid);
+    let normal_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('admin'::user_role, $1, 'x', 'Admin NonNull', true) RETURNING id",
+    )
+    .bind(&normal_user)
+    .fetch_one(&pool)
+    .await?;
+
+    let sso_oid = format!("00000000-0000-0000-0000-{:012x}", uid.unsigned_abs() & 0xffff_ffff_ffff);
+    let null_fin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, microsoft_oid, display_name, is_active) VALUES ('finance'::user_role, NULL, $1::uuid, 'Finance SSO Null Username', true) RETURNING id",
+    )
+    .bind(&sso_oid)
+    .fetch_one(&pool)
+    .await?;
+
+    let inner_res: Result<(), Box<dyn std::error::Error>> = async {
+        let accounts = db::list_portal_accounts(&pool, &["admin", "finance"]).await?;
+        let found_null = accounts
+            .iter()
+            .find(|a| a.id == null_fin_id)
+            .ok_or("Akun finance dengan username NULL tidak ditemukan di list_portal_accounts")?;
+        if !found_null.username.is_empty() {
+            return Err(format!(
+                "Seharusnya username kosong untuk NULL, didapat '{}'",
+                found_null.username
+            )
+            .into());
+        }
+        let found_normal = accounts
+            .iter()
+            .find(|a| a.id == normal_id)
+            .ok_or("Akun admin normal tidak ditemukan di list_portal_accounts")?;
+        if found_normal.username != normal_user {
+            return Err(format!(
+                "Username normal berubah: '{}' != '{}'",
+                found_normal.username, normal_user
+            )
+            .into());
+        }
+        let serialized = serde_json::to_value(found_null)?;
+        if !serialized["username"].is_string() || serialized["username"].as_str() != Some("") {
+            return Err("Format JSON field 'username' harus string kosong untuk nilai NULL".into());
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(normal_id)
+        .bind(null_fin_id)
+        .execute(&pool)
+        .await;
+
+    inner_res
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_update_portal_account_handles_null_username_without_panic(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let actor_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Finance Actor NullUpd', true) RETURNING id",
+    )
+    .bind(format!("fin_act_nu_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let sso_oid = format!("00000000-0000-0000-0001-{:012x}", uid.unsigned_abs() & 0xffff_ffff_ffff);
+    let target_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, microsoft_oid, display_name, is_active) VALUES ('finance'::user_role, NULL, $1::uuid, 'Finance Null Old', true) RETURNING id",
+    )
+    .bind(&sso_oid)
+    .fetch_one(&pool)
+    .await?;
+
+    let inner_res: Result<(), Box<dyn std::error::Error>> = async {
+        let updated = db::update_portal_account(
+            &pool,
+            target_id,
+            &["finance"],
+            "Finance Null New",
+            Some("finance"),
+            None,
+            Some(true),
+            actor_id,
+            Some("127.0.0.1"),
+        )
+        .await
+        .map_err(|(code, msg)| format!("update gagal ({}): {}", code, msg))?;
+
+        if updated.username != "" || updated.display_name != "Finance Null New" {
+            return Err("Hasil update akun username NULL tidak sesuai".into());
+        }
+
+        let audit_username: String = sqlx::query_scalar(
+            "SELECT detail->>'username' FROM audit_log WHERE user_id = $1 AND action = 'ACCOUNT_UPDATE' AND (detail->>'target_user_id')::bigint = $2",
+        )
+        .bind(actor_id)
+        .bind(target_id)
+        .fetch_one(&pool)
+        .await?;
+        if audit_username != "" {
+            return Err(format!(
+                "Field audit username seharusnya string kosong, didapat '{}'",
+                audit_username
+            )
+            .into());
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        .bind(actor_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(actor_id)
+        .bind(target_id)
+        .execute(&pool)
+        .await;
+
+    inner_res
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_deactivate_portal_account_handles_null_username_without_panic(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _cfg) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+
+    let actor_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, password_hash, display_name, is_active) VALUES ('finance'::user_role, $1, 'x', 'Finance Actor NullDel', true) RETURNING id",
+    )
+    .bind(format!("fin_act_nd_{}", uid))
+    .fetch_one(&pool)
+    .await?;
+
+    let sso_oid = format!("00000000-0000-0000-0002-{:012x}", uid.unsigned_abs() & 0xffff_ffff_ffff);
+    let target_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (role, username, microsoft_oid, display_name, is_active) VALUES ('finance'::user_role, NULL, $1::uuid, 'Finance Null Del', true) RETURNING id",
+    )
+    .bind(&sso_oid)
+    .fetch_one(&pool)
+    .await?;
+
+    let inner_res: Result<(), Box<dyn std::error::Error>> = async {
+        let deactivated = db::deactivate_portal_account(
+            &pool,
+            target_id,
+            &["finance"],
+            actor_id,
+            Some("127.0.0.1"),
+        )
+        .await
+        .map_err(|(code, msg)| format!("deactivate gagal ({}): {}", code, msg))?;
+
+        if deactivated.username != "" || deactivated.is_active {
+            return Err("Hasil deactivate akun username NULL tidak sesuai".into());
+        }
+
+        let audit_username: String = sqlx::query_scalar(
+            "SELECT detail->>'username' FROM audit_log WHERE user_id = $1 AND action = 'ACCOUNT_DEACTIVATE' AND (detail->>'target_user_id')::bigint = $2",
+        )
+        .bind(actor_id)
+        .bind(target_id)
+        .fetch_one(&pool)
+        .await?;
+        if audit_username != "" {
+            return Err(format!(
+                "Field audit username seharusnya string kosong, didapat '{}'",
+                audit_username
+            )
+            .into());
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        .bind(actor_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        .bind(actor_id)
+        .bind(target_id)
+        .execute(&pool)
+        .await;
+
+    inner_res
+}

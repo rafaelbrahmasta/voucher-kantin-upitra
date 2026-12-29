@@ -3344,10 +3344,18 @@ pub async fn handle_admin_account_create(
     };
 
     let role = payload.role.trim();
-    if role != "admin" && role != "finance" {
+    if role == "finance" {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Admin IT tidak memiliki izin untuk membuat akun dengan role 'finance'."
+            })),
+        ));
+    }
+    if role != "admin" {
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Role harus 'admin' atau 'finance'." })),
+            Json(serde_json::json!({ "error": "Role harus 'admin'." })),
         ));
     }
     let username = validate_portal_username(&payload.username)?;
@@ -3420,11 +3428,19 @@ pub async fn handle_admin_account_update(
         ));
     }
     let role_opt = match payload.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(r) if r == "admin" || r == "finance" => Some(r),
+        Some("admin") => Some("admin"),
+        Some("finance") => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "Admin IT tidak memiliki izin untuk menetapkan role 'finance'."
+                })),
+            ));
+        }
         Some(_) => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "Role harus 'admin' atau 'finance'." })),
+                Json(serde_json::json!({ "error": "Role harus 'admin'." })),
             ));
         }
         None => None,
@@ -3451,7 +3467,7 @@ pub async fn handle_admin_account_update(
     let account = crate::db::update_portal_account(
         &state.pool,
         id,
-        &["admin", "finance"],
+        &["admin"],
         display_name,
         role_opt,
         pw_hash.as_deref(),
@@ -3487,7 +3503,7 @@ pub async fn handle_admin_account_delete(
     let account = crate::db::deactivate_portal_account(
         &state.pool,
         id,
-        &["admin", "finance"],
+        &["admin"],
         actor_id,
         Some(&ip),
     )

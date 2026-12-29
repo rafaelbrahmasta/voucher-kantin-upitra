@@ -1474,6 +1474,139 @@ pub async fn reject_tenant_bank_change(pool: &PgPool, tenant_id: i64) -> Result<
     Ok(res.rows_affected() > 0)
 }
 
+async fn apply_tenant_bank_decision_with_audit(
+    pool: &PgPool,
+    tenant_id: i64,
+    verify: bool,
+    actor_user_id: i64,
+    finance_name: &str,
+    client_ip: &str,
+) -> Result<Option<bool>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+
+    let row = sqlx::query(
+        r#"
+        SELECT name, bank_name, bank_account, bank_change_pending
+        FROM tenants
+        WHERE id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(tenant_row) = row else {
+        return Ok(None);
+    };
+
+    let tenant_name: String = tenant_row.get("name");
+    let bank_name: Option<String> = tenant_row.get("bank_name");
+    let bank_account: Option<String> = tenant_row.get("bank_account");
+    let bank_change_pending: bool = tenant_row.get("bank_change_pending");
+
+    if !bank_change_pending {
+        tx.commit().await?;
+        return Ok(Some(false));
+    }
+
+    let (update_sql, action, reason) = if verify {
+        (
+            r#"
+            UPDATE tenants
+            SET bank_change_pending = false,
+                bank_change_rejected_at = NULL,
+                updated_at = now()
+            WHERE id = $1 AND bank_change_pending = true
+            "#,
+            "TENANT_BANK_VERIFIED",
+            "Biro Keuangan memverifikasi dan menyetujui perubahan rekening bank stan",
+        )
+    } else {
+        (
+            r#"
+            UPDATE tenants
+            SET bank_change_pending = false,
+                bank_change_rejected_at = now(),
+                updated_at = now()
+            WHERE id = $1 AND bank_change_pending = true
+            "#,
+            "TENANT_BANK_REJECTED",
+            "Biro Keuangan menolak perubahan rekening bank stan",
+        )
+    };
+
+    let res = sqlx::query(update_sql)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let updated = res.rows_affected() > 0;
+    if updated {
+        write_audit_log_tx(
+            &mut tx,
+            Some(actor_user_id),
+            action,
+            None,
+            serde_json::json!({
+                "tenant_id": tenant_id,
+                "tenant_name": tenant_name,
+                "bank_name": bank_name,
+                "bank_account": bank_account,
+                "finance_name": finance_name,
+            }),
+            Some(reason),
+            Some(client_ip),
+        )
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(Some(updated))
+}
+
+/// Menyetujui perubahan rekening bank stan beserta pencatatan `audit_log` dalam satu transaksi.
+/// Mengembalikan `Ok(None)` jika stan tidak ditemukan, `Ok(Some(true))` jika berubah dan diaudit,
+/// atau `Ok(Some(false))` jika stan tidak memiliki perubahan rekening pending.
+pub async fn verify_tenant_bank_change_with_audit(
+    pool: &PgPool,
+    tenant_id: i64,
+    actor_user_id: i64,
+    finance_name: &str,
+    client_ip: &str,
+) -> Result<Option<bool>, sqlx::Error> {
+    apply_tenant_bank_decision_with_audit(
+        pool,
+        tenant_id,
+        true,
+        actor_user_id,
+        finance_name,
+        client_ip,
+    )
+    .await
+}
+
+/// Menolak perubahan rekening bank stan beserta pencatatan `audit_log` dalam satu transaksi.
+/// Mengembalikan `Ok(None)` jika stan tidak ditemukan, `Ok(Some(true))` jika berubah dan diaudit,
+/// atau `Ok(Some(false))` jika stan tidak memiliki perubahan rekening pending.
+pub async fn reject_tenant_bank_change_with_audit(
+    pool: &PgPool,
+    tenant_id: i64,
+    actor_user_id: i64,
+    finance_name: &str,
+    client_ip: &str,
+) -> Result<Option<bool>, sqlx::Error> {
+    apply_tenant_bank_decision_with_audit(
+        pool,
+        tenant_id,
+        false,
+        actor_user_id,
+        finance_name,
+        client_ip,
+    )
+    .await
+}
+
 /// Item notifikasi (belum dibaca maupun sudah di-ack) untuk popover Admin IT & Kasir.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct NotificationItem {
@@ -4483,10 +4616,11 @@ pub struct PortalAccount {
 fn map_portal_account_row(r: &sqlx::postgres::PgRow) -> PortalAccount {
     let locked_until: Option<chrono::DateTime<chrono::Utc>> = r.get("locked_until");
     let created_at: chrono::DateTime<chrono::Utc> = r.get("created_at");
+    let username: Option<String> = r.get("username");
     PortalAccount {
         id: r.get("id"),
         role: r.get("role"),
-        username: r.get("username"),
+        username: username.unwrap_or_default(),
         display_name: r.get("display_name"),
         is_active: r.get("is_active"),
         failed_logins: r.get("failed_logins"),
@@ -4502,7 +4636,7 @@ pub async fn list_portal_accounts(
     let role_list: Vec<String> = roles.iter().map(|s| s.to_string()).collect();
     let rows = sqlx::query(
         r#"
-        SELECT id, role::text AS role, username::text AS username, display_name,
+        SELECT id, role::text AS role, COALESCE(username::text, '') AS username, display_name,
                is_active, failed_logins, locked_until, created_at
         FROM users
         WHERE role::text = ANY($1)
@@ -4635,7 +4769,9 @@ pub async fn update_portal_account(
     let old_role: String = existing.get("role");
     let old_active: bool = existing.get("is_active");
     let old_display: String = existing.get("display_name");
-    let username: String = existing.get("username");
+    let username: String = existing
+        .get::<Option<String>, _>("username")
+        .unwrap_or_default();
 
     if !allowed_target_roles.contains(&old_role.as_str()) {
         return Err((
@@ -4792,7 +4928,9 @@ pub async fn deactivate_portal_account(
     .ok_or_else(|| (404, "Akun tidak ditemukan.".to_string()))?;
 
     let role: String = existing.get("role");
-    let username: String = existing.get("username");
+    let username: String = existing
+        .get::<Option<String>, _>("username")
+        .unwrap_or_default();
     if !allowed_target_roles.contains(&role.as_str()) {
         return Err((
             403,

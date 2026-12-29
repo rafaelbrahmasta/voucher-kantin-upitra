@@ -2425,6 +2425,29 @@ pub async fn handle_finance_export(
         .into_response()
 }
 
+/// Helper identitas ketat khusus Biro Keuangan (role `finance` saja, menolak `admin`).
+fn strict_finance_bank_identity(
+    state: &crate::AppState,
+    jar: &CookieJar,
+) -> Result<(i64, String), (StatusCode, Json<serde_json::Value>)> {
+    if let Some(identity) =
+        crate::routes::auth::get_strict_finance_identity(jar, &state.config.qr_key)
+    {
+        return Ok(identity);
+    }
+    if crate::routes::auth::has_non_finance_portal_session(jar, &state.config.qr_key) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Akses ditolak: hanya akun Biro Keuangan yang dapat memverifikasi atau menolak perubahan rekening bank."
+            })),
+        ));
+    }
+    Err(unauthorized(
+        "Sesi Biro Keuangan tidak sah atau kedaluwarsa. Silakan login kembali.",
+    ))
+}
+
 /// POST /api/finance/tenants/:id/verify-bank — Biro Keuangan menyetujui perubahan rekening bank stan.
 pub async fn handle_finance_verify_bank(
     State(state): State<Arc<AppState>>,
@@ -2433,40 +2456,22 @@ pub async fn handle_finance_verify_bank(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(tenant_id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let Some((user_id, finance_name, _)) = finance_session_identity(&state, &jar) else {
-        return Err(unauthorized(
-            "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali.",
-        ));
-    };
+    let (user_id, finance_name) = strict_finance_bank_identity(&state, &jar)?;
     let client_ip =
         crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
-    let tenant = crate::db::get_tenant(&state.pool, tenant_id)
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(|| not_found("Stan kantin tidak ditemukan."))?;
+    let result = crate::db::verify_tenant_bank_change_with_audit(
+        &state.pool,
+        tenant_id,
+        user_id,
+        &finance_name,
+        &client_ip,
+    )
+    .await
+    .map_err(internal_error)?;
 
-    let updated = crate::db::verify_tenant_bank_change(&state.pool, tenant_id)
-        .await
-        .map_err(internal_error)?;
-
-    if updated {
-        let _ = crate::db::write_audit_log(
-            &state.pool,
-            Some(user_id),
-            "TENANT_BANK_VERIFIED",
-            None,
-            serde_json::json!({
-                "tenant_id": tenant_id,
-                "tenant_name": tenant.name,
-                "bank_name": tenant.bank_name,
-                "bank_account": tenant.bank_account,
-                "finance_name": finance_name,
-            }),
-            Some("Biro Keuangan memverifikasi dan menyetujui perubahan rekening bank stan"),
-            Some(&client_ip),
-        )
-        .await;
+    if result.is_none() {
+        return Err(not_found("Stan kantin tidak ditemukan."));
     }
 
     Ok(Json(serde_json::json!({
@@ -2484,40 +2489,22 @@ pub async fn handle_finance_reject_bank(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(tenant_id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let Some((user_id, finance_name, _)) = finance_session_identity(&state, &jar) else {
-        return Err(unauthorized(
-            "Sesi Biro Keuangan atau Admin tidak sah atau kedaluwarsa. Silakan login kembali.",
-        ));
-    };
+    let (user_id, finance_name) = strict_finance_bank_identity(&state, &jar)?;
     let client_ip =
         crate::net::client_ip_from_ext(&headers, connect_info.as_ref(), state.config.trust_proxy);
 
-    let tenant = crate::db::get_tenant(&state.pool, tenant_id)
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(|| not_found("Stan kantin tidak ditemukan."))?;
+    let result = crate::db::reject_tenant_bank_change_with_audit(
+        &state.pool,
+        tenant_id,
+        user_id,
+        &finance_name,
+        &client_ip,
+    )
+    .await
+    .map_err(internal_error)?;
 
-    let updated = crate::db::reject_tenant_bank_change(&state.pool, tenant_id)
-        .await
-        .map_err(internal_error)?;
-
-    if updated {
-        let _ = crate::db::write_audit_log(
-            &state.pool,
-            Some(user_id),
-            "TENANT_BANK_REJECTED",
-            None,
-            serde_json::json!({
-                "tenant_id": tenant_id,
-                "tenant_name": tenant.name,
-                "bank_name": tenant.bank_name,
-                "bank_account": tenant.bank_account,
-                "finance_name": finance_name,
-            }),
-            Some("Biro Keuangan menolak perubahan rekening bank stan"),
-            Some(&client_ip),
-        )
-        .await;
+    if result.is_none() {
+        return Err(not_found("Stan kantin tidak ditemukan."));
     }
 
     Ok(Json(serde_json::json!({

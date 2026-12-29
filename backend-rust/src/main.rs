@@ -401,14 +401,6 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             get(routes::finance::handle_finance_tenant_detail),
         )
         .route(
-            "/tenants/:id/verify-bank",
-            post(routes::finance::handle_finance_verify_bank),
-        )
-        .route(
-            "/tenants/:id/reject-bank",
-            post(routes::finance::handle_finance_reject_bank),
-        )
-        .route(
             "/tenant-breakdown",
             get(routes::finance::handle_finance_tenant_breakdown),
         )
@@ -418,7 +410,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             routes::auth::finance_auth_middleware,
         ));
 
-    // Manajemen akun Finance: HANYA role 'finance' (Admin IT ditolak 403).
+    // Rute khusus Biro Keuangan: HANYA role 'finance' (Admin IT ditolak 403).
+    // Mencakup manajemen akun Finance serta verifikasi/penolakan perubahan rekening stan.
     // Menggunakan path penuh + merge agar `/api/finance/accounts` (tanpa trailing slash) selalu cocok.
     let finance_accounts_routes = Router::new()
         .route(
@@ -430,6 +423,14 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/api/finance/accounts/:id",
             axum::routing::put(routes::finance::handle_finance_account_update)
                 .delete(routes::finance::handle_finance_account_delete),
+        )
+        .route(
+            "/api/finance/tenants/:id/verify-bank",
+            post(routes::finance::handle_finance_verify_bank),
+        )
+        .route(
+            "/api/finance/tenants/:id/reject-bank",
+            post(routes::finance::handle_finance_reject_bank),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

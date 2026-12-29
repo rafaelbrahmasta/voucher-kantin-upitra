@@ -667,11 +667,30 @@ pub async fn strict_finance_auth_middleware(
 }
 
 pub fn get_strict_finance_user_id(jar: &CookieJar, key: &[u8]) -> Option<i64> {
+    get_strict_finance_identity(jar, key).map(|(user_id, _)| user_id)
+}
+
+pub fn get_strict_finance_identity(jar: &CookieJar, key: &[u8]) -> Option<(i64, String)> {
     let now_unix = Utc::now().timestamp();
     jar.get(FINANCE_COOKIE)
         .and_then(|c| crypto::decode_admin_session(key, c.value(), now_unix))
         .filter(|s| s.role == "finance")
-        .map(|s| s.user_id)
+        .map(|s| (s.user_id, s.display_name))
+}
+
+/// Mengembalikan `true` jika permintaan membawa cookie sesi portal yang valid
+/// namun bukan role `finance` (misalnya `admin`).
+pub fn has_non_finance_portal_session(jar: &CookieJar, key: &[u8]) -> bool {
+    let now_unix = Utc::now().timestamp();
+    let finance_non_fin = jar
+        .get(FINANCE_COOKIE)
+        .and_then(|c| crypto::decode_admin_session(key, c.value(), now_unix))
+        .is_some_and(|s| s.role != "finance");
+    let admin_non_fin = jar
+        .get(ADMIN_COOKIE)
+        .and_then(|c| crypto::decode_admin_session(key, c.value(), now_unix))
+        .is_some_and(|s| s.role != "finance");
+    finance_non_fin || admin_non_fin
 }
 
 pub async fn handle_auth_logout(
