@@ -7,6 +7,6 @@ Type=oneshot
 User=voucher
 WorkingDirectory=/opt/voucher-kantin
 EnvironmentFile=/etc/voucher/env
-ExecStart=/opt/voucher-kantin/bin/issue-vouchers
+ExecStart=/opt/voucher-kantin/bin/issue_vouchers
 NoNewPrivileges=yes
 ProtectSystem=strict
