@@ -1,4 +1,6 @@
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveTime, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveTime, Timelike, Utc, Weekday,
+};
 use sqlx::{PgPool, Row};
 use std::collections::HashSet;
 
@@ -48,25 +50,72 @@ impl CloseDayBatchSummary {
     }
 }
 
-/// Menjalankan penutupan harian dengan jam sistem WIB.
+/// Menjalankan penutupan harian dengan jam sistem WIB (`demo_mode = false`).
 ///
-/// - `target_date = Some(...)`: tutup satu tanggal eksplisit (perilaku lama).
+/// - `target_date = Some(...)`: tutup satu tanggal eksplisit (menolak masa depan dan hari ini sebelum 16:05 WIB).
 /// - `target_date = None`: kejar semua tanggal kerja yang belum tertutup dalam
 ///   jendela 7 hari terakhir, dan sertakan hari ini hanya jika sudah >= 16:05 WIB.
 pub async fn run_close_day(
     pool: &PgPool,
     target_date: Option<NaiveDate>,
 ) -> Result<CloseDayBatchSummary, String> {
-    run_close_day_at(pool, target_date, wib_now()).await
+    run_close_day_with_mode(pool, target_date, false).await
 }
 
-/// Varian yang menerima waktu "sekarang" secara eksplisit agar mudah diuji.
+/// Menjalankan penutupan harian dengan mempertimbangkan `DEMO_MODE`.
+/// Saat `demo_mode = true`, tanggal hari ini tidak boleh ditutup (baik lewat `--date` maupun otomatis)
+/// karena voucher demo berlaku `00:00–23:59:59 WIB`; tanggal lampau tetap bisa ditutup.
+pub async fn run_close_day_with_mode(
+    pool: &PgPool,
+    target_date: Option<NaiveDate>,
+    demo_mode: bool,
+) -> Result<CloseDayBatchSummary, String> {
+    run_close_day_at_with_mode(pool, target_date, wib_now(), demo_mode).await
+}
+
+/// Varian yang menerima waktu "sekarang" secara eksplisit agar mudah diuji (`demo_mode = false`).
 pub async fn run_close_day_at(
     pool: &PgPool,
     target_date: Option<NaiveDate>,
     now: DateTime<FixedOffset>,
 ) -> Result<CloseDayBatchSummary, String> {
+    run_close_day_at_with_mode(pool, target_date, now, false).await
+}
+
+/// Varian yang menerima waktu "sekarang" dan flag `demo_mode` secara eksplisit.
+pub async fn run_close_day_at_with_mode(
+    pool: &PgPool,
+    target_date: Option<NaiveDate>,
+    now: DateTime<FixedOffset>,
+    demo_mode: bool,
+) -> Result<CloseDayBatchSummary, String> {
+    let today = now.date_naive();
+    let cutoff =
+        NaiveTime::from_hms_opt(CLOSE_DAY_CUTOFF_HOUR, CLOSE_DAY_CUTOFF_MINUTE, 0).unwrap();
+
     if let Some(business_date) = target_date {
+        if business_date > today {
+            return Err(format!(
+                "Penutupan harian ditolak: tanggal {} berada di masa depan (hari ini {} WIB).",
+                business_date, today
+            ));
+        }
+        if demo_mode && business_date == today {
+            return Err(format!(
+                "Penutupan harian ditolak: saat DEMO_MODE aktif, tanggal hari ini ({}) tidak boleh ditutup karena voucher berlaku 00:00–23:59:59 WIB.",
+                business_date
+            ));
+        }
+        if business_date == today && now.time() < cutoff {
+            return Err(format!(
+                "Penutupan harian ditolak: tanggal hari ini ({}) baru dapat ditutup mulai pukul {:02}:{:02} WIB (sekarang {:02}:{:02} WIB).",
+                business_date,
+                CLOSE_DAY_CUTOFF_HOUR,
+                CLOSE_DAY_CUTOFF_MINUTE,
+                now.hour(),
+                now.minute()
+            ));
+        }
         let summary = close_day_for_date(pool, business_date).await?;
         return Ok(CloseDayBatchSummary {
             closed: vec![summary],
@@ -75,10 +124,7 @@ pub async fn run_close_day_at(
         });
     }
 
-    let today = now.date_naive();
-    let cutoff =
-        NaiveTime::from_hms_opt(CLOSE_DAY_CUTOFF_HOUR, CLOSE_DAY_CUTOFF_MINUTE, 0).unwrap();
-    let today_is_due = now.time() >= cutoff;
+    let today_is_due = !demo_mode && now.time() >= cutoff;
     let earliest = today - Duration::days(CATCH_UP_MAX_DAYS);
     let end = if today_is_due {
         today
@@ -126,6 +172,13 @@ pub async fn run_close_day_at(
             }
         }
         business_date += Duration::days(1);
+    }
+
+    if demo_mode && now.time() >= cutoff {
+        result.skipped_dates.push(format!(
+            "{} (DEMO_MODE aktif: hari ini tidak ditutup)",
+            today
+        ));
     }
 
     Ok(result)

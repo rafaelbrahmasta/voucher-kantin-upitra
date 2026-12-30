@@ -119,6 +119,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let issue_mode = issuer::resolve_cli_issue_mode(
+        cfg.voucher_auto_issue_enabled,
+        cli.force,
+        cli.resend,
+    );
+    if !cli.simpeg_ping && !cli.simpeg_preview && issue_mode == issuer::CliIssueMode::AutoDisabled {
+        println!(
+            "⏸️  Penerbitan otomatis dilewati (VOUCHER_AUTO_ISSUE_ENABLED=false). Gunakan --force atau --resend untuk penerbitan manual."
+        );
+        println!("============================================================");
+        return Ok(());
+    }
+
     let pool = db::create_pool(&cfg.database_url)
         .await
         .map_err(|e| format!("Gagal menghubungkan ke database PostgreSQL: {}", e))?;
@@ -146,8 +159,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    match issuer::run_issue_vouchers(&pool, &cfg, cli.target_date, cli.force, cli.resend).await {
-        Ok(res) => {
+    match issuer::run_cli_issue_vouchers(&pool, &cfg, cli.target_date, cli.force, cli.resend).await {
+        Ok(None) => {
+            println!(
+                "⏸️  Penerbitan otomatis dilewati (VOUCHER_AUTO_ISSUE_ENABLED=false)."
+            );
+            println!("============================================================");
+        }
+        Ok(Some(res)) => {
+            let mode_label = if issue_mode == issuer::CliIssueMode::ManualAllActive {
+                "Manual (semua staf aktif)"
+            } else {
+                "Otomatis (hanya staf auto_issue=true)"
+            };
+            println!("🔧 Mode: {}", mode_label);
             println!("📅 Tanggal: {}", res.date);
             println!("👥 Total Staf Target: {}", res.total_staff);
             println!("🎟️  Voucher Diterbitkan: {}", res.issued_count);
@@ -212,5 +237,37 @@ mod tests {
     fn test_parse_cli_args_rejects_unknown_flag_fail_closed() {
         let bad = vec!["issue_vouchers".to_string(), "--simpeg-pign".to_string()];
         assert!(parse_cli_args(&bad).is_err());
+    }
+
+    #[test]
+    fn test_cli_issue_mode_auto_disabled_without_manual_flags() {
+        assert_eq!(
+            issuer::resolve_cli_issue_mode(false, false, false),
+            issuer::CliIssueMode::AutoDisabled
+        );
+    }
+
+    #[test]
+    fn test_cli_issue_mode_auto_only_when_enabled_without_manual_flags() {
+        assert_eq!(
+            issuer::resolve_cli_issue_mode(true, false, false),
+            issuer::CliIssueMode::AutoOnly
+        );
+    }
+
+    #[test]
+    fn test_cli_issue_mode_manual_with_force_or_resend() {
+        assert_eq!(
+            issuer::resolve_cli_issue_mode(false, true, false),
+            issuer::CliIssueMode::ManualAllActive
+        );
+        assert_eq!(
+            issuer::resolve_cli_issue_mode(false, false, true),
+            issuer::CliIssueMode::ManualAllActive
+        );
+        assert_eq!(
+            issuer::resolve_cli_issue_mode(true, true, true),
+            issuer::CliIssueMode::ManualAllActive
+        );
     }
 }

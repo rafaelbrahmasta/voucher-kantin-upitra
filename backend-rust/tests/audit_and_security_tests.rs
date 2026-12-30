@@ -7,12 +7,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use voucher_kantin_backend::cancel_stale_payouts::run_cancel_stale_payouts;
-use voucher_kantin_backend::close_day::{run_close_day, run_close_day_at};
+use voucher_kantin_backend::close_day::{run_close_day, run_close_day_at, run_close_day_at_with_mode};
 use voucher_kantin_backend::config::Config;
 use voucher_kantin_backend::crypto;
 use voucher_kantin_backend::db::{self, scan_by_token_hash};
 use voucher_kantin_backend::issuer::{
-    resend_single_voucher_at, run_auto_issue_vouchers, run_issue_vouchers, run_simpeg_preview,
+    resend_single_voucher_at, run_auto_issue_vouchers, run_cli_issue_vouchers, run_issue_vouchers,
+    run_simpeg_preview,
 };
 use voucher_kantin_backend::mail::{
     DryRunMailProvider, MailPayload, MailProvider, MailSendError, MailSendOutcome,
@@ -16137,4 +16138,585 @@ async fn test_deactivate_portal_account_handles_null_username_without_panic(
         .await;
 
     inner_res
+}
+
+async fn insert_test_staff_pair(
+    pool: &PgPool,
+    prefix: &str,
+    uid: i64,
+) -> Result<(i64, i64), sqlx::Error> {
+    let auto_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active, auto_issue) VALUES ($1, $2, $3, 'IT-TEST', true, true) RETURNING id",
+    )
+    .bind(format!("{}-A-{}", prefix, uid))
+    .bind(format!("Staff Auto {}", uid))
+    .bind(format!("{}_a_{}@upitra.ac.id", prefix.to_lowercase(), uid))
+    .fetch_one(pool)
+    .await?;
+
+    let manual_only_id: i64 = sqlx::query_scalar(
+        "INSERT INTO staff (nip, name, email, unit, is_active, auto_issue) VALUES ($1, $2, $3, 'IT-TEST', true, false) RETURNING id",
+    )
+    .bind(format!("{}-M-{}", prefix, uid))
+    .bind(format!("Staff Manual {}", uid))
+    .bind(format!("{}_m_{}@upitra.ac.id", prefix.to_lowercase(), uid))
+    .fetch_one(pool)
+    .await?;
+
+    Ok((auto_id, manual_only_id))
+}
+
+async fn insert_issued_voucher_for_close_day(
+    pool: &PgPool,
+    staff_id: i64,
+    voucher_date: NaiveDate,
+    tag: &str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        INSERT INTO vouchers (staff_id, voucher_date, amount, token_hash, short_code_hash, valid_from, valid_until, status)
+        VALUES ($1, $2, 5000, $3, $4, now() - interval '1 hour', now() + interval '1 hour', 'issued')
+        RETURNING id
+        "#,
+    )
+    .bind(staff_id)
+    .bind(voucher_date)
+    .bind(crypto::hash_token(&format!("{}_tok", tag)))
+    .bind(crypto::hash_token(&format!("{}_sc", tag)))
+    .fetch_one(pool)
+    .await
+}
+
+async fn cleanup_staff_and_vouchers(pool: &PgPool, staff_ids: &[i64], date: NaiveDate) {
+    let _ = sqlx::query("DELETE FROM email_outbox WHERE staff_id = ANY($1)")
+        .bind(staff_ids)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM vouchers WHERE staff_id = ANY($1) OR voucher_date = $2")
+        .bind(staff_ids)
+        .bind(date)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = ANY($1)")
+        .bind(staff_ids)
+        .execute(pool)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_cli_issue_vouchers_auto_disabled_skips_all_staff(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _outbox_guard = OUTBOX_TEST_LOCK.lock().await;
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.voucher_auto_issue_enabled = false;
+    cfg.mail_provider = "dry_run".to_string();
+    let uid = unique_id();
+    let test_date = NaiveDate::from_ymd_opt(2033, 5, 10).unwrap();
+    let (staff_auto, staff_manual) = insert_test_staff_pair(&pool, "CLIDIS", uid).await?;
+
+    let res = run_cli_issue_vouchers(&pool, &cfg, Some(test_date), false, false).await?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM vouchers WHERE staff_id = ANY($1) AND voucher_date = $2",
+    )
+    .bind(&[staff_auto, staff_manual])
+    .bind(test_date)
+    .fetch_one(&pool)
+    .await?;
+
+    cleanup_staff_and_vouchers(&pool, &[staff_auto, staff_manual], test_date).await;
+
+    assert!(res.is_none(), "Harus dilewati saat VOUCHER_AUTO_ISSUE_ENABLED=false");
+    assert_eq!(count, 0, "Tidak boleh ada voucher terbit saat auto-issue nonaktif");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_cli_issue_vouchers_auto_enabled_only_issues_auto_staff(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _outbox_guard = OUTBOX_TEST_LOCK.lock().await;
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.voucher_auto_issue_enabled = true;
+    cfg.mail_provider = "dry_run".to_string();
+    let uid = unique_id();
+    let test_date = NaiveDate::from_ymd_opt(2033, 5, 11).unwrap();
+    let (staff_auto, staff_manual) = insert_test_staff_pair(&pool, "CLIAUTO", uid).await?;
+
+    let res = run_cli_issue_vouchers(&pool, &cfg, Some(test_date), false, false).await?;
+    let v_auto: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM vouchers WHERE staff_id = $1 AND voucher_date = $2")
+            .bind(staff_auto)
+            .bind(test_date)
+            .fetch_optional(&pool)
+            .await?;
+    let v_manual: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM vouchers WHERE staff_id = $1 AND voucher_date = $2")
+            .bind(staff_manual)
+            .bind(test_date)
+            .fetch_optional(&pool)
+            .await?;
+
+    cleanup_staff_and_vouchers(&pool, &[staff_auto, staff_manual], test_date).await;
+
+    assert!(res.is_some(), "Harus menjalankan penerbitan otomatis saat enabled");
+    assert!(v_auto.is_some(), "Staf auto_issue=true harus diterbitkan");
+    assert!(
+        v_manual.is_none(),
+        "Staf auto_issue=false tidak boleh diterbitkan pada mode otomatis (termasuk hanya --date)"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_cli_issue_vouchers_manual_force_issues_all_active_even_when_auto_disabled(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _outbox_guard = OUTBOX_TEST_LOCK.lock().await;
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.voucher_auto_issue_enabled = false;
+    cfg.mail_provider = "dry_run".to_string();
+    let uid = unique_id();
+    let test_date = NaiveDate::from_ymd_opt(2033, 5, 12).unwrap();
+    let (staff_auto, staff_manual) = insert_test_staff_pair(&pool, "CLIFRC", uid).await?;
+
+    let res = run_cli_issue_vouchers(&pool, &cfg, Some(test_date), true, false).await?;
+    let v_auto: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM vouchers WHERE staff_id = $1 AND voucher_date = $2")
+            .bind(staff_auto)
+            .bind(test_date)
+            .fetch_optional(&pool)
+            .await?;
+    let v_manual: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM vouchers WHERE staff_id = $1 AND voucher_date = $2")
+            .bind(staff_manual)
+            .bind(test_date)
+            .fetch_optional(&pool)
+            .await?;
+
+    cleanup_staff_and_vouchers(&pool, &[staff_auto, staff_manual], test_date).await;
+
+    assert!(res.is_some(), "Mode --force harus tetap berjalan walau auto-issue false");
+    assert!(v_auto.is_some(), "Staf auto_issue=true harus diterbitkan pada --force");
+    assert!(v_manual.is_some(), "Staf auto_issue=false harus tetap diterbitkan pada --force");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_cli_issue_vouchers_manual_resend_issues_all_active_even_when_auto_disabled(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _outbox_guard = OUTBOX_TEST_LOCK.lock().await;
+    let (pool, mut cfg) = get_test_pool_and_cfg().await;
+    cfg.voucher_auto_issue_enabled = false;
+    cfg.mail_provider = "dry_run".to_string();
+    let uid = unique_id();
+    let test_date = NaiveDate::from_ymd_opt(2033, 6, 7).unwrap();
+    let (staff_auto, staff_manual) = insert_test_staff_pair(&pool, "CLIRSD", uid).await?;
+
+    let res = run_cli_issue_vouchers(&pool, &cfg, Some(test_date), false, true).await?;
+    let v_auto: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM vouchers WHERE staff_id = $1 AND voucher_date = $2")
+            .bind(staff_auto)
+            .bind(test_date)
+            .fetch_optional(&pool)
+            .await?;
+    let v_manual: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM vouchers WHERE staff_id = $1 AND voucher_date = $2")
+            .bind(staff_manual)
+            .bind(test_date)
+            .fetch_optional(&pool)
+            .await?;
+
+    cleanup_staff_and_vouchers(&pool, &[staff_auto, staff_manual], test_date).await;
+
+    assert!(res.is_some(), "Mode --resend harus tetap berjalan walau auto-issue false");
+    assert!(v_auto.is_some(), "Staf auto_issue=true harus diterbitkan pada --resend");
+    assert!(v_manual.is_some(), "Staf auto_issue=false harus tetap diterbitkan pada --resend");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_close_day_explicit_date_rejects_future_date_without_side_effects(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2033, 6, 8).unwrap();
+    let tomorrow = NaiveDate::from_ymd_opt(2033, 6, 9).unwrap();
+    let now = today
+        .and_hms_opt(17, 0, 0)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+    cleanup_close_day_audit_window(&pool, tomorrow, tomorrow).await?;
+
+    let (staff_id, other_id) = insert_test_staff_pair(&pool, "CDFUT", uid).await?;
+    let v_id = insert_issued_voucher_for_close_day(
+        &pool,
+        staff_id,
+        tomorrow,
+        &format!("cdfut_{}", uid),
+    )
+    .await?;
+
+    let res = run_close_day_at_with_mode(&pool, Some(tomorrow), now, false).await;
+    let status: String = sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+        .bind(v_id)
+        .fetch_one(&pool)
+        .await?;
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'CLOSE_DAY' AND detail->>'business_date' = $1",
+    )
+    .bind(tomorrow.to_string())
+    .fetch_one(&pool)
+    .await?;
+
+    cleanup_staff_and_vouchers(&pool, &[staff_id, other_id], tomorrow).await;
+    let _ = cleanup_close_day_audit_window(&pool, tomorrow, tomorrow).await;
+
+    assert!(res.is_err(), "Tanggal masa depan harus ditolak");
+    assert_eq!(status, "issued", "Voucher masa depan tidak boleh berubah status");
+    assert_eq!(audit_count, 0, "Tidak boleh ada audit CLOSE_DAY untuk tanggal masa depan");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_close_day_explicit_date_rejects_today_before_cutoff_without_side_effects(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2033, 6, 8).unwrap();
+    let now = today
+        .and_hms_opt(16, 4, 59)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+    cleanup_close_day_audit_window(&pool, today, today).await?;
+
+    let (staff_id, other_id) = insert_test_staff_pair(&pool, "CDBEF", uid).await?;
+    let v_id = insert_issued_voucher_for_close_day(
+        &pool,
+        staff_id,
+        today,
+        &format!("cdbef_{}", uid),
+    )
+    .await?;
+
+    let res = run_close_day_at_with_mode(&pool, Some(today), now, false).await;
+    let status: String = sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+        .bind(v_id)
+        .fetch_one(&pool)
+        .await?;
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'CLOSE_DAY' AND detail->>'business_date' = $1",
+    )
+    .bind(today.to_string())
+    .fetch_one(&pool)
+    .await?;
+
+    cleanup_staff_and_vouchers(&pool, &[staff_id, other_id], today).await;
+    let _ = cleanup_close_day_audit_window(&pool, today, today).await;
+
+    assert!(res.is_err(), "Hari ini sebelum 16:05 WIB harus ditolak");
+    assert_eq!(status, "issued", "Voucher hari ini tidak boleh expired sebelum 16:05 WIB");
+    assert_eq!(audit_count, 0, "Tidak boleh ada audit CLOSE_DAY sebelum 16:05 WIB");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_close_day_explicit_date_allows_today_at_cutoff(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2033, 6, 8).unwrap();
+    let now = today
+        .and_hms_opt(16, 5, 0)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+    cleanup_close_day_audit_window(&pool, today, today).await?;
+
+    let (staff_id, other_id) = insert_test_staff_pair(&pool, "CDAFT", uid).await?;
+    let v_id = insert_issued_voucher_for_close_day(
+        &pool,
+        staff_id,
+        today,
+        &format!("cdaft_{}", uid),
+    )
+    .await?;
+
+    let res = run_close_day_at_with_mode(&pool, Some(today), now, false).await;
+    let status: String = sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+        .bind(v_id)
+        .fetch_one(&pool)
+        .await?;
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'CLOSE_DAY' AND detail->>'business_date' = $1",
+    )
+    .bind(today.to_string())
+    .fetch_one(&pool)
+    .await?;
+
+    cleanup_staff_and_vouchers(&pool, &[staff_id, other_id], today).await;
+    let _ = cleanup_close_day_audit_window(&pool, today, today).await;
+
+    assert!(res.is_ok(), "Hari ini tepat 16:05 WIB harus diperbolehkan: {:?}", res.err());
+    assert_eq!(status, "expired", "Voucher issued hari ini harus berubah expired");
+    assert_eq!(audit_count, 1, "Audit CLOSE_DAY harus tercatat");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_close_day_explicit_date_allows_past_date_before_cutoff(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2033, 6, 8).unwrap();
+    let yesterday = NaiveDate::from_ymd_opt(2033, 6, 7).unwrap();
+    let now = today
+        .and_hms_opt(9, 0, 0)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+    cleanup_close_day_audit_window(&pool, yesterday, yesterday).await?;
+
+    let (staff_id, other_id) = insert_test_staff_pair(&pool, "CDPST", uid).await?;
+    let v_id = insert_issued_voucher_for_close_day(
+        &pool,
+        staff_id,
+        yesterday,
+        &format!("cdpst_{}", uid),
+    )
+    .await?;
+
+    let res = run_close_day_at_with_mode(&pool, Some(yesterday), now, false).await;
+    let status: String = sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+        .bind(v_id)
+        .fetch_one(&pool)
+        .await?;
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'CLOSE_DAY' AND detail->>'business_date' = $1",
+    )
+    .bind(yesterday.to_string())
+    .fetch_one(&pool)
+    .await?;
+
+    cleanup_staff_and_vouchers(&pool, &[staff_id, other_id], yesterday).await;
+    let _ = cleanup_close_day_audit_window(&pool, yesterday, yesterday).await;
+
+    assert!(res.is_ok(), "Tanggal lampau sebelum 16:05 WIB harus tetap bisa ditutup");
+    assert_eq!(status, "expired", "Voucher issued tanggal lampau harus expired");
+    assert_eq!(audit_count, 1, "Audit CLOSE_DAY tanggal lampau harus tercatat");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_close_day_demo_mode_rejects_today_explicit_date_even_after_cutoff(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2033, 6, 8).unwrap();
+    let now = today
+        .and_hms_opt(17, 0, 0)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+    cleanup_close_day_audit_window(&pool, today, today).await?;
+
+    let (staff_id, other_id) = insert_test_staff_pair(&pool, "CDDMT", uid).await?;
+    let v_id = insert_issued_voucher_for_close_day(
+        &pool,
+        staff_id,
+        today,
+        &format!("cddmt_{}", uid),
+    )
+    .await?;
+
+    let res = run_close_day_at_with_mode(&pool, Some(today), now, true).await;
+    let status: String = sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+        .bind(v_id)
+        .fetch_one(&pool)
+        .await?;
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'CLOSE_DAY' AND detail->>'business_date' = $1",
+    )
+    .bind(today.to_string())
+    .fetch_one(&pool)
+    .await?;
+
+    cleanup_staff_and_vouchers(&pool, &[staff_id, other_id], today).await;
+    let _ = cleanup_close_day_audit_window(&pool, today, today).await;
+
+    assert!(res.is_err(), "DEMO_MODE wajib menolak penutupan hari ini walau sesudah 16:05 WIB");
+    assert_eq!(status, "issued", "Voucher demo hari ini tidak boleh expired oleh close_day");
+    assert_eq!(audit_count, 0, "Tidak boleh ada audit CLOSE_DAY hari ini saat DEMO_MODE");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_close_day_demo_mode_auto_skips_today_and_closes_yesterday(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2033, 6, 8).unwrap();
+    let yesterday = NaiveDate::from_ymd_opt(2033, 6, 7).unwrap();
+    let window_start = today - chrono::Duration::days(7);
+    let now = today
+        .and_hms_opt(17, 0, 0)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+    cleanup_close_day_audit_window(&pool, window_start, today).await?;
+
+    let (staff_yesterday, staff_today) = insert_test_staff_pair(&pool, "CDDMA", uid).await?;
+    let v_yesterday = insert_issued_voucher_for_close_day(
+        &pool,
+        staff_yesterday,
+        yesterday,
+        &format!("cddma_y_{}", uid),
+    )
+    .await?;
+    let v_today = insert_issued_voucher_for_close_day(
+        &pool,
+        staff_today,
+        today,
+        &format!("cddma_t_{}", uid),
+    )
+    .await?;
+
+    let res = run_close_day_at_with_mode(&pool, None, now, true).await?;
+    let status_yesterday: String =
+        sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+            .bind(v_yesterday)
+            .fetch_one(&pool)
+            .await?;
+    let status_today: String =
+        sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+            .bind(v_today)
+            .fetch_one(&pool)
+            .await?;
+    let audit_today: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'CLOSE_DAY' AND detail->>'business_date' = $1",
+    )
+    .bind(today.to_string())
+    .fetch_one(&pool)
+    .await?;
+
+    let _ = sqlx::query("DELETE FROM vouchers WHERE id = ANY($1)")
+        .bind(&[v_yesterday, v_today])
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM staff WHERE id = ANY($1)")
+        .bind(&[staff_yesterday, staff_today])
+        .execute(&pool)
+        .await;
+    let _ = cleanup_close_day_audit_window(&pool, window_start, today).await;
+
+    assert!(res.failures.is_empty(), "Tidak boleh ada error: {:?}", res.failures);
+    assert!(
+        res.closed.iter().any(|s| s.business_date == yesterday.to_string()),
+        "Tanggal lampau harus tetap ditutup otomatis saat DEMO_MODE"
+    );
+    assert!(
+        !res.closed.iter().any(|s| s.business_date == today.to_string()),
+        "Hari ini tidak boleh ditutup otomatis saat DEMO_MODE"
+    );
+    assert!(
+        res.skipped_dates.iter().any(|d| d.contains(&today.to_string()) && d.contains("DEMO_MODE")),
+        "Harus mencatat alasan DEMO_MODE di skipped_dates"
+    );
+    assert_eq!(status_yesterday, "expired");
+    assert_eq!(status_today, "issued");
+    assert_eq!(audit_today, 0);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_close_day_demo_mode_allows_explicit_past_date(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2033, 6, 8).unwrap();
+    let yesterday = NaiveDate::from_ymd_opt(2033, 6, 7).unwrap();
+    let now = today
+        .and_hms_opt(17, 0, 0)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+    cleanup_close_day_audit_window(&pool, yesterday, yesterday).await?;
+
+    let (staff_id, other_id) = insert_test_staff_pair(&pool, "CDDMP", uid).await?;
+    let v_id = insert_issued_voucher_for_close_day(
+        &pool,
+        staff_id,
+        yesterday,
+        &format!("cddmp_{}", uid),
+    )
+    .await?;
+
+    let res = run_close_day_at_with_mode(&pool, Some(yesterday), now, true).await;
+    let status: String = sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+        .bind(v_id)
+        .fetch_one(&pool)
+        .await?;
+
+    cleanup_staff_and_vouchers(&pool, &[staff_id, other_id], yesterday).await;
+    let _ = cleanup_close_day_audit_window(&pool, yesterday, yesterday).await;
+
+    assert!(res.is_ok(), "DEMO_MODE harus tetap mengizinkan penutupan tanggal lampau");
+    assert_eq!(status, "expired");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "butuh TEST_DATABASE_URL"]
+async fn test_close_day_demo_mode_rejects_future_date(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, _) = get_test_pool_and_cfg().await;
+    let uid = unique_id();
+    let wib = FixedOffset::east_opt(7 * 3600).unwrap();
+    let today = NaiveDate::from_ymd_opt(2033, 6, 8).unwrap();
+    let tomorrow = NaiveDate::from_ymd_opt(2033, 6, 9).unwrap();
+    let now = today
+        .and_hms_opt(17, 0, 0)
+        .unwrap()
+        .and_local_timezone(wib)
+        .unwrap();
+    cleanup_close_day_audit_window(&pool, tomorrow, tomorrow).await?;
+
+    let (staff_id, other_id) = insert_test_staff_pair(&pool, "CDDMF", uid).await?;
+    let v_id = insert_issued_voucher_for_close_day(
+        &pool,
+        staff_id,
+        tomorrow,
+        &format!("cddmf_{}", uid),
+    )
+    .await?;
+
+    let res = run_close_day_at_with_mode(&pool, Some(tomorrow), now, true).await;
+    let status: String = sqlx::query_scalar("SELECT status::text FROM vouchers WHERE id = $1")
+        .bind(v_id)
+        .fetch_one(&pool)
+        .await?;
+
+    cleanup_staff_and_vouchers(&pool, &[staff_id, other_id], tomorrow).await;
+    let _ = cleanup_close_day_audit_window(&pool, tomorrow, tomorrow).await;
+
+    assert!(res.is_err(), "DEMO_MODE tetap wajib menolak tanggal masa depan");
+    assert_eq!(status, "issued");
+    Ok(())
 }

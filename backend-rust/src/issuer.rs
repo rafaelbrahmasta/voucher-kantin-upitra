@@ -727,6 +727,56 @@ async fn process_issue_target(
     }
 }
 
+/// Mode eksekusi CLI `issue_vouchers` berdasarkan flag manual dan konfigurasi `VOUCHER_AUTO_ISSUE_ENABLED`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliIssueMode {
+    /// Tanpa flag manual dan `VOUCHER_AUTO_ISSUE_ENABLED=false`: dilewati tanpa menerbitkan.
+    AutoDisabled,
+    /// Tanpa flag manual dan `VOUCHER_AUTO_ISSUE_ENABLED=true`: hanya staf `auto_issue = true`.
+    AutoOnly,
+    /// Ada `--force` atau `--resend`: terbit manual ke semua staf aktif.
+    ManualAllActive,
+}
+
+/// Menentukan mode CLI `issue_vouchers`.
+/// Hanya `--force` atau `--resend` yang dianggap opsi manual; tanpa flag atau hanya `--date`
+/// tetap mode otomatis dan wajib mematuhi `VOUCHER_AUTO_ISSUE_ENABLED`.
+pub fn resolve_cli_issue_mode(
+    auto_issue_enabled: bool,
+    force: bool,
+    resend: bool,
+) -> CliIssueMode {
+    if force || resend {
+        CliIssueMode::ManualAllActive
+    } else if auto_issue_enabled {
+        CliIssueMode::AutoOnly
+    } else {
+        CliIssueMode::AutoDisabled
+    }
+}
+
+/// Menjalankan penerbitan untuk CLI `issue_vouchers`:
+/// - `Ok(None)` bila mode otomatis dan `VOUCHER_AUTO_ISSUE_ENABLED=false` (dilewati aman).
+/// - Mode otomatis memproses hanya staf `is_active = true AND auto_issue = true` tanpa `force`/`resend`.
+/// - Mode manual (`force` atau `resend`) memproses semua staf aktif.
+pub async fn run_cli_issue_vouchers(
+    pool: &PgPool,
+    cfg: &Config,
+    target_date: Option<NaiveDate>,
+    force: bool,
+    resend: bool,
+) -> Result<Option<IssueSummary>, String> {
+    match resolve_cli_issue_mode(cfg.voucher_auto_issue_enabled, force, resend) {
+        CliIssueMode::AutoDisabled => Ok(None),
+        CliIssueMode::AutoOnly => run_auto_issue_vouchers(pool, cfg, target_date)
+            .await
+            .map(Some),
+        CliIssueMode::ManualAllActive => run_issue_vouchers(pool, cfg, target_date, force, resend)
+            .await
+            .map(Some),
+    }
+}
+
 pub async fn run_issue_vouchers(
     pool: &PgPool,
     cfg: &Config,
