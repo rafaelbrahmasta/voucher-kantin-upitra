@@ -5,6 +5,7 @@ pub mod cookies;
 pub mod crypto;
 pub mod csrf;
 pub mod db;
+pub mod demo_seed;
 pub mod employee_importer;
 pub mod employee_normalization;
 pub mod issuer;

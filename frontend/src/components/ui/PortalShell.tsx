@@ -71,7 +71,7 @@ export function PortalShell({
 
       {/* Category group */}
       {categories.length > 0 && (
-        <div className="mt-6 pt-5 border-t border-slate-100">
+        <div className="mt-6 pt-5 border-t border-line">
           <p className="text-[11px] font-semibold text-ink-muted uppercase tracking-widest px-3 mb-2.5">
             {categoriesTitle}
           </p>
@@ -87,9 +87,9 @@ export function PortalShell({
       )}
 
       {/* Mobile-only account summary + logout inside drawer */}
-      <div className="mt-auto pt-5 border-t border-slate-100 lg:hidden">
+      <div className="mt-auto pt-5 border-t border-line lg:hidden">
         <div className="px-2 py-2 flex items-center gap-3">
-          <div className="w-9 h-9 rounded-full bg-brand-blue text-white flex items-center justify-center font-bold text-xs shrink-0">
+          <div className="w-9 h-9 rounded-full bg-accent text-white flex items-center justify-center font-bold text-xs shrink-0">
             {userInitials}
           </div>
           <div className="min-w-0 flex-1">
@@ -111,7 +111,7 @@ export function PortalShell({
             type="button"
             onClick={() => setSidebarOpen(true)}
             aria-label="Buka menu navigasi"
-            className="lg:hidden min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-ink-secondary hover:bg-slate-100 transition-colors"
+            className="lg:hidden min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-ink-secondary hover:bg-frame-bg transition-colors"
           >
             <Menu className="w-5 h-5" strokeWidth={1.5} />
           </button>
@@ -121,9 +121,9 @@ export function PortalShell({
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <span className="font-extrabold text-[15px] text-ink leading-tight truncate">
-                  {brandFirst} <span className="text-brand-blue">{brandSecond}</span>
+                  {brandFirst} <span className="text-accent-text">{brandSecond}</span>
                 </span>
-                <span className="text-[10px] bg-slate-100 text-ink-secondary border border-line px-1.5 py-0.5 rounded-md font-semibold">
+                <span className="text-[10px] bg-frame-bg text-ink-secondary border border-line px-1.5 py-0.5 rounded-md font-semibold">
                   {brandVersion}
                 </span>
               </div>
@@ -143,13 +143,13 @@ export function PortalShell({
           </div>
 
           <div className="hidden sm:flex items-center gap-2.5 pl-2 md:border-l md:border-line">
-            <div className="w-9 h-9 rounded-full bg-brand-blue text-white flex items-center justify-center font-bold text-sm shrink-0">
+            <div className="w-9 h-9 rounded-full bg-accent text-white flex items-center justify-center font-bold text-sm shrink-0">
               {userInitials}
             </div>
             <div className="min-w-0 max-w-[190px]">
               <div className="flex items-center gap-1.5">
                 <span className="text-xs font-bold text-ink truncate">{userName}</span>
-                <span className="text-[10px] bg-blue-50 text-brand-blue border border-blue-100 px-2 py-0.5 rounded-md font-semibold shrink-0">
+                <span className="text-[10px] bg-accent-soft text-accent-text border border-accent/20 px-2 py-0.5 rounded-md font-semibold shrink-0">
                   {userRoleLabel}
                 </span>
               </div>
@@ -193,14 +193,14 @@ export function PortalShell({
             <div className="flex items-center gap-2.5 min-w-0">
               <BrandLogo variant="mark" size="sm" src={brandLogoSrc} />
               <span className="font-extrabold text-sm text-ink truncate">
-                {brandFirst} <span className="text-brand-blue">{brandSecond}</span>
+                {brandFirst} <span className="text-accent-text">{brandSecond}</span>
               </span>
             </div>
             <button
               type="button"
               onClick={() => setSidebarOpen(false)}
               aria-label="Tutup menu navigasi"
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-ink-secondary hover:bg-slate-100"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-ink-secondary hover:bg-frame-bg"
             >
               <X className="w-5 h-5" strokeWidth={1.5} />
             </button>

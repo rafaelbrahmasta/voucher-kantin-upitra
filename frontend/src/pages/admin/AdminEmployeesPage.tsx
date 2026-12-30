@@ -12,7 +12,6 @@ import {
   FileDown,
   FileSpreadsheet,
   Filter,
-  IdCard,
   Loader2,
   Mail,
   Plus,
@@ -20,7 +19,6 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  ShieldAlert,
   Users,
   X,
 } from 'lucide-react'
@@ -36,7 +34,7 @@ import {
   EmployeeSummaryResponse,
 } from '../../types/employees'
 
-type TabKey = '' | EmployeeCategory
+type TabKey = '' | 'dosen' | 'tendik' | 'staf'
 
 const KATEGORI_LABEL: Record<EmployeeCategory, string> = {
   dosen_tetap: 'Dosen Tetap',
@@ -49,15 +47,13 @@ export default function AdminEmployeesPage() {
 
   // URL-synced filters
   const qParam = searchParams.get('q') || ''
-  const kategoriParam = (searchParams.get('kategori') || '') as TabKey
+  const kategoriParam = (searchParams.get('category') || '') as TabKey
+  const showInactive = searchParams.get('include_inactive') === 'true'
   const fakultasParam = searchParams.get('fakultas') || ''
   const prodiParam = searchParams.get('prodi') || ''
   const unitKerjaParam = searchParams.get('unit_kerja') || ''
   const jabFungParam = searchParams.get('jabatan_fungsional') || ''
-  const isActiveParam = searchParams.get('is_active') || ''
   const hasEmailParam = searchParams.get('has_email') || ''
-  const perluTinjauanParam = searchParams.get('perlu_tinjauan') || ''
-  const nidnPinjamParam = searchParams.get('nidn_pinjam') || ''
   const sortByParam = searchParams.get('sort_by') || ''
   const sortDirParam = (searchParams.get('sort_dir') || 'asc').toLowerCase()
   const pageParam = Math.max(1, Number(searchParams.get('page') || '1') || 1)
@@ -134,15 +130,13 @@ export default function AdminEmployeesPage() {
       setError('')
       const res = await employeesApi.list({
         q: qParam || undefined,
-        kategori: kategoriParam || undefined,
+        category: kategoriParam || undefined,
+        active_only: showInactive ? 'false' : 'true',
         fakultas: fakultasParam || undefined,
         prodi: prodiParam || undefined,
         unit_kerja: unitKerjaParam || undefined,
         jabatan_fungsional: jabFungParam || undefined,
-        is_active: isActiveParam || undefined,
         has_email: hasEmailParam || undefined,
-        perlu_tinjauan: perluTinjauanParam || undefined,
-        nidn_pinjam: nidnPinjamParam || undefined,
         sort_by: sortByParam || undefined,
         sort_dir: sortByParam ? sortDirParam : undefined,
         page: pageParam,
@@ -159,14 +153,12 @@ export default function AdminEmployeesPage() {
   }, [
     qParam,
     kategoriParam,
+    showInactive,
     fakultasParam,
     prodiParam,
     unitKerjaParam,
     jabFungParam,
-    isActiveParam,
     hasEmailParam,
-    perluTinjauanParam,
-    nidnPinjamParam,
     sortByParam,
     sortDirParam,
     pageParam,
@@ -201,9 +193,9 @@ export default function AdminEmployeesPage() {
       return <ArrowUpDown className="w-3.5 h-3.5 text-ink-muted/70 shrink-0" />
     }
     return sortDirParam === 'asc' ? (
-      <ArrowUp className="w-3.5 h-3.5 text-brand-blue shrink-0" />
+      <ArrowUp className="w-3.5 h-3.5 text-accent-text shrink-0" />
     ) : (
-      <ArrowDown className="w-3.5 h-3.5 text-brand-blue shrink-0" />
+      <ArrowDown className="w-3.5 h-3.5 text-accent-text shrink-0" />
     )
   }
 
@@ -247,19 +239,17 @@ export default function AdminEmployeesPage() {
 
   const resetAllFilters = () => {
     setSearchDraft('')
-    setSearchParams(kategoriParam ? { kategori: kategoriParam } : {}, { replace: true })
+    setSearchParams(kategoriParam ? { category: kategoriParam } : {}, { replace: true })
   }
 
   const hasActiveFilters = Boolean(
     qParam ||
+      showInactive ||
       fakultasParam ||
       prodiParam ||
       unitKerjaParam ||
       jabFungParam ||
-      isActiveParam ||
-      hasEmailParam ||
-      perluTinjauanParam ||
-      nidnPinjamParam
+      hasEmailParam
   )
 
   const handleFakultasChange = (val: string) => {
@@ -285,8 +275,10 @@ export default function AdminEmployeesPage() {
     updateParams({ prodi: val })
   }
 
+  const isTendikCategory = kategoriParam === 'tendik' || kategoriParam === 'staf'
+
   const isTendikEmptyState =
-    kategoriParam === 'tendik' &&
+    isTendikCategory &&
     !loading &&
     employees.length === 0 &&
     !hasActiveFilters &&
@@ -316,16 +308,16 @@ export default function AdminEmployeesPage() {
             <a
               href={employeesApi.getTemplateUrl()}
               download="template_tendik.xlsx"
-              className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-surface hover:bg-slate-50 border border-line text-xs font-semibold text-ink transition-colors"
+              className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-surface hover:bg-frame-bg border border-line text-xs font-semibold text-ink transition-colors"
             >
-              <FileDown className="w-4 h-4 text-brand-blue" strokeWidth={1.5} />
+              <FileDown className="w-4 h-4 text-accent-text" strokeWidth={1.5} />
               <span>Template Tendik</span>
             </a>
 
             <button
               type="button"
               onClick={() => setImportModalOpen(true)}
-              className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-surface hover:bg-blue-50 border border-line hover:border-blue-200 text-xs font-semibold text-brand-blue transition-colors cursor-pointer"
+              className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-surface hover:bg-accent-soft border border-line hover:border-accent/30 text-xs font-semibold text-accent-text transition-colors cursor-pointer"
             >
               <FileSpreadsheet className="w-4 h-4" strokeWidth={1.5} />
               <span>Import Excel/CSV</span>
@@ -349,7 +341,7 @@ export default function AdminEmployeesPage() {
                   employee: null,
                 })
               }
-              className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-brand-blue hover:bg-brand-blue-hover text-white text-xs font-semibold shadow-card transition-colors cursor-pointer"
+              className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-semibold shadow-card transition-colors cursor-pointer"
             >
               <Plus className="w-4 h-4" strokeWidth={1.5} />
               <span>Tambah Pegawai</span>
@@ -366,7 +358,7 @@ export default function AdminEmployeesPage() {
       )}
 
       {/* KPI Stat Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <StatCard
           highlighted
           label="Total Pegawai"
@@ -377,9 +369,9 @@ export default function AdminEmployeesPage() {
           footerText={`${summary?.per_kategori.dosen_tetap ?? 0} tetap · ${summary?.per_kategori.dosen_tidak_tetap ?? 0} DTT · ${summary?.per_kategori.tendik ?? 0} tendik`}
         />
         <StatCard
-          label="Pegawai Aktif"
-          value={summary?.aktif ?? '—'}
-          unit="orang"
+          label="Pegawai Aktif di UPITRA"
+          value={summary ? `${summary.aktif}` : '—'}
+          unit="orang aktif"
           badge={
             summary
               ? {
@@ -390,30 +382,7 @@ export default function AdminEmployeesPage() {
           }
           icon={CheckCircle2}
           iconTone="emerald"
-          footerText={`${summary?.dosen_aktif ?? 0} dosen aktif · ${summary?.tendik_aktif ?? 0} tendik aktif`}
-        />
-        <StatCard
-          label="Perlu Tinjauan"
-          value={summary?.perlu_tinjauan ?? '—'}
-          unit="record"
-          badge={
-            summary && summary.perlu_tinjauan > 0
-              ? { text: 'Cek Manual', tone: 'amber' }
-              : { text: 'Bersih', tone: 'emerald' }
-          }
-          icon={ShieldAlert}
-          iconTone="amber"
-          footerText="Klik untuk filter perlu tinjauan"
-          footerTo="/admin/pegawai?perlu_tinjauan=true"
-        />
-        <StatCard
-          label="Pinjam NIDN"
-          value={summary?.nidn_pinjam ?? '—'}
-          unit="dosen"
-          icon={IdCard}
-          iconTone="indigo"
-          footerText="Sementara kategori DTT"
-          footerTo="/admin/pegawai?nidn_pinjam=true"
+          footerText={`${summary?.dosen_aktif ?? 0} dosen · ${summary?.tendik_aktif ?? 0} tendik`}
         />
       </div>
 
@@ -421,14 +390,10 @@ export default function AdminEmployeesPage() {
       <div className="flex flex-wrap items-center gap-2 border-b border-line pb-3">
         {(
           [
-            { key: '', label: 'Semua', count: summary?.total },
-            { key: 'dosen_tetap', label: 'Dosen Tetap', count: summary?.per_kategori.dosen_tetap },
-            {
-              key: 'dosen_tidak_tetap',
-              label: 'Dosen Tidak Tetap',
-              count: summary?.per_kategori.dosen_tidak_tetap,
-            },
-            { key: 'tendik', label: 'Tendik', count: summary?.per_kategori.tendik },
+            { key: '', label: 'Semua', count: summary?.aktif },
+            { key: 'dosen', label: 'Dosen', count: summary?.dosen_aktif },
+            { key: 'tendik', label: 'Tendik', count: summary?.tendik_aktif },
+            { key: 'staf', label: 'Staf', count: summary?.tendik_aktif },
           ] as Array<{ key: TabKey; label: string; count?: number }>
         ).map((tab) => {
           const active = kategoriParam === tab.key
@@ -436,18 +401,19 @@ export default function AdminEmployeesPage() {
             <button
               key={tab.key || 'all'}
               type="button"
-              onClick={() => updateParams({ kategori: tab.key || null })}
+              title={tab.key === 'staf' ? 'Data staf mengikuti kategori tenaga kependidikan (tendik)' : undefined}
+              onClick={() => updateParams({ category: tab.key || null })}
               className={`min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer border ${
                 active
-                  ? 'bg-brand-blue text-white border-brand-blue shadow-card'
-                  : 'bg-surface text-ink-secondary border-line hover:text-ink hover:bg-slate-50'
+                  ? 'bg-accent text-white border-accent shadow-card'
+                  : 'bg-surface text-ink-secondary border-line hover:text-ink hover:bg-frame-bg'
               }`}
             >
               <span>{tab.label}</span>
               {tab.count !== undefined && (
                 <span
                   className={`px-2 py-0.5 rounded-full text-[11px] tabular-nums ${
-                    active ? 'bg-white/20 text-white' : 'bg-slate-100 text-ink-secondary'
+                    active ? 'bg-surface/20 text-white' : 'bg-frame-bg text-ink-secondary'
                   }`}
                 >
                   {tab.count}
@@ -462,7 +428,7 @@ export default function AdminEmployeesPage() {
       <Card padding="md" className="space-y-3">
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2 text-xs font-bold text-ink">
-            <Filter className="w-4 h-4 text-brand-blue" />
+            <Filter className="w-4 h-4 text-accent-text" />
             <span>Filter &amp; Pencarian Pegawai</span>
           </div>
           <div className="flex items-center gap-2">
@@ -482,7 +448,7 @@ export default function AdminEmployeesPage() {
                 loadList()
                 loadMetadata()
               }}
-              className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink-secondary hover:text-brand-blue px-2.5 py-1 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink-secondary hover:text-accent-text px-2.5 py-1 rounded-lg hover:bg-frame-bg transition-colors cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               <span>Muat Ulang</span>
@@ -498,8 +464,8 @@ export default function AdminEmployeesPage() {
               type="text"
               value={searchDraft}
               onChange={(e) => setSearchDraft(e.target.value)}
-              placeholder="Cari nama, NIDN, prodi, unit..."
-              className="w-full pl-9 pr-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+              placeholder="Cari nama, NIDN/NIP, atau email..."
+              className="w-full pl-9 pr-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-accent/20 focus:border-accent"
             />
           </div>
 
@@ -508,7 +474,7 @@ export default function AdminEmployeesPage() {
             value={fakultasParam}
             onChange={(e) => handleFakultasChange(e.target.value)}
             aria-label="Filter Fakultas"
-            className="w-full px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-accent/20 focus:border-accent"
           >
             <option value="">Semua Fakultas</option>
             {(filtersMeta?.fakultas || []).map((f) => (
@@ -523,7 +489,7 @@ export default function AdminEmployeesPage() {
             value={prodiSelectValue}
             onChange={(e) => handleProdiChange(e.target.value)}
             aria-label="Filter Program Studi"
-            className="w-full px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-accent/20 focus:border-accent"
           >
             <option value="">
               {fakultasParam ? `Semua Prodi (${fakultasParam})` : 'Semua Program Studi'}
@@ -550,7 +516,7 @@ export default function AdminEmployeesPage() {
             value={unitKerjaParam}
             onChange={(e) => updateParams({ unit_kerja: e.target.value || null })}
             aria-label="Filter Unit Kerja"
-            className="w-full px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-accent/20 focus:border-accent"
           >
             <option value="">Semua Unit Kerja (Tendik)</option>
             {(filtersMeta?.unit_kerja || []).map((u) => (
@@ -565,7 +531,7 @@ export default function AdminEmployeesPage() {
             value={jabFungParam}
             onChange={(e) => updateParams({ jabatan_fungsional: e.target.value || null })}
             aria-label="Filter Jabatan Fungsional"
-            className="w-full px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-accent/20 focus:border-accent"
           >
             <option value="">Semua Jabatan Fungsional</option>
             {(filtersMeta?.jabatan_fungsional || ['Belum ada']).map((jf) => {
@@ -578,53 +544,30 @@ export default function AdminEmployeesPage() {
             })}
           </select>
 
-          {/* Status Aktif */}
-          <select
-            value={isActiveParam}
-            onChange={(e) => updateParams({ is_active: e.target.value || null })}
-            aria-label="Filter Status Aktif"
-            className="w-full px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
-          >
-            <option value="">Semua Status Aktif</option>
-            <option value="true">Aktif Saja</option>
-            <option value="false">Nonaktif Saja</option>
-          </select>
-
           {/* Status Email */}
           <select
             value={hasEmailParam}
             onChange={(e) => updateParams({ has_email: e.target.value || null })}
             aria-label="Filter Email"
-            className="w-full px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+            className="w-full px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink focus:outline-none focus:bg-surface focus:ring-2 focus:ring-accent/20 focus:border-accent"
           >
             <option value="">Semua Status Email</option>
             <option value="true">Email Sudah Ada</option>
             <option value="false">Email Belum Ada</option>
           </select>
 
-          {/* Quick checkbox toggles */}
-          <div className="flex items-center gap-3 px-3 py-2 rounded-xl border border-line bg-subtle/50">
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-ink cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={perluTinjauanParam === 'true'}
-                onChange={(e) =>
-                  updateParams({ perlu_tinjauan: e.target.checked ? 'true' : null })
-                }
-                className="rounded border-slate-300 text-amber-500 focus:ring-amber-500"
-              />
-              <span>Perlu tinjauan</span>
-            </label>
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-ink cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={nidnPinjamParam === 'true'}
-                onChange={(e) => updateParams({ nidn_pinjam: e.target.checked ? 'true' : null })}
-                className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-              />
-              <span>Pinjam NIDN</span>
-            </label>
-          </div>
+          {/* Toggle data nonaktif */}
+          <label className="flex items-center gap-2 px-3 py-2 rounded-xl border border-line bg-subtle/50 text-xs font-medium text-ink cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={showInactive}
+              onChange={(e) =>
+                updateParams({ include_inactive: e.target.checked ? 'true' : null })
+              }
+              className="rounded border-line text-accent focus:ring-accent"
+            />
+            <span>Tampilkan nonaktif</span>
+          </label>
         </div>
       </Card>
 
@@ -648,7 +591,7 @@ export default function AdminEmployeesPage() {
       {/* Tendik Empty State vs Data Table */}
       {isTendikEmptyState ? (
         <Card padding="lg" className="text-center py-12 space-y-4">
-          <div className="w-12 h-12 rounded-2xl bg-blue-50 border border-blue-100 text-brand-blue flex items-center justify-center mx-auto">
+          <div className="w-12 h-12 rounded-2xl bg-accent-soft border border-accent/20 text-accent-text flex items-center justify-center mx-auto">
             <Users className="w-6 h-6" strokeWidth={1.5} />
           </div>
           <div className="max-w-md mx-auto space-y-1.5">
@@ -664,7 +607,7 @@ export default function AdminEmployeesPage() {
             <a
               href={employeesApi.getTemplateUrl()}
               download="template_tendik.xlsx"
-              className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-line bg-surface hover:bg-slate-50 text-xs font-semibold text-brand-blue"
+              className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-line bg-surface hover:bg-frame-bg text-xs font-semibold text-accent-text"
             >
               <FileDown className="w-4 h-4" />
               <span>Unduh Template Tendik</span>
@@ -672,7 +615,7 @@ export default function AdminEmployeesPage() {
             <button
               type="button"
               onClick={() => setImportModalOpen(true)}
-              className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-brand-blue hover:bg-brand-blue-hover text-white text-xs font-semibold cursor-pointer"
+              className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-semibold cursor-pointer"
             >
               <FileSpreadsheet className="w-4 h-4" />
               <span>Import Excel / CSV</span>
@@ -709,12 +652,12 @@ export default function AdminEmployeesPage() {
                     <button
                       type="button"
                       onClick={() =>
-                        handleSort(kategoriParam === 'tendik' ? 'unit_kerja' : 'fakultas')
+                        handleSort(isTendikCategory ? 'unit_kerja' : 'fakultas')
                       }
                       className="inline-flex items-center gap-1.5 hover:text-ink cursor-pointer uppercase"
                     >
                       <span>Unit / Fakultas &amp; Prodi</span>
-                      {renderSortIcon(kategoriParam === 'tendik' ? 'unit_kerja' : 'fakultas')}
+                      {renderSortIcon(isTendikCategory ? 'unit_kerja' : 'fakultas')}
                     </button>
                   </th>
                   <th className="py-3.5 px-3">
@@ -742,32 +685,32 @@ export default function AdminEmployeesPage() {
                 </tr>
               </thead>
 
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-line">
                 {loading ? (
                   Array.from({ length: 8 }).map((_, idx) => (
                     <tr key={idx} className="animate-pulse">
                       <td className="py-3.5 px-4">
-                        <div className="h-3.5 bg-slate-200 rounded w-44 mb-1.5" />
-                        <div className="h-2.5 bg-slate-100 rounded w-24" />
+                        <div className="h-3.5 bg-line rounded w-44 mb-1.5" />
+                        <div className="h-2.5 bg-frame-bg rounded w-24" />
                       </td>
                       <td className="py-3.5 px-3">
-                        <div className="h-5 bg-slate-100 rounded-full w-24" />
+                        <div className="h-5 bg-frame-bg rounded-full w-24" />
                       </td>
                       <td className="py-3.5 px-3">
-                        <div className="h-3 bg-slate-200 rounded w-36 mb-1" />
-                        <div className="h-2.5 bg-slate-100 rounded w-28" />
+                        <div className="h-3 bg-line rounded w-36 mb-1" />
+                        <div className="h-2.5 bg-frame-bg rounded w-28" />
                       </td>
                       <td className="py-3.5 px-3">
-                        <div className="h-3 bg-slate-100 rounded w-24" />
+                        <div className="h-3 bg-frame-bg rounded w-24" />
                       </td>
                       <td className="py-3.5 px-3">
-                        <div className="h-5 bg-slate-100 rounded-full w-28" />
+                        <div className="h-5 bg-frame-bg rounded-full w-28" />
                       </td>
                       <td className="py-3.5 px-3">
-                        <div className="h-5 bg-slate-100 rounded-full w-20" />
+                        <div className="h-5 bg-frame-bg rounded-full w-20" />
                       </td>
                       <td className="py-3.5 px-4 text-right">
-                        <div className="h-7 bg-slate-100 rounded-lg w-20 ml-auto" />
+                        <div className="h-7 bg-frame-bg rounded-lg w-20 ml-auto" />
                       </td>
                     </tr>
                   ))
@@ -782,10 +725,10 @@ export default function AdminEmployeesPage() {
                     <tr
                       key={emp.id}
                       onClick={() => setEditModal({ open: true, mode: 'edit', employee: emp })}
-                      className="hover:bg-blue-50/35 transition-colors cursor-pointer group"
+                      className="hover:bg-accent-soft/35 transition-colors cursor-pointer group"
                     >
                       <td className="py-3 px-4">
-                        <div className="font-bold text-ink group-hover:text-brand-blue transition-colors">
+                        <div className="font-bold text-ink group-hover:text-accent-text transition-colors">
                           {emp.nama_lengkap}
                         </div>
                         <div className="text-[11px] text-ink-muted font-mono mt-0.5">
@@ -806,7 +749,6 @@ export default function AdminEmployeesPage() {
                           >
                             {KATEGORI_LABEL[emp.kategori] || emp.kategori}
                           </Badge>
-                          {emp.nidn_pinjam && <Badge tone="indigo">Pinjam NIDN</Badge>}
                         </div>
                       </td>
 
@@ -841,24 +783,9 @@ export default function AdminEmployeesPage() {
                       </td>
 
                       <td className="py-3 px-3">
-                        <div className="flex flex-col items-start gap-1">
-                          <Badge tone={emp.is_active ? 'emerald' : 'rose'} dot>
-                            {emp.is_active ? 'Aktif' : 'Nonaktif'}
-                          </Badge>
-                          {emp.perlu_tinjauan && (
-                            <Badge tone="amber" title={emp.catatan_status || 'Perlu tinjauan admin'}>
-                              Perlu tinjauan
-                            </Badge>
-                          )}
-                          {emp.catatan_status && (
-                            <span
-                              title={emp.catatan_status}
-                              className="text-[10px] text-ink-muted truncate max-w-[180px]"
-                            >
-                              {emp.catatan_status}
-                            </span>
-                          )}
-                        </div>
+                        <Badge tone={emp.is_active ? 'emerald' : 'rose'} dot>
+                          {emp.is_active ? 'Aktif' : 'Nonaktif'}
+                        </Badge>
                       </td>
 
                       <td className="py-3 px-4 text-right">
@@ -885,7 +812,7 @@ export default function AdminEmployeesPage() {
                             type="button"
                             onClick={() => setEditModal({ open: true, mode: 'edit', employee: emp })}
                             aria-label={`Edit ${emp.nama_lengkap}`}
-                            className="p-1.5 rounded-lg border border-line bg-surface hover:bg-blue-50 text-ink-secondary hover:text-brand-blue transition-colors cursor-pointer"
+                            className="p-1.5 rounded-lg border border-line bg-surface hover:bg-accent-soft text-ink-secondary hover:text-accent-text transition-colors cursor-pointer"
                           >
                             <Edit3 className="w-3.5 h-3.5" />
                           </button>
@@ -910,7 +837,7 @@ export default function AdminEmployeesPage() {
                 type="button"
                 disabled={pageParam <= 1 || loading}
                 onClick={() => updateParams({ page: String(pageParam - 1) }, false)}
-                className="min-h-[34px] px-3 py-1 rounded-xl border border-line bg-surface hover:bg-slate-50 disabled:opacity-40 inline-flex items-center gap-1 font-semibold cursor-pointer"
+                className="min-h-[34px] px-3 py-1 rounded-xl border border-line bg-surface hover:bg-frame-bg disabled:opacity-40 inline-flex items-center gap-1 font-semibold cursor-pointer"
               >
                 <ChevronLeft className="w-4 h-4" />
                 <span>Sebelumnya</span>
@@ -919,7 +846,7 @@ export default function AdminEmployeesPage() {
                 type="button"
                 disabled={pageParam >= totalPages || loading}
                 onClick={() => updateParams({ page: String(pageParam + 1) }, false)}
-                className="min-h-[34px] px-3 py-1 rounded-xl border border-line bg-surface hover:bg-slate-50 disabled:opacity-40 inline-flex items-center gap-1 font-semibold cursor-pointer"
+                className="min-h-[34px] px-3 py-1 rounded-xl border border-line bg-surface hover:bg-frame-bg disabled:opacity-40 inline-flex items-center gap-1 font-semibold cursor-pointer"
               >
                 <span>Berikutnya</span>
                 <ChevronRight className="w-4 h-4" />
@@ -943,7 +870,7 @@ export default function AdminEmployeesPage() {
               <button
                 type="button"
                 onClick={() => setToggleTarget(null)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 text-ink-secondary cursor-pointer"
+                className="p-1.5 rounded-lg hover:bg-frame-bg text-ink-secondary cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -975,7 +902,7 @@ export default function AdminEmployeesPage() {
                   value={toggleReason}
                   onChange={(e) => setToggleReason(e.target.value)}
                   required
-                  className="w-full px-3.5 py-2 rounded-xl border border-line bg-surface text-xs text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                  className="w-full px-3.5 py-2 rounded-xl border border-line bg-surface text-xs text-ink focus:outline-none focus:ring-2 focus:ring-accent/20 focus:border-accent"
                 />
               </div>
             </div>
@@ -983,7 +910,7 @@ export default function AdminEmployeesPage() {
               <button
                 type="button"
                 onClick={() => setToggleTarget(null)}
-                className="min-h-[38px] px-4 py-1.5 rounded-xl border border-line text-xs font-semibold text-ink-secondary hover:bg-slate-50 cursor-pointer"
+                className="min-h-[38px] px-4 py-1.5 rounded-xl border border-line text-xs font-semibold text-ink-secondary hover:bg-frame-bg cursor-pointer"
               >
                 Batal
               </button>
@@ -1010,7 +937,7 @@ export default function AdminEmployeesPage() {
           mode={editModal.mode}
           employee={editModal.employee}
           filters={filtersMeta}
-          defaultKategori={kategoriParam || 'tendik'}
+          defaultKategori={kategoriParam === 'dosen' ? 'dosen_tetap' : 'tendik'}
           onClose={() => setEditModal({ open: false, mode: 'edit', employee: null })}
           onSaved={(_, msg) => {
             setEditModal({ open: false, mode: 'edit', employee: null })

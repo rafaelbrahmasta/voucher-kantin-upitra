@@ -1,5 +1,6 @@
 import React, { Suspense, lazy } from 'react'
 import { Routes, Route } from 'react-router-dom'
+import TenantSelectPage from './pages/kasir/TenantSelectPage'
 
 const Fallback = () => (
   <div className="min-h-screen bg-canvas flex items-center justify-center font-sans text-ink-secondary">
@@ -17,14 +18,17 @@ const AdminEmployeesPage = lazy(() => import('./pages/admin/AdminEmployeesPage')
 const AdminStaffPage = lazy(() => import('./pages/admin/AdminStaffPage'))
 const AdminMailPage = lazy(() => import('./pages/admin/AdminMailPage'))
 const AdminTenantsPage = lazy(() => import('./pages/admin/AdminTenantsPage'))
+const AdminTenantDetailPage = lazy(() => import('./pages/admin/AdminTenantDetailPage'))
 const AdminTransactionsPage = lazy(() => import('./pages/admin/AdminTransactionsPage'))
 const AdminVoucherPage = lazy(() => import('./pages/admin/AdminVoucherPage'))
+const AdminAccountsPage = lazy(() => import('./pages/admin/AdminAccountsPage'))
 const AdminLoginPage = lazy(() => import('./pages/admin/AdminLoginPage'))
 
 // Finance Pages (dimuat secara lazy — tidak dimuat pada /scan atau /masuk)
 const FinanceLayout = lazy(() => import('./pages/finance/FinanceLayout'))
 const FinanceDashboard = lazy(() => import('./pages/finance/FinanceDashboard'))
 const FinancePayoutsPage = lazy(() => import('./pages/finance/FinancePayoutsPage'))
+const FinanceAccountsPage = lazy(() => import('./pages/finance/FinanceAccountsPage'))
 const FinanceLoginPage = lazy(() => import('./pages/finance/FinanceLoginPage'))
 
 // Kasir Pages (dimuat secara lazy — tidak menarik kode admin atau finance)
@@ -47,9 +51,11 @@ export default function App() {
         <Route path="staf" element={<Suspense fallback={<Fallback />}><AdminStaffPage /></Suspense>} />
         <Route path="email" element={<Suspense fallback={<Fallback />}><AdminMailPage /></Suspense>} />
         <Route path="tenant" element={<Suspense fallback={<Fallback />}><AdminTenantsPage /></Suspense>} />
+        <Route path="stan/:id" element={<Suspense fallback={<Fallback />}><AdminTenantDetailPage /></Suspense>} />
         <Route path="transaksi" element={<Suspense fallback={<Fallback />}><AdminTransactionsPage /></Suspense>} />
         <Route path="voucher" element={<Suspense fallback={<Fallback />}><AdminVoucherPage /></Suspense>} />
         <Route path="vouchers" element={<Suspense fallback={<Fallback />}><AdminVoucherPage /></Suspense>} />
+        <Route path="akun" element={<Suspense fallback={<Fallback />}><AdminAccountsPage /></Suspense>} />
       </Route>
 
       {/* Finance Routes (lazy) */}
@@ -59,10 +65,12 @@ export default function App() {
         <Route path="pencairan" element={<Suspense fallback={<Fallback />}><FinancePayoutsPage /></Suspense>} />
         <Route path="payouts" element={<Suspense fallback={<Fallback />}><FinancePayoutsPage /></Suspense>} />
         <Route path="transaksi" element={<Suspense fallback={<Fallback />}><AdminTransactionsPage /></Suspense>} />
+        <Route path="akun" element={<Suspense fallback={<Fallback />}><FinanceAccountsPage /></Suspense>} />
       </Route>
 
       {/* Kasir / Scanner Routes (lazy) */}
       <Route path="/scan/masuk" element={<Suspense fallback={<Fallback />}><KasirLoginPage /></Suspense>} />
+      <Route path="/scan/tenant-select" element={<TenantSelectPage />} />
       <Route path="/scan" element={<Suspense fallback={<Fallback />}><ScanPage /></Suspense>} />
 
       {/* Fallback route */}

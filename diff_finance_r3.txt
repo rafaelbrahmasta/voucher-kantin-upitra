@@ -1,0 +1,129 @@
+﻿commit 97352abcb4cd18504891598ec913ab7e6a7c1f74
+Author: hendra050 <kingofdevil157@gmail.com>
+Date:   Fri Dec 18 10:01:39 2026 +0700
+
+    feat: halaman detail stan admin, log harian, riwayat scan dan pencairan per stan (R3+R4)
+
+diff --git a/backend-rust/src/routes/finance.rs b/backend-rust/src/routes/finance.rs
+index 9bf3548..e005264 100644
+--- a/backend-rust/src/routes/finance.rs
++++ b/backend-rust/src/routes/finance.rs
+@@ -169,6 +169,64 @@ pub async fn handle_finance_summary(
+     })))
+ }
+ 
++/// Baris tunggakan (arrears) yang belum diambil untuk satu tanggal acuan.
++/// Dipakai bersama oleh halaman pencairan dan detail stan agar perhitungannya tunggal.
++#[derive(Debug, Clone)]
++pub struct ArrearsRow {
++    pub tenant_id: i64,
++    pub business_date: chrono::NaiveDate,
++    pub count: i64,
++    pub amount: i64,
++}
++
++/// Ambil tunggakan: tanggal sebelum `reference_date` (maksimal 31 hari ke belakang)
++/// yang memiliki voucher 'used' tetapi belum terbayar. Bila `tenant_id` diisi,
++/// hasil dibatasi untuk stan tersebut.
++pub async fn load_arrears_rows(
++    pool: &sqlx::PgPool,
++    reference_date: chrono::NaiveDate,
++    tenant_id: Option<i64>,
++) -> Result<Vec<ArrearsRow>, sqlx::Error> {
++    use sqlx::Row;
++    let arrears_sql = r#"
++        SELECT v.used_by_tenant_id AS tenant_id,
++               v.voucher_date AS business_date,
++               count(*)::bigint AS count,
++               COALESCE(sum(v.amount), 0)::bigint AS amount
++        FROM vouchers v
++        LEFT JOIN settlements s
++            ON s.tenant_id = v.used_by_tenant_id
++           AND s.business_date = v.voucher_date
++        WHERE v.status = 'used'
++          AND v.used_by_tenant_id IS NOT NULL
++          AND v.voucher_date < $1::date
++          AND v.voucher_date >= $1::date - 31
++          AND ($2::bigint IS NULL OR v.used_by_tenant_id = $2)
++          AND (
++              s.id IS NULL
++              OR (s.status = 'ready'::settlement_status AND s.payout_id IS NULL)
++          )
++        GROUP BY v.used_by_tenant_id, v.voucher_date
++        ORDER BY v.used_by_tenant_id ASC, v.voucher_date ASC
++    "#;
++
++    let rows = sqlx::query(arrears_sql)
++        .bind(reference_date)
++        .bind(tenant_id)
++        .fetch_all(pool)
++        .await?;
++
++    Ok(rows
++        .into_iter()
++        .map(|r| ArrearsRow {
++            tenant_id: r.get("tenant_id"),
++            business_date: r.get("business_date"),
++            count: r.get("count"),
++            amount: r.get("amount"),
++        })
++        .collect())
++}
++
+ pub async fn handle_finance_payouts(
+     State(state): State<Arc<AppState>>,
+     Query(query): Query<DateQuery>,
+@@ -247,44 +305,23 @@ pub async fn handle_finance_payouts(
+     // Tunggakan: tanggal SEBELUM tanggal yang dilihat (maksimal 31 hari ke belakang)
+     // yang memiliki voucher 'used' tetapi belum terbayar. Dianggap belum terbayar bila
+     // settlement belum dibuat, atau settlement masih 'ready' dan belum tertaut payout.
+-    let arrears_sql = r#"
+-        SELECT v.used_by_tenant_id AS tenant_id,
+-               v.voucher_date AS business_date,
+-               count(*)::bigint AS count,
+-               COALESCE(sum(v.amount), 0)::bigint AS amount
+-        FROM vouchers v
+-        LEFT JOIN settlements s
+-            ON s.tenant_id = v.used_by_tenant_id
+-           AND s.business_date = v.voucher_date
+-        WHERE v.status = 'used'
+-          AND v.used_by_tenant_id IS NOT NULL
+-          AND v.voucher_date < $1::date
+-          AND v.voucher_date >= $1::date - 31
+-          AND (
+-              s.id IS NULL
+-              OR (s.status = 'ready'::settlement_status AND s.payout_id IS NULL)
+-          )
+-        GROUP BY v.used_by_tenant_id, v.voucher_date
+-        ORDER BY v.used_by_tenant_id ASC, v.voucher_date ASC
+-    "#;
+-
+-    let arrears_rows = sqlx::query(arrears_sql)
+-        .bind(&date_str)
+-        .fetch_all(&state.pool)
++    let reference_date = chrono::NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
++        .map_err(internal_error)?;
++    let arrears_rows = load_arrears_rows(&state.pool, reference_date, None)
+         .await
+         .map_err(internal_error)?;
+ 
+     let mut arrears_by_tenant: std::collections::HashMap<i64, Vec<(String, i64, i64)>> =
+         std::collections::HashMap::new();
+     for r in &arrears_rows {
+-        let tenant_id: i64 = r.get("tenant_id");
+-        let business_date: chrono::NaiveDate = r.get("business_date");
+-        let count: i64 = r.get("count");
+-        let amount: i64 = r.get("amount");
+         arrears_by_tenant
+-            .entry(tenant_id)
++            .entry(r.tenant_id)
+             .or_default()
+-            .push((business_date.format("%Y-%m-%d").to_string(), count, amount));
++            .push((
++                r.business_date.format("%Y-%m-%d").to_string(),
++                r.count,
++                r.amount,
++            ));
+     }
+ 
+     let mut total_count: i64 = 0;

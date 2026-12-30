@@ -15,14 +15,12 @@ const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '') + '/ap
 
 export interface EmployeesQueryParams {
   q?: string
-  kategori?: string
+  category?: string
+  active_only?: string
   fakultas?: string
   prodi?: string
   unit_kerja?: string
   jabatan_fungsional?: string
-  is_active?: string
-  perlu_tinjauan?: string
-  nidn_pinjam?: string
   has_email?: string
   sort_by?: string
   sort_dir?: string

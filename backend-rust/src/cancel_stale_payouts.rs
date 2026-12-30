@@ -36,28 +36,50 @@ pub async fn run_cancel_stale_payouts(pool: &PgPool) -> Result<CancelStalePayout
 
     let payout_ids: Vec<i64> = rows.iter().map(|r| r.get("id")).collect();
 
-    let released_settlement_count = if payout_ids.is_empty() {
-        0
-    } else {
-        sqlx::query(
-            r#"
-            UPDATE settlements
-            SET payout_id = NULL
-            WHERE payout_id = ANY($1)
-              AND status = 'ready'::settlement_status
-            "#,
-        )
-        .bind(&payout_ids)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            format!(
-                "Gagal melepaskan settlement dari payout yang dibatalkan: {}",
-                e
+    let released_settlement_rows: Vec<(i64, chrono::NaiveDate, i32, i32)> =
+        if payout_ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(
+                r#"
+                UPDATE settlements
+                SET payout_id = NULL
+                WHERE payout_id = ANY($1)
+                  AND status = 'ready'::settlement_status
+                RETURNING id, business_date, voucher_count, total_amount
+                "#,
             )
-        })?
-        .rows_affected()
-    };
+            .bind(&payout_ids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| {
+                format!(
+                    "Gagal melepaskan settlement dari payout yang dibatalkan: {}",
+                    e
+                )
+            })?
+        };
+
+    let released_settlement_count = released_settlement_rows.len() as u64;
+    let released_settlement_ids: Vec<i64> = released_settlement_rows
+        .iter()
+        .map(|(id, ..)| *id)
+        .collect();
+    let released_settlement_dates: Vec<String> = released_settlement_rows
+        .iter()
+        .map(|(_, d, ..)| d.to_string())
+        .collect();
+    let released_settlements: Vec<serde_json::Value> = released_settlement_rows
+        .iter()
+        .map(|(id, business_date, voucher_count, total_amount)| {
+            serde_json::json!({
+                "settlement_id": id,
+                "business_date": business_date.to_string(),
+                "voucher_count": voucher_count,
+                "amount": total_amount,
+            })
+        })
+        .collect();
 
     let mut details = Vec::new();
     let mut payouts_json = Vec::new();
@@ -87,6 +109,9 @@ pub async fn run_cancel_stale_payouts(pool: &PgPool) -> Result<CancelStalePayout
         serde_json::json!({
             "cancelled_count": rows.len(),
             "released_settlement_count": released_settlement_count,
+            "released_settlement_ids": released_settlement_ids,
+            "released_settlement_dates": released_settlement_dates,
+            "released_settlements": released_settlements,
             "payouts": payouts_json,
             "rule": "pending lebih dari 15 menit (now() database) dibatalkan otomatis",
         }),

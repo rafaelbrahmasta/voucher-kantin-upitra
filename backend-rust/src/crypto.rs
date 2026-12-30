@@ -159,6 +159,105 @@ pub fn hash_pairing_code(code: &str) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
+// ── Master Pairing Code Global (Enkripsi Terotentikasi + Hash) ────
+
+pub fn normalize_master_pairing_input(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let raw = trimmed
+        .strip_prefix("UPM1:")
+        .or_else(|| trimmed.strip_prefix("upm1:"))
+        .unwrap_or(trimmed);
+    normalize_pairing_code(raw)
+}
+
+pub fn format_master_qr_payload(code: &str) -> String {
+    format!("UPM1:{}", format_pairing_code(code))
+}
+
+pub fn hash_master_pairing_code(code: &str) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    let payload = format!("upitra-master-code-v1:{}", code);
+    hasher.update(payload.as_bytes());
+    hasher.finalize().to_vec()
+}
+
+fn derive_subkey(qr_key: &[u8], label: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(qr_key).expect("HMAC");
+    mac.update(label);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn xor_keystream(enc_key: &[u8], nonce: &[u8], input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut counter: u32 = 0;
+    while out.len() < input.len() {
+        let mut h = Sha256::new();
+        h.update(enc_key);
+        h.update(nonce);
+        h.update(counter.to_le_bytes());
+        let block = h.finalize();
+        for &kb in block.iter() {
+            if out.len() >= input.len() {
+                break;
+            }
+            let idx = out.len();
+            out.push(input[idx] ^ kb);
+        }
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+pub fn encrypt_master_code(qr_key: &[u8], plain_code: &str) -> String {
+    let enc_key = derive_subkey(qr_key, b"master-code-enc-v1");
+    let mac_key = derive_subkey(qr_key, b"master-code-mac-v1");
+
+    let mut nonce = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut nonce);
+
+    let ct = xor_keystream(&enc_key, &nonce, plain_code.as_bytes());
+    let mut mac = HmacSha256::new_from_slice(&mac_key).expect("HMAC");
+    mac.update(b"MC1|");
+    mac.update(&nonce);
+    mac.update(b"|");
+    mac.update(&ct);
+    let tag_full = mac.finalize().into_bytes();
+    format!(
+        "MC1.{}.{}.{}",
+        B64.encode(nonce),
+        B64.encode(ct),
+        B64.encode(&tag_full[..16])
+    )
+}
+
+pub fn decrypt_master_code(qr_key: &[u8], encrypted: &str) -> Option<String> {
+    let parts: Vec<&str> = encrypted.trim().split('.').collect();
+    if parts.len() != 4 || parts[0] != "MC1" {
+        return None;
+    }
+    let nonce = B64.decode(parts[1]).ok()?;
+    let ct = B64.decode(parts[2]).ok()?;
+    let tag = B64.decode(parts[3]).ok()?;
+    if nonce.len() != 16 || tag.len() != 16 {
+        return None;
+    }
+
+    let enc_key = derive_subkey(qr_key, b"master-code-enc-v1");
+    let mac_key = derive_subkey(qr_key, b"master-code-mac-v1");
+    let mut mac = HmacSha256::new_from_slice(&mac_key).ok()?;
+    mac.update(b"MC1|");
+    mac.update(&nonce);
+    mac.update(b"|");
+    mac.update(&ct);
+    let expected_full = mac.finalize().into_bytes();
+    if !constant_time_eq(&expected_full[..16], &tag) {
+        return None;
+    }
+
+    let plain = xor_keystream(&enc_key, &nonce, &ct);
+    String::from_utf8(plain).ok()
+}
+
 // ── Cookie Sesi HMAC ──────────────────────────────────────────────
 
 fn sign_cookie_payload(secret_key: &[u8], payload: &str) -> String {
@@ -287,7 +386,51 @@ pub fn decode_admin_session(key: &[u8], cookie_val: &str, now_unix: i64) -> Opti
     decode_admin_session_with_meta(key, cookie_val, now_unix).map(|d| d.session)
 }
 
-// Tenant Session: "tenant_id:version:exp_unix"
+// Master Device Session: "device_id:version:exp_unix"
+pub fn master_device_session_key(qr_key: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(qr_key).expect("HMAC");
+    mac.update(b"master-device-session-v1");
+    mac.finalize().into_bytes().to_vec()
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MasterDeviceSession {
+    pub device_id: i64,
+    pub version: i32,
+}
+
+pub fn encode_master_device_session(
+    key: &[u8],
+    sess: &MasterDeviceSession,
+    exp_unix: i64,
+) -> String {
+    let secret = master_device_session_key(key);
+    let payload = format!("{}:{}:{}", sess.device_id, sess.version, exp_unix);
+    sign_cookie_payload(&secret, &payload)
+}
+
+pub fn decode_master_device_session(
+    key: &[u8],
+    cookie_val: &str,
+    now_unix: i64,
+) -> Option<MasterDeviceSession> {
+    let secret = master_device_session_key(key);
+    let payload = verify_cookie_payload(&secret, cookie_val)?;
+    let parts: Vec<&str> = payload.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let device_id: i64 = parts[0].parse().ok()?;
+    let version: i32 = parts[1].parse().ok()?;
+    let exp_unix: i64 = parts[2].parse().ok()?;
+    if now_unix > exp_unix {
+        return None;
+    }
+    Some(MasterDeviceSession { device_id, version })
+}
+
+// Tenant Session: "tenant_id:version:exp_unix" (3 bagian)
+// atau "tenant_id:version:exp_unix:device_id:device_version" (5 bagian untuk perangkat Master)
 pub fn tenant_session_key(qr_key: &[u8]) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(qr_key).expect("HMAC");
     mac.update(b"tenant-session-v1");
@@ -300,17 +443,45 @@ pub struct TenantSession {
     pub version: i32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedTenantSession {
+    pub tenant_id: i64,
+    pub version: i32,
+    pub device_id: Option<i64>,
+    pub device_version: Option<i32>,
+}
+
 pub fn encode_tenant_session(key: &[u8], sess: &TenantSession, exp_unix: i64) -> String {
     let secret = tenant_session_key(key);
     let payload = format!("{}:{}:{}", sess.tenant_id, sess.version, exp_unix);
     sign_cookie_payload(&secret, &payload)
 }
 
-pub fn decode_tenant_session(key: &[u8], cookie_val: &str, now_unix: i64) -> Option<TenantSession> {
+pub fn encode_tenant_session_with_device(
+    key: &[u8],
+    tenant_id: i64,
+    version: i32,
+    exp_unix: i64,
+    device_id: Option<i64>,
+    device_version: Option<i32>,
+) -> String {
+    let secret = tenant_session_key(key);
+    let payload = match (device_id, device_version) {
+        (Some(did), Some(dv)) => format!("{}:{}:{}:{}:{}", tenant_id, version, exp_unix, did, dv),
+        _ => format!("{}:{}:{}", tenant_id, version, exp_unix),
+    };
+    sign_cookie_payload(&secret, &payload)
+}
+
+pub fn decode_tenant_session_with_device(
+    key: &[u8],
+    cookie_val: &str,
+    now_unix: i64,
+) -> Option<DecodedTenantSession> {
     let secret = tenant_session_key(key);
     let payload = verify_cookie_payload(&secret, cookie_val)?;
     let parts: Vec<&str> = payload.split(':').collect();
-    if parts.len() != 3 {
+    if parts.len() != 3 && parts.len() != 5 {
         return None;
     }
     let tenant_id: i64 = parts[0].parse().ok()?;
@@ -321,7 +492,25 @@ pub fn decode_tenant_session(key: &[u8], cookie_val: &str, now_unix: i64) -> Opt
         return None;
     }
 
-    Some(TenantSession { tenant_id, version })
+    let (device_id, device_version) = if parts.len() == 5 {
+        (Some(parts[3].parse().ok()?), Some(parts[4].parse().ok()?))
+    } else {
+        (None, None)
+    };
+
+    Some(DecodedTenantSession {
+        tenant_id,
+        version,
+        device_id,
+        device_version,
+    })
+}
+
+pub fn decode_tenant_session(key: &[u8], cookie_val: &str, now_unix: i64) -> Option<TenantSession> {
+    decode_tenant_session_with_device(key, cookie_val, now_unix).map(|d| TenantSession {
+        tenant_id: d.tenant_id,
+        version: d.version,
+    })
 }
 
 #[cfg(test)]
@@ -512,6 +701,60 @@ mod tests {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         assert_eq!(pkce_s256_challenge(verifier), expected);
+    }
+
+    #[test]
+    fn test_master_code_encrypt_decrypt_and_tamper() {
+        let key = b"dev-only-qr-key-change-me-0123456789abcdef";
+        let plain = "7M4QXP8RTK";
+        let enc = encrypt_master_code(key, plain);
+        assert!(enc.starts_with("MC1."));
+        assert_eq!(decrypt_master_code(key, &enc).as_deref(), Some(plain));
+
+        // Wrong key fails
+        let wrong = b"wrong-key-change-me-0123456789abcdefghij";
+        assert!(decrypt_master_code(wrong, &enc).is_none());
+
+        // Tamper tag fails
+        let mut tampered = enc.clone();
+        let last = if tampered.ends_with('A') { 'B' } else { 'A' };
+        tampered.pop();
+        tampered.push(last);
+        assert!(decrypt_master_code(key, &tampered).is_none());
+
+        // Normalize UPM1 prefix
+        assert_eq!(
+            normalize_master_pairing_input("UPM1:7m4qx-p8rtk").as_deref(),
+            Some(plain)
+        );
+    }
+
+    #[test]
+    fn test_master_device_session_and_tenant_with_device() {
+        let key = b"dev-only-qr-key-change-me-0123456789abcdef";
+        let now = 1_700_000_000;
+        let exp = now + 3600;
+
+        let dev = MasterDeviceSession {
+            device_id: 99,
+            version: 4,
+        };
+        let dev_tok = encode_master_device_session(key, &dev, exp);
+        let dev_dec = decode_master_device_session(key, &dev_tok, now).expect("valid");
+        assert_eq!(dev_dec.device_id, 99);
+        assert_eq!(dev_dec.version, 4);
+
+        let ten_tok = encode_tenant_session_with_device(key, 5, 2, exp, Some(99), Some(4));
+        let ten_dec = decode_tenant_session_with_device(key, &ten_tok, now).expect("valid");
+        assert_eq!(ten_dec.tenant_id, 5);
+        assert_eq!(ten_dec.version, 2);
+        assert_eq!(ten_dec.device_id, Some(99));
+        assert_eq!(ten_dec.device_version, Some(4));
+
+        // Backward compatible 3-part decode
+        let legacy_compat = decode_tenant_session(key, &ten_tok, now).expect("valid");
+        assert_eq!(legacy_compat.tenant_id, 5);
+        assert_eq!(legacy_compat.version, 2);
     }
 }
 

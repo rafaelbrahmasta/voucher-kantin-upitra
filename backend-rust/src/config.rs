@@ -26,6 +26,9 @@ pub struct Config {
     // Pengaman penjadwal otomatis
     pub voucher_auto_issue_enabled: bool,
 
+    // Mode Demo (hanya boleh aktif jika APP_ENV=dev): bypass 16:00 WIB & jam berlaku scan
+    pub demo_mode: bool,
+
     // Integrasi SIMPEG: filter penerbitan voucher berdasarkan kehadiran hari ini.
     pub simpeg_base_url: String,
     pub simpeg_api_key: String,
@@ -97,6 +100,7 @@ impl fmt::Debug for Config {
                 "voucher_auto_issue_enabled",
                 &self.voucher_auto_issue_enabled,
             )
+            .field("demo_mode", &self.demo_mode)
             .field("simpeg_base_url", &self.simpeg_base_url)
             .field(
                 "simpeg_api_key",
@@ -215,6 +219,13 @@ impl Config {
 
     pub fn is_ms_sso_enabled(&self) -> bool {
         self.ms_sso_config_issue().is_none()
+    }
+
+    pub fn validate_demo_mode(demo_mode: bool, env_mode: &str) -> Result<(), String> {
+        if demo_mode && env_mode != "dev" {
+            return Err("KEAMANAN: DEMO_MODE=true tidak diperbolehkan saat APP_ENV bukan 'dev'. Matikan DEMO_MODE atau set APP_ENV=dev.".to_string());
+        }
+        Ok(())
     }
 
     pub fn validate_cookie_samesite(&self) -> Result<(), String> {
@@ -367,6 +378,8 @@ impl Config {
 
         let voucher_auto_issue_enabled =
             parse_bool_env(get_env_val("VOUCHER_AUTO_ISSUE_ENABLED"), false);
+        let demo_mode = parse_bool_env(get_env_val("DEMO_MODE"), false);
+        Self::validate_demo_mode(demo_mode, &env_mode)?;
 
         let simpeg_base_url = get_env_val("SIMPEG_BASE_URL")
             .unwrap_or_else(|| "http://127.0.0.1:5000".to_string())
@@ -471,6 +484,7 @@ impl Config {
             trust_proxy,
             allow_password_login,
             voucher_auto_issue_enabled,
+            demo_mode,
             simpeg_base_url,
             simpeg_api_key,
             simpeg_enabled,
@@ -527,6 +541,7 @@ pub(crate) fn test_config_for_env(env: &str) -> Config {
         trust_proxy: false,
         allow_password_login: env == "dev",
         voucher_auto_issue_enabled: false,
+        demo_mode: false,
         simpeg_base_url: "http://127.0.0.1:5000".to_string(),
         simpeg_api_key: String::new(),
         simpeg_enabled: false,
@@ -663,5 +678,14 @@ mod tests {
         cfg.ms_tenant_id = Some("11111111-2222-3333-4444-555555555555".to_string());
         assert!(cfg.is_ms_sso_enabled());
         assert!(!cfg.trust_proxy);
+    }
+
+    #[test]
+    fn test_demo_mode_rejected_outside_dev() {
+        assert!(Config::validate_demo_mode(false, "prod").is_ok());
+        assert!(Config::validate_demo_mode(false, "dev").is_ok());
+        assert!(Config::validate_demo_mode(true, "dev").is_ok());
+        assert!(Config::validate_demo_mode(true, "prod").is_err());
+        assert!(Config::validate_demo_mode(true, "staging").is_err());
     }
 }

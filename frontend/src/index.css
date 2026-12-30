@@ -1,47 +1,33 @@
+@import './styles/theme.css';
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  --bg-page: #F5F7FA;
-  --bg-surface: #FFFFFF;
-  --bg-subtle: #F8FAFC;
-  --border-subtle: #E5E7EB;
-  --text-primary: #0F172A;
-  --text-secondary: #64748B;
-  --text-muted: #94A3B8;
-  --color-primary: #2563EB;
-  --color-primary-hover: #1D4ED8;
-  --color-primary-soft: #EFF6FF;
-  --color-accent: #F59E0B;
-  --color-accent-hover: #D97706;
-  --color-accent-soft: #FFFBEB;
-  --color-success: #10B981;
-  --color-success-soft: #ECFDF5;
-  --color-danger: #EF4444;
-  --color-danger-soft: #FEF2F2;
-  --color-indigo: #4F46E5;
-
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-  color: var(--text-primary);
-  background-color: var(--bg-page);
-}
-
 @layer base {
+  html {
+    font-family: var(--font-system);
+    color: var(--ink);
+    background-color: var(--frame-bg);
+  }
+
   body {
-    background-color: var(--bg-page);
-    color: var(--text-primary);
+    background-color: var(--frame-bg);
+    color: var(--ink);
     -webkit-font-smoothing: antialiased;
   }
 
-  /* Visible keyboard focus ring for accessibility */
+  /* Visible keyboard focus ring for accessibility (kontras tinggi) */
   a:focus-visible,
   button:focus-visible,
   input:focus-visible,
   select:focus-visible,
-  textarea:focus-visible {
-    outline: 2px solid var(--color-primary);
+  textarea:focus-visible,
+  [role='button']:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--accent) !important;
     outline-offset: 2px;
+    box-shadow: 0 0 0 4px var(--accent-ring);
   }
 }
 
@@ -55,6 +41,101 @@
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+
+  ::view-transition-old(*),
+  ::view-transition-new(*),
+  ::view-transition-group(*) {
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
+  }
+}
+
+/* Native View Transitions recipes for smooth Finance Payouts UI state changes */
+:root {
+  --vt-duration-exit: 150ms;
+  --vt-duration-enter: 210ms;
+  --vt-duration-move: 240ms;
+}
+
+@keyframes vt-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes vt-slide-y {
+  from {
+    transform: translateY(8px);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+/* Keep persistent chrome live and interactive during scoped view transitions */
+html.vt-finance-payouts::view-transition {
+  pointer-events: none;
+}
+
+html.vt-finance-payouts::view-transition-old(root) {
+  display: none;
+}
+
+html.vt-finance-payouts::view-transition-new(root) {
+  animation: none;
+}
+
+/* Sliding active tab pill */
+::view-transition-group(finance-payouts-tab-pill) {
+  animation-duration: var(--vt-duration-move);
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-old(finance-payouts-tab-pill),
+::view-transition-new(finance-payouts-tab-pill) {
+  animation: none;
+  height: 100%;
+}
+
+/* Tab panel crossfade */
+::view-transition-old(finance-tab-content) {
+  animation: var(--vt-duration-exit) ease-in both vt-fade reverse;
+}
+
+::view-transition-new(finance-tab-content) {
+  animation: var(--vt-duration-enter) ease-out 40ms both vt-fade;
+}
+
+/* Tenant detail panel enter/exit/switch */
+::view-transition-group(finance-tenant-detail) {
+  animation-duration: var(--vt-duration-move);
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-old(finance-tenant-detail) {
+  animation:
+    var(--vt-duration-exit) ease-in both vt-fade reverse,
+    var(--vt-duration-exit) ease-in both vt-slide-y reverse;
+}
+
+::view-transition-new(finance-tenant-detail) {
+  animation:
+    var(--vt-duration-enter) ease-out 40ms both vt-fade,
+    var(--vt-duration-move) cubic-bezier(0.22, 1, 0.36, 1) both vt-slide-y;
+}
+
+/* Confirm payout modal step transition */
+::view-transition-old(finance-confirm-modal-body) {
+  animation: var(--vt-duration-exit) ease-in both vt-fade reverse;
+}
+
+::view-transition-new(finance-confirm-modal-body) {
+  animation:
+    var(--vt-duration-enter) ease-out 40ms both vt-fade,
+    var(--vt-duration-move) cubic-bezier(0.22, 1, 0.36, 1) both vt-slide-y;
 }
 
 /* Custom laser animation for QR camera scanner */
@@ -75,4 +156,24 @@
 
 .animate-laser {
   animation: laserSweep 2s ease-in-out infinite;
+}
+
+/* Animasi fade-in + scale-up untuk overlay scan QR berhasil */
+@keyframes scanPopIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.75);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-scan-pop {
+  animation: scanPopIn 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
 }

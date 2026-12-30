@@ -26,7 +26,7 @@ voucher-kantin/
 │   │       └── finance.rs    # Portal Keuangan: ringkasan harian & pencairan stan
 │   ├── Cargo.toml      # Dependensi Rust (Axum, SQLx 0.8, Tokio, Serde, dll)
 │   └── Cargo.lock
-├── frontend/           # Frontend SPA (React 19, TypeScript, Tailwind CSS, Lucide Icons)
+├── frontend/           # Frontend SPA (React 18.3, TypeScript, Tailwind CSS, Lucide Icons)
 │   ├── src/            # Komponen halaman: Kasir Scan, Login, Admin IT, Keuangan
 │   ├── dist/           # Bundle hasil build produksi (disajikan langsung oleh backend Rust)
 │   ├── package.json
@@ -131,14 +131,17 @@ Buka `http://localhost:8080/admin`, lalu klik tombol **"Terbitkan Voucher"** di 
 ```bash
 cd backend-rust
 
-# Mode default (hanya staf yang belum punya voucher atau email_sent_at masih NULL):
+# Mode default / hanya --date (mode otomatis):
+# - Bila VOUCHER_AUTO_ISSUE_ENABLED=false, job berhenti aman (exit 0) tanpa menerbitkan apa pun.
+# - Bila VOUCHER_AUTO_ISSUE_ENABLED=true, hanya memproses staf is_active = true AND auto_issue = true.
 cargo run --bin issue_vouchers
+cargo run --bin issue_vouchers -- --date 2026-11-20
 
-# Opsi --force (-f): HANYA melewati pengecekan akhir pekan/hari libur nasional.
+# Opsi --force (-f): mode manual ke semua staf aktif & melewati pengecekan akhir pekan/hari libur nasional.
 # Voucher yang emailnya sudah terkirim (email_sent_at IS NOT NULL) TIDAK akan dibuat ulang tokennya.
 cargo run --bin issue_vouchers -- --force
 
-# Opsi --resend (-r): Sengaja membuat ulang token untuk seluruh voucher berstatus 'issued'
+# Opsi --resend (-r): mode manual ke semua staf aktif & sengaja membuat ulang token untuk seluruh voucher berstatus 'issued'
 # meskipun emailnya sudah terkirim (misal pembaruan massal jatah hari ini).
 cargo run --bin issue_vouchers -- --resend
 
@@ -176,8 +179,8 @@ cargo run --bin issue_vouchers -- --date 2026-11-20 --force --resend
 
 | Timer | Jadwal | Fungsi |
 |---|---|---|
-| `voucher-issue.timer` | Senin-Jumat 09:55 WIB | Terbit voucher harian |
-| `close-day.timer` | Senin-Jumat 16:05 WIB | Tutup hari & buat settlement |
+| `voucher-issue.timer` | Senin-Jumat 09:55 WIB | Terbit voucher harian (patuh `VOUCHER_AUTO_ISSUE_ENABLED` & hanya `auto_issue=true`) |
+| `close-day.timer` | Senin-Jumat 16:05 WIB | Tutup hari & buat settlement (`--date` / `--date=YYYY-MM-DD` menolak masa depan, hari ini sebelum 16:05 WIB, dan hari ini saat `DEMO_MODE=true`; argumen invalid/hilang gagal langsung) |
 | `cancel-stale-payouts.timer` | Berkala | Batalkan payout pending kedaluwarsa |
 | `verify-audit.timer` | Harian **02:00 WIB** | Verifikasi rantai hash `audit_log`; kirim peringatan admin bila terputus |
 | `backup-db.timer` | Harian **02:30 WIB** | Backup PostgreSQL terenkripsi + retensi N hari |
@@ -259,11 +262,21 @@ cargo test --lib
 ```
 
 ### Integration Tests (8 Skenario Audit & Keamanan C4.1 - C4.8)
-Tes integrasi memerlukan variabel lingkungan `TEST_DATABASE_URL` ke database PostgreSQL khusus tes (nama database wajib memuat kata `test` demi keamanan):
+Tes DB ditandai `#[ignore]`, jadi harus dijalankan dengan `--include-ignored`. Tes memerlukan variabel lingkungan `TEST_DATABASE_URL` yang menunjuk ke database PostgreSQL khusus tes; nama database **wajib** memuat kata `test` (mis. `voucher_test`) atau tes akan menolak berjalan demi keamanan.
+
+Jalankan migrasi otomatis terlebih dahulu (skema akan disiapkan oleh tes), lalu:
 ```bash
 cd backend-rust
-cargo test --test audit_and_security_tests -- --include-ignored
+# PowerShell
+$env:TEST_DATABASE_URL = "postgres://postgres:password@localhost:5432/voucher_test?sslmode=disable"
+cargo test -- --include-ignored --test-threads=1
 ```
+```bash
+# bash / zsh
+export TEST_DATABASE_URL="postgres://postgres:password@localhost:5432/voucher_test?sslmode=disable"
+cargo test -- --include-ignored --test-threads=1
+```
+Gunakan `--test-threads=1` karena beberapa skenario berbagi state/basis data yang sama.
 
 ---
 

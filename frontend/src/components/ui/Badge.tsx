@@ -3,21 +3,21 @@ import React from 'react'
 export type BadgeTone = 'blue' | 'emerald' | 'amber' | 'rose' | 'slate' | 'indigo'
 
 const toneClasses: Record<BadgeTone, string> = {
-  blue: 'bg-blue-50 text-blue-700 border-blue-200/80',
-  emerald: 'bg-emerald-50 text-emerald-700 border-emerald-200/80',
-  amber: 'bg-amber-50 text-amber-800 border-amber-200/80',
-  rose: 'bg-rose-50 text-rose-700 border-rose-200/80',
-  slate: 'bg-slate-100 text-slate-600 border-slate-200/80',
-  indigo: 'bg-indigo-50 text-indigo-700 border-indigo-200/80',
+  blue: 'bg-accent-soft text-accent-text border-accent/30',
+  emerald: 'bg-good-soft text-good-text border-good-border',
+  amber: 'bg-warn-soft text-warn-text border-warn-border',
+  rose: 'bg-bad-soft text-bad-text border-bad-border',
+  slate: 'bg-slate-100 text-slate-600 border-slate-200',
+  indigo: 'bg-cyan-soft text-cyan-text border-cyan/30',
 }
 
 const dotClasses: Record<BadgeTone, string> = {
-  blue: 'bg-blue-500',
-  emerald: 'bg-emerald-500',
-  amber: 'bg-amber-500',
-  rose: 'bg-rose-500',
+  blue: 'bg-accent',
+  emerald: 'bg-good',
+  amber: 'bg-warn',
+  rose: 'bg-bad',
   slate: 'bg-slate-400',
-  indigo: 'bg-indigo-500',
+  indigo: 'bg-cyan',
 }
 
 export interface BadgeProps {

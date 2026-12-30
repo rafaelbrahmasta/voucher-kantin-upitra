@@ -181,7 +181,7 @@ export default function AdminMailPage() {
           <button
             type="button"
             onClick={loadAll}
-            className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-surface hover:bg-slate-50 border border-line text-xs font-semibold text-ink cursor-pointer"
+            className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-surface hover:bg-frame-bg border border-line text-xs font-semibold text-ink cursor-pointer"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             <span>Muat Ulang</span>
@@ -257,8 +257,8 @@ export default function AdminMailPage() {
           </div>
         </div>
 
-        <div className="p-3.5 rounded-xl bg-blue-50/70 border border-blue-200/80 text-xs text-blue-950 flex items-start gap-2.5">
-          <Info className="w-4 h-4 text-brand-blue shrink-0 mt-0.5" />
+        <div className="p-3.5 rounded-xl bg-accent-soft/70 border border-accent/30 text-xs text-ink flex items-start gap-2.5">
+          <Info className="w-4 h-4 text-accent-text shrink-0 mt-0.5" />
           <div className="leading-relaxed">
             <span className="font-bold">Catatan Makna Status 202:</span>{' '}
             {statusData?.status_notice ||
@@ -319,7 +319,7 @@ export default function AdminMailPage() {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Card padding="lg" className="space-y-4">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-blue-50 text-brand-blue flex items-center justify-center">
+            <div className="w-8 h-8 rounded-lg bg-accent-soft text-accent-text flex items-center justify-center">
               <Send className="w-4 h-4" />
             </div>
             <div>
@@ -342,7 +342,7 @@ export default function AdminMailPage() {
                 placeholder={
                   statusData?.admin_email || 'Masukkan alamat email domain diizinkan'
                 }
-                className="w-full px-3.5 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink font-mono focus:outline-none focus:bg-surface focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue"
+                className="w-full px-3.5 py-2 rounded-xl border border-line bg-subtle/50 text-xs text-ink font-mono focus:outline-none focus:bg-surface focus:ring-2 focus:ring-accent/20 focus:border-accent"
               />
               <p className="text-[11px] text-ink-muted mt-1">
                 Domain uji diizinkan:{' '}
@@ -385,7 +385,7 @@ export default function AdminMailPage() {
             <button
               type="submit"
               disabled={sendingTest || (isManualEmail && !confirmManual)}
-              className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-brand-blue hover:bg-brand-blue-hover text-white text-xs font-semibold shadow-card disabled:opacity-50 cursor-pointer"
+              className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-semibold shadow-card disabled:opacity-50 cursor-pointer"
             >
               {sendingTest ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -458,7 +458,7 @@ export default function AdminMailPage() {
                 }}
                 className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
                   filterStatus === tab.key
-                    ? 'bg-brand-blue text-white border-brand-blue'
+                    ? 'bg-accent text-white border-accent'
                     : 'bg-surface text-ink-secondary border-line hover:text-ink'
                 }`}
               >
@@ -477,7 +477,7 @@ export default function AdminMailPage() {
                 setPage(1)
               }}
               placeholder="Cari email atau error..."
-              className="w-full pl-9 pr-3 py-1.5 rounded-xl border border-line bg-surface text-xs text-ink focus:outline-none focus:ring-2 focus:ring-brand-blue/20"
+              className="w-full pl-9 pr-3 py-1.5 rounded-xl border border-line bg-surface text-xs text-ink focus:outline-none focus:ring-2 focus:ring-accent/20"
             />
           </div>
         </div>
@@ -494,7 +494,7 @@ export default function AdminMailPage() {
                 <th className="py-3 px-4 text-right">Aksi</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-line">
               {items.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-10 text-center text-ink-muted">
@@ -539,7 +539,7 @@ export default function AdminMailPage() {
                           type="button"
                           disabled={retryingId === item.id}
                           onClick={() => handleRetryItem(item)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-brand-blue border border-blue-200 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent-soft hover:bg-accent-soft/70 text-accent-text border border-accent/30 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
                         >
                           {retryingId === item.id ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -566,7 +566,7 @@ export default function AdminMailPage() {
               type="button"
               disabled={page <= 1}
               onClick={() => setPage((p) => Math.max(1, p - 1))}
-              className="px-3 py-1 rounded-xl border border-line bg-surface hover:bg-slate-50 disabled:opacity-40 inline-flex items-center gap-1 font-semibold cursor-pointer"
+              className="px-3 py-1 rounded-xl border border-line bg-surface hover:bg-frame-bg disabled:opacity-40 inline-flex items-center gap-1 font-semibold cursor-pointer"
             >
               <ChevronLeft className="w-4 h-4" />
               <span>Sebelumnya</span>
@@ -575,7 +575,7 @@ export default function AdminMailPage() {
               type="button"
               disabled={page >= totalPages}
               onClick={() => setPage((p) => p + 1)}
-              className="px-3 py-1 rounded-xl border border-line bg-surface hover:bg-slate-50 disabled:opacity-40 inline-flex items-center gap-1 font-semibold cursor-pointer"
+              className="px-3 py-1 rounded-xl border border-line bg-surface hover:bg-frame-bg disabled:opacity-40 inline-flex items-center gap-1 font-semibold cursor-pointer"
             >
               <span>Berikutnya</span>
               <ChevronRight className="w-4 h-4" />

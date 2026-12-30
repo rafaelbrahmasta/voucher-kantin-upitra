@@ -64,7 +64,7 @@ export function EmailImportModal({ onClose, onImported }: EmailImportModalProps)
             type="button"
             onClick={onClose}
             aria-label="Tutup modal"
-            className="w-9 h-9 rounded-xl flex items-center justify-center text-ink-secondary hover:bg-slate-100 cursor-pointer"
+            className="w-9 h-9 rounded-xl flex items-center justify-center text-ink-secondary hover:bg-frame-bg cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -143,7 +143,7 @@ export function EmailImportModal({ onClose, onImported }: EmailImportModalProps)
                       <th className="py-2.5 px-3">Keterangan</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className="divide-y divide-line">
                     {result.report.results.map((r, i) => (
                       <tr key={i}>
                         <td className="py-2 px-3 font-mono text-ink-muted">#{r.row_no}</td>
@@ -187,7 +187,7 @@ export function EmailImportModal({ onClose, onImported }: EmailImportModalProps)
             <button
               type="button"
               onClick={onClose}
-              className="min-h-[40px] px-4 py-2 rounded-xl border border-line bg-surface hover:bg-slate-50 text-xs font-semibold text-ink-secondary cursor-pointer"
+              className="min-h-[40px] px-4 py-2 rounded-xl border border-line bg-surface hover:bg-frame-bg text-xs font-semibold text-ink-secondary cursor-pointer"
             >
               Tutup
             </button>

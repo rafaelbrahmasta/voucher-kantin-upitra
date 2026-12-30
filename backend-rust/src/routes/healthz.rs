@@ -56,8 +56,20 @@ pub async fn check_healthz(pool: &PgPool) -> (StatusCode, Value) {
 
 /// Endpoint GET /healthz (publik, tanpa autentikasi) untuk memeriksa kesehatan server & database.
 pub async fn handle_healthz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
-    let (status, body) = check_healthz(&state.pool).await;
+    let (status, mut body) = check_healthz(&state.pool).await;
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("demo_mode".to_string(), json!(state.config.demo_mode));
+    }
     (status, Json(body))
+}
+
+/// Endpoint GET /api/config (publik, tanpa data sensitif) untuk meneruskan status Mode Demo ke frontend.
+pub async fn handle_public_config(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "demoMode": state.config.demo_mode,
+        "payoutCutoffWib": if state.config.demo_mode { Value::Null } else { json!("16:00") },
+        "voucherValidHours": if state.config.demo_mode { "00:00 – 23:59 WIB" } else { "10:00 – 16:00 WIB" },
+    }))
 }
 
 #[cfg(test)]
@@ -87,6 +99,7 @@ mod tests {
             trust_proxy: false,
             allow_password_login: true,
             voucher_auto_issue_enabled: false,
+            demo_mode: false,
             simpeg_base_url: "http://127.0.0.1:5000".to_string(),
             simpeg_api_key: String::new(),
             simpeg_enabled: false,
